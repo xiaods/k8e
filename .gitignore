@@ -42,3 +42,4 @@ zig-out
 /tandem/zig-pkg
 /tandem/a.o
 /.pi/
+.alma-snapshots/

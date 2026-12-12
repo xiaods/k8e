@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-08-24 | Implemented (PR #541) — official `e2b` SDK talks to the embedded e2b HTTP server. PTY 501s closed by [KIP-19](./kip-19-sandbox-pty-terminal-primitive.md) M4. Ingress address correctness: [KIP-21](./kip-21-host-advertise-ip-resolution.md) + [KIP-23](./kip-23-endpointslice-migration.md). **Errata (2026-10-20):** `templateID` handling is revised by [KIP-31](./kip-31-sandbox-e2b-template-semantics.md) — the runtime-class alias described below becomes a real template reference (registry → build API → golden workspace → start command). Everything else in this KIP stands. |
+| @xiaods | 2026-08-24 | Implemented (PR #541) — official `e2b` SDK talks to the embedded e2b HTTP server. PTY 501s closed by [KIP-19](./kip-19-sandbox-pty-terminal-primitive.md) M4. Ingress address correctness: [KIP-21](./kip-21-host-advertise-ip-resolution.md) + [KIP-23](./kip-23-endpointslice-migration.md). **Errata (2026-10-20):** `templateID` handling is revised by [KIP-31](./kip-31-sandbox-e2b-template-semantics.md) — the runtime-class alias described below becomes a real template reference (registry → build API → golden workspace → start command). **Errata (2026-12-12):** [KIP-32](./kip-32-sandbox-e2b-wildcard-domain.md) revises access modes only; `envdAccessToken` is already returned on create/connect and is now also returned on get/list, with `domain` present when `E2B_DOMAIN` is configured. Everything else in this KIP stands. |
 
 ## Summary
 
@@ -634,7 +634,7 @@ Downloads get extension-based `Content-Type` and single-range `Range` support
 | `filesystem.Filesystem/WatchDir` (streaming) | 501 | the SDK uses the polling trio, which is shipped |
 | `GET /sandboxes/:id/metrics` | `[]` | E2B metrics envelope is still an honest absence; the k8e **gateway** exposes Prometheus (KIP-16 M5), which is a different surface |
 | xattr `metadata` (`user.e2b.*`) | not returned | no SDK surface depends on it for the supported flows |
-| `domain` in the create response | omitted | SDK tolerates absence (`isinstance str` else `None`); k8e's sandboxUrl is explicit |
+| `domain` in the create response | omitted unless `E2B_DOMAIN` is configured | SDK tolerates absence (`isinstance str` else `None`); with wildcard-domain mode set, [KIP-32](./kip-32-sandbox-e2b-wildcard-domain.md) returns the configured domain |
 | `Connect` by tag (`ProcessSelector.tag`) | unimplemented | SDK never sends tag (verified) |
 | Basic auth (`Authorization: Basic`) | not needed | k8e claims envd 0.6.1 ≥ 0.4.0, so the SDK never sends Basic (verified) |
 

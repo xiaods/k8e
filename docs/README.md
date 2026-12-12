@@ -13,7 +13,7 @@ Status values:
 | **Partially implemented** | Core shipped; remainder is named in the KIP. |
 | **Outdated** | Historical. Superseded or abandoned — keep for the decision trail, do not implement. |
 
-Last audited: **2026-08-24**, against the in-tree sandbox matrix, gRPC proto,
+Last audited: **2026-12-12**, against the in-tree sandbox matrix, gRPC proto,
 `sandboxd`, CLI, E2B compat layer, and dsh plugin family.
 
 ## Index
@@ -66,6 +66,7 @@ Last audited: **2026-08-24**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-23](kip-23-endpointslice-migration.md) | Ingress bridge: Endpoints → EndpointSlice | Implemented (was “KIP-21 follow-up”; numbered KIP-23 to close the gap before KIP-24) |
 | [KIP-24](kip-24-sandbox-service-exposure.md) | Service exposure via k8e API Gateway reverse proxy | Implemented (M1–M3); live-cluster e2e (M4) still pending |
 | [KIP-31](kip-31-sandbox-e2b-template-semantics.md) | E2B template semantics for K8E sandboxes (registry, build API, golden workspace, start command) | Proposed — M0 (template registry) is the ship-first slice; M1–M5 follow |
+| [KIP-32](kip-32-sandbox-e2b-wildcard-domain.md) | E2B access modes — Mode A wildcard-domain zero-config onboarding (`E2B_DOMAIN` + `E2B_API_KEY`; `api.<domain>` control plane, `<envd-port>-<sandboxID>.<domain>` envd via Host parsing) + Mode B1 explicit URLs (`E2B_API_URL`/`E2B_SANDBOX_URL=/e2b/envd`) | Accepted — revised: B2/root-mounted envd and random-token design closed; implementation pending |
 
 ### Outdated (do not implement)
 
@@ -97,6 +98,10 @@ Agent-facing repo conventions live under [`docs/agents/`](agents/). Those files 
   It revises KIP-18's template handling (the `templateID` → runtime-class alias becomes a
   real template reference) — KIP-18's protocol layer, auth model and error dialect are
   unchanged.
+- **KIP-32** was revised on 2026-12-12 after the E2B design review. The earlier
+  bare-origin/root-mounted envd (B2) and random persisted-token design are closed; the
+  accepted scope is Host-routed envd + legacy explicit-URL mode. The next free integer
+  remains **KIP-33**.
 
 ## How to add a KIP
 
