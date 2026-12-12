@@ -753,8 +753,13 @@ func TestSnapshotRPCs_LayerRegistry(t *testing.T) {
 	s.layerStore = ls
 	ctx := context.Background()
 
-	// Publish a manifest referencing two layer digests.
-	put, err := s.SnapshotPut(ctx, &pb.SnapshotPutRequest{Name: "snap-rpc", Layers: []string{"abc", "def"}})
+	// Publish a manifest referencing two published layer digests (snapshot
+	// layers are content-addressed sha256 digests).
+	layers := []string{
+		sandboxlayer.Digest([]byte("layer-one")),
+		sandboxlayer.Digest([]byte("layer-two")),
+	}
+	put, err := s.SnapshotPut(ctx, &pb.SnapshotPutRequest{Name: "snap-rpc", Layers: layers})
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
@@ -774,7 +779,7 @@ func TestSnapshotRPCs_LayerRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
-	if len(got.Layers) != 2 || got.Layers[0] != "abc" || got.Layers[1] != "def" {
+	if len(got.Layers) != 2 || got.Layers[0] != layers[0] || got.Layers[1] != layers[1] {
 		t.Fatalf("unexpected layers: %v", got.Layers)
 	}
 }

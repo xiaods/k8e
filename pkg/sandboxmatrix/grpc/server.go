@@ -207,7 +207,11 @@ type Server struct {
 }
 
 type podIPCacheEntry struct {
-	ip        string
+	ip string
+	// tenant is the session's tenant at cache time. The cache is keyed by
+	// session ID only, so the entry carries the tenant to keep a cached pod IP
+	// from being served to a caller that cannot see the session (KIP-30).
+	tenant    string
 	expiresAt time.Time
 }
 
@@ -535,7 +539,7 @@ func (s *Server) GetSession(ctx context.Context, req *pb.GetSessionRequest) (*pb
 			for i := range pods.Items {
 				if pods.Items[i].Status.PodIP != "" {
 					sess.Status.PodIP = pods.Items[i].Status.PodIP
-					s.cachePodIP(req.SessionId, sess.Status.PodIP)
+					s.cachePodIP(req.SessionId, sess.Status.PodIP, sess.Spec.TenantID)
 					s.orch.updateSessionStatus(ctx, sess)
 					break
 				}
@@ -634,7 +638,7 @@ func (s *Server) execForeground(ctx context.Context, req *pb.ExecRequest) (*pb.E
 			return nil, err
 		}
 	}
-	s.cachePodIP(req.SessionId, podIP)
+	s.cachePodIP(req.SessionId, podIP, sess.Spec.TenantID)
 	timeout := req.Timeout
 	if timeout == 0 {
 		timeout = 30
@@ -1083,15 +1087,49 @@ func (s *Server) requireLayerStore() (*sandboxlayer.Store, error) {
 	return s.layerStore, nil
 }
 
+// snapshotStoreFor returns the layer store view the caller may use. A caller
+// whose API key is bound to a tenant gets a tenant-namespaced manifest view
+// (KIP-30 principle 6): it can put, get, overwrite and list only its own
+// tenant's snapshots. An unbound caller (loopback, or a key without a tenant)
+// keeps the store's global view, so single-tenant installs are unchanged.
+// Layer storage stays shared: digests are content-addressed, so they carry no
+// cross-tenant information.
+func (s *Server) snapshotStoreFor(ctx context.Context) (*sandboxlayer.Store, error) {
+	store, err := s.requireLayerStore()
+	if err != nil {
+		return nil, err
+	}
+	tenant, bound := callerTenantFromContext(ctx)
+	if !bound {
+		return store, nil
+	}
+	scoped, err := store.Tenant(tenant)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "snapshot tenant scope: %v", err)
+	}
+	return scoped, nil
+}
+
 // SnapshotPut publishes a snapshot manifest (its layer list) to the server-side
 // registry (KIP-16 M2 / issue #511).
 func (s *Server) SnapshotPut(ctx context.Context, req *pb.SnapshotPutRequest) (*pb.SnapshotPutResponse, error) {
-	store, err := s.requireLayerStore()
+	store, err := s.snapshotStoreFor(ctx)
 	if err != nil {
 		return nil, err
 	}
 	if req.Name == "" || len(req.Layers) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "name and layers required")
+	}
+	// Defense in depth: the store validates both before it touches disk, but the
+	// gateway is the trust boundary, so the same inputs are rejected here with
+	// InvalidArgument instead of surfacing as an internal error later.
+	if err := sandboxlayer.ValidateManifestName(req.Name); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "snapshot name: %v", err)
+	}
+	for _, d := range req.Layers {
+		if !sandboxlayer.IsValidDigest(d) {
+			return nil, status.Errorf(codes.InvalidArgument, "snapshot layer %s: not a sha256 digest", d)
+		}
 	}
 	if err := store.SaveManifest(req.Name, req.Layers); err != nil {
 		return nil, status.Errorf(codes.Internal, "snapshot put: %v", err)
@@ -1101,7 +1139,7 @@ func (s *Server) SnapshotPut(ctx context.Context, req *pb.SnapshotPutRequest) (*
 
 // SnapshotGet returns a snapshot manifest's ordered layer list.
 func (s *Server) SnapshotGet(ctx context.Context, req *pb.SnapshotGetRequest) (*pb.SnapshotGetResponse, error) {
-	store, err := s.requireLayerStore()
+	store, err := s.snapshotStoreFor(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1112,9 +1150,11 @@ func (s *Server) SnapshotGet(ctx context.Context, req *pb.SnapshotGetRequest) (*
 	return &pb.SnapshotGetResponse{Name: req.Name, Layers: m.Layers}, nil
 }
 
-// SnapshotList returns all snapshot manifest names in the registry.
+// SnapshotList returns the snapshot manifest names the caller may see: a
+// tenant-bound caller lists only its own tenant's snapshots, an unbound caller
+// the global (legacy) registry.
 func (s *Server) SnapshotList(ctx context.Context, req *pb.SnapshotListRequest) (*pb.SnapshotListResponse, error) {
-	store, err := s.requireLayerStore()
+	store, err := s.snapshotStoreFor(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1265,10 +1305,21 @@ func (s *Server) Login(ctx context.Context, req *pb.LoginRequest) (*pb.LoginResp
 	}, nil
 }
 
+// sessionTenantOf reads the tenant of a session CRD as stored by the
+// unstructured API. Missing/absent values map to "", the unbound tenant.
+func sessionTenantOf(u *unstructured.Unstructured) string {
+	tenant, _, _ := unstructured.NestedString(u.Object, "spec", "tenantID")
+	return tenant
+}
+
 func (s *Server) getPodIP(ctx context.Context, sessionID string) (string, error) {
-	// Fast path: fresh cache entry.
+	// The cache must not bypass ownership: it is keyed by session ID only, so a
+	// cached entry records the session's tenant and is served to a caller bound
+	// to that same tenant (an unbound caller keeps full access). Any other
+	// bound caller falls through to the authoritative CRD check below.
+	tenant, bound := callerTenantFromContext(ctx)
 	s.podIPMu.Lock()
-	if e, ok := s.podIPCache[sessionID]; ok && time.Now().Before(e.expiresAt) {
+	if e, ok := s.podIPCache[sessionID]; ok && time.Now().Before(e.expiresAt) && (!bound || e.tenant == tenant) {
 		ip := e.ip
 		s.podIPMu.Unlock()
 		return ip, nil
@@ -1281,7 +1332,7 @@ func (s *Server) getPodIP(ctx context.Context, sessionID string) (string, error)
 	}
 	// Tenant isolation: this is the shared lookup for the file, exec, transcript,
 	// events, process and terminal RPCs, so the check here covers all of them.
-	if tenant, bound := callerTenantFromContext(ctx); bound {
+	if bound {
 		if got, _, _ := unstructured.NestedString(u.Object, "spec", "tenantID"); got != tenant {
 			return "", status.Errorf(codes.NotFound, "session %s not found", sessionID)
 		}
@@ -1291,17 +1342,19 @@ func (s *Server) getPodIP(ctx context.Context, sessionID string) (string, error)
 		// Session exists but pod not scheduled yet — poll (as before).
 		return s.pollForPodIP(ctx, sessionID)
 	}
-	s.cachePodIP(sessionID, podIP)
+	s.cachePodIP(sessionID, podIP, sessionTenantOf(u))
 	return podIP, nil
 }
 
-// cachePodIP records a pod IP under a short TTL.
-func (s *Server) cachePodIP(sessionID, podIP string) {
+// cachePodIP records a pod IP under a short TTL. tenant is the session's
+// tenant at cache time (not the caller's): it lets a later bound caller use
+// the fast path in getPodIP only when it may see the session at all.
+func (s *Server) cachePodIP(sessionID, podIP, tenant string) {
 	s.podIPMu.Lock()
 	if s.podIPCache == nil {
 		s.podIPCache = make(map[string]podIPCacheEntry)
 	}
-	s.podIPCache[sessionID] = podIPCacheEntry{ip: podIP, expiresAt: time.Now().Add(podIPTTL)}
+	s.podIPCache[sessionID] = podIPCacheEntry{ip: podIP, tenant: tenant, expiresAt: time.Now().Add(podIPTTL)}
 	s.podIPMu.Unlock()
 }
 

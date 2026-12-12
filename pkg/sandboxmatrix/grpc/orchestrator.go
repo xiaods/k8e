@@ -954,26 +954,41 @@ func (o *Orchestrator) RunSubAgent(ctx context.Context, req *pb.RunSubAgentReque
 	return &pb.RunSubAgentResponse{SessionId: childID}, nil
 }
 
+// authorizeApproval returns the pending approval the caller may act on, or an
+// error when the approval does not exist or belongs to a session the caller
+// cannot see. Approval IDs are bearer capabilities, so a denial is reported as
+// NotFound (a cross-tenant caller must not learn the approval exists) and the
+// pending approval is dropped: an approval a second tenant could reach has
+// already leaked. Unbound callers (loopback / keys without a tenant) keep full
+// access.
+func (o *Orchestrator) authorizeApproval(ctx context.Context, approvalID string) (*pendingApproval, error) {
+	o.mu.Lock()
+	pa, ok := o.approvals[approvalID]
+	o.mu.Unlock()
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "approval %s not found", approvalID)
+	}
+	// The approval is bound to a session, so a tenant-bound caller may only
+	// reach approvals for sessions it can see. A session that no longer exists
+	// is left alone: nothing is left to isolate and the approval is inert.
+	if pa.sessionID != "" {
+		if _, rawErr := o.getSessionRaw(ctx, pa.sessionID); rawErr == nil {
+			if _, err := o.getSession(ctx, pa.sessionID); err != nil {
+				o.mu.Lock()
+				delete(o.approvals, approvalID)
+				o.mu.Unlock()
+				return nil, status.Errorf(codes.NotFound, "approval %s not found", approvalID)
+			}
+		}
+	}
+	return pa, nil
+}
+
 func (o *Orchestrator) ConfirmAction(ctx context.Context, req *pb.ConfirmActionRequest) (*pb.ConfirmActionResponse, error) {
 	if req.ApprovalId != "" {
-		o.mu.Lock()
-		pa, ok := o.approvals[req.ApprovalId]
-		o.mu.Unlock()
-		if !ok {
-			return nil, status.Errorf(codes.NotFound, "approval %s not found", req.ApprovalId)
-		}
-		// Authorize the confirm: the approval belongs to a session, and a
-		// tenant-bound caller may only confirm approvals for sessions it can see.
-		// A session that no longer exists is left alone (nothing to isolate).
-		if pa.sessionID != "" {
-			if _, rawErr := o.getSessionRaw(ctx, pa.sessionID); rawErr == nil {
-				if _, err := o.getSession(ctx, pa.sessionID); err != nil {
-					o.mu.Lock()
-					delete(o.approvals, req.ApprovalId)
-					o.mu.Unlock()
-					return nil, status.Errorf(codes.NotFound, "approval %s not found", req.ApprovalId)
-				}
-			}
+		pa, err := o.authorizeApproval(ctx, req.ApprovalId)
+		if err != nil {
+			return nil, err
 		}
 		select {
 		case approved := <-pa.approved:
@@ -1027,6 +1042,14 @@ func (o *Orchestrator) Approve(approvalID string, approved bool) error {
 
 // ApproveAction resolves a pending approval (external approval via gRPC).
 func (o *Orchestrator) ApproveAction(ctx context.Context, req *pb.ApproveActionRequest) (*pb.ApproveActionResponse, error) {
+	// Approve() takes no context, so the tenant gate lives here: it mirrors
+	// ConfirmAction exactly — an approval is bound to a session, and a
+	// tenant-bound caller may only approve approvals for sessions it can see.
+	// Approving by ID alone let a second tenant settle another tenant's
+	// confirmation flow.
+	if _, err := o.authorizeApproval(ctx, req.ApprovalId); err != nil {
+		return nil, err
+	}
 	if err := o.Approve(req.ApprovalId, req.Approved); err != nil {
 		return nil, status.Errorf(codes.NotFound, "approval %s: %v", req.ApprovalId, err)
 	}
@@ -1105,6 +1128,16 @@ func (o *Orchestrator) PollRun(ctx context.Context, runID string) (*pb.PollRunRe
 	o.mu.Unlock()
 	if !ok {
 		return nil, fmt.Errorf("run %s not found", runID)
+	}
+	// Explicit ownership check: a run belongs to a session, so resolve the
+	// session through the tenant-gated path BEFORE contacting sandboxd. Without
+	// this the runRegistry lookup turned a run_id (itself a bearer capability)
+	// into a sandboxd address while the tenant gate was only an implicit side
+	// effect of the pod-IP lookup. A denial is reported as NotFound: a caller
+	// from another tenant must not learn the run exists. Unbound callers
+	// (loopback / keys without a tenant) keep full access.
+	if _, err := o.getSession(ctx, sessionID); err != nil {
+		return nil, status.Errorf(codes.NotFound, "run %s not found", runID)
 	}
 
 	podIP, err := o.getPodIPBySession(ctx, sessionID)
