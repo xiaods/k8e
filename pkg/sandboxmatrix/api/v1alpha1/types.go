@@ -236,3 +236,97 @@ type SandboxTemplateStatus struct {
 	// BuiltAt is when the last build finished.
 	BuiltAt *metav1.Time `json:"builtAt,omitempty"`
 }
+
+// +genclient
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// SandboxTemplateBuild is one build attempt on a SandboxTemplate (KIP-31
+// §2.1: templates are declarations, builds are runs — a Deployment and its
+// ReplicaSets). The spec carries the E2B build request verbatim; the status
+// mirrors the E2B build status vocabulary so the SDK's polling loop works
+// unmodified.
+type SandboxTemplateBuild struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   SandboxTemplateBuildSpec   `json:"spec,omitempty"`
+	Status SandboxTemplateBuildStatus `json:"status,omitempty"`
+}
+
+// SandboxTemplateBuildSpec is the E2B build request recorded verbatim
+// (POST /v2/templates/{id}/builds/{bid} body, KIP-31 §1.4).
+type SandboxTemplateBuildSpec struct {
+	// TemplateRef is the SandboxTemplate name this build produces.
+	TemplateRef string `json:"templateRef"`
+	// FromImage is the E2B base image the build session runs.
+	FromImage string `json:"fromImage,omitempty"`
+	// FromTemplate is the E2B parent template reference.
+	FromTemplate string `json:"fromTemplate,omitempty"`
+	// Steps are the build layers, in order.
+	Steps []TemplateStep `json:"steps,omitempty"`
+	// StartCmd runs at the end of the build (E2B semantics); K8E records it
+	// and re-runs it per session (KIP-31 D1).
+	StartCmd string `json:"startCmd,omitempty"`
+	// ReadyCmd is the readiness gate for StartCmd.
+	ReadyCmd string `json:"readyCmd,omitempty"`
+	// Force bypasses the per-build cache (E2B force / skipCache).
+	Force bool `json:"force,omitempty"`
+	// CPUCount / MemoryMB / MinFreeDiskMB are the build-session limits.
+	CPUCount      int32 `json:"cpuCount,omitempty"`
+	MemoryMB      int32 `json:"memoryMB,omitempty"`
+	MinFreeDiskMB int32 `json:"minFreeDiskMb,omitempty"`
+	// Tags are assigned to the resulting template version.
+	Tags []string `json:"tags,omitempty"`
+	// Files are the uploaded COPY payloads staged for this build.
+	Files []TemplateFile `json:"files,omitempty"`
+}
+
+// SandboxTemplateBuildStatus is the build's progress. Phase uses the K8E
+// vocabulary (Pending | Building | Ready | Error | Expired); the E2B status
+// endpoint maps it onto the SDK's building|waiting|ready|error vocabulary.
+type SandboxTemplateBuildStatus struct {
+	// Phase is Pending | Building | Ready | Error | Expired.
+	Phase string `json:"phase,omitempty"`
+	// BuildID echoes the build ID (metadata.name).
+	BuildID string `json:"buildID,omitempty"`
+	// SessionID is the build sandbox executing the steps.
+	SessionID string `json:"sessionID,omitempty"`
+	// Digest is the sha256 of the produced workspace artifact (M2 records it;
+	// M1 leaves it empty and reports readiness from the step execution).
+	Digest string `json:"digest,omitempty"`
+	// Error is the build failure reason (terminal Error phase).
+	Error string `json:"error,omitempty"`
+	// StartedAt / EndedAt bound the build.
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	EndedAt   *metav1.Time `json:"endedAt,omitempty"`
+	// LogLines is the log cursor the status endpoint slices at (KIP-31 D8).
+	LogLines int `json:"logLines,omitempty"`
+}
+
+// Build phases (K8E vocabulary). The E2B status endpoint maps them onto the
+// SDK's building|waiting|ready|error vocabulary (waiting = Pending, building
+// = Building, ready = Ready, error = Error/Expired).
+const (
+	BuildPhasePending  string = "Pending"
+	BuildPhaseBuilding string = "Building"
+	BuildPhaseReady    string = "Ready"
+	BuildPhaseError    string = "Error"
+	BuildPhaseExpired  string = "Expired"
+)
+
+// TemplateFile is one uploaded COPY payload staged in the artifact store
+// (KIP-31 §2.1).
+type TemplateFile struct {
+	// Hash is the sha256 the SDK addresses the payload by (the E2B filesHash).
+	Hash string `json:"hash"`
+	// Source is the original relative path (diagnostics only).
+	Source string `json:"source,omitempty"`
+	// SizeBytes is the payload size (seed cost).
+	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// Staged reports the payload is present in the staging area.
+	Staged bool `json:"staged,omitempty"`
+}
+
+// TemplateBuildCacheAnnotation records the per-build cache key (KIP-31 §5.3)
+// on a finished build, so an identical rebuild can short-circuit.
+const TemplateBuildCacheAnnotation = "sandbox.k8e.io/build-cache-key"

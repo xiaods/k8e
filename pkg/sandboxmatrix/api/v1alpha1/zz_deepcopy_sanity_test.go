@@ -41,3 +41,52 @@ func TestSandboxTemplateDeepCopyRoundTrip(t *testing.T) {
 		t.Fatal("deepcopy is not deep: mutation leaked into the original")
 	}
 }
+
+// TestSandboxTemplateBuildDeepCopyRoundTrip guards the hand-extended deepcopy
+// against drift from the KIP-31 M1 build CRD fields.
+func TestSandboxTemplateBuildDeepCopyRoundTrip(t *testing.T) {
+	b := &SandboxTemplateBuild{
+		Spec: SandboxTemplateBuildSpec{
+			TemplateRef:   "my-template",
+			FromImage:     "ubuntu:22.04",
+			FromTemplate:  "base",
+			Steps:         []TemplateStep{{Type: "COPY", Args: []string{"a", "/b"}, FilesHash: "abc"}},
+			StartCmd:      "serve",
+			ReadyCmd:      "curl localhost",
+			Force:         true,
+			CPUCount:      2,
+			MemoryMB:      1024,
+			MinFreeDiskMB: 512,
+			Tags:          []string{"v1"},
+			Files:         []TemplateFile{{Hash: "abc", Source: "a", SizeBytes: 3, Staged: true}},
+		},
+		Status: SandboxTemplateBuildStatus{
+			Phase:     BuildPhaseBuilding,
+			BuildID:   "b1",
+			SessionID: "s1",
+			Error:     "",
+			StartedAt: &metav1.Time{},
+			LogLines:  4,
+		},
+	}
+	cp := b.DeepCopy()
+	if !reflect.DeepEqual(b, cp) {
+		t.Fatal("deepcopy round-trip mismatch")
+	}
+	cp.Spec.Steps[0].Args[0] = "mutated"
+	cp.Spec.Tags[0] = "mutated"
+	cp.Spec.Files[0].Hash = "mutated"
+	cp.Status.StartedAt = nil
+	if b.Spec.Steps[0].Args[0] != "a" || b.Spec.Tags[0] != "v1" || b.Spec.Files[0].Hash != "abc" || b.Status.StartedAt == nil {
+		t.Fatal("deepcopy is not deep: mutation leaked into the original")
+	}
+	lst := &SandboxTemplateBuildList{Items: []SandboxTemplateBuild{*b, *b}}
+	lcp := lst.DeepCopy()
+	if !reflect.DeepEqual(lst, lcp) {
+		t.Fatal("list deepcopy round-trip mismatch")
+	}
+	lcp.Items[0].Spec.TemplateRef = "mutated"
+	if lst.Items[0].Spec.TemplateRef != "my-template" {
+		t.Fatal("list deepcopy is not deep")
+	}
+}

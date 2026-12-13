@@ -296,3 +296,94 @@ func (in *SandboxTemplateList) DeepCopy() *SandboxTemplateList {
 	}
 	return out
 }
+func (in *SandboxTemplateBuild) DeepCopyObject() runtime.Object     { return in.DeepCopy() }
+func (in *SandboxTemplateBuildList) DeepCopyObject() runtime.Object { return in.DeepCopy() }
+func (in *SandboxTemplateBuild) DeepCopy() *SandboxTemplateBuild {
+	if in == nil {
+		return nil
+	}
+	out := new(SandboxTemplateBuild)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *SandboxTemplateBuild) DeepCopyInto(out *SandboxTemplateBuild) {
+	*out = *in
+	out.TypeMeta = in.TypeMeta
+	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
+	in.Spec.DeepCopyInto(&out.Spec)
+	in.Status.DeepCopyInto(&out.Status)
+}
+func (in *SandboxTemplateBuildSpec) DeepCopyInto(out *SandboxTemplateBuildSpec) {
+	*out = *in
+	if in.Steps != nil {
+		out.Steps = make([]TemplateStep, len(in.Steps))
+		for i := range in.Steps {
+			in.Steps[i].DeepCopyInto(&out.Steps[i])
+		}
+	}
+	if in.Tags != nil {
+		out.Tags = append([]string{}, in.Tags...)
+	}
+	if in.Files != nil {
+		out.Files = make([]TemplateFile, len(in.Files))
+		copy(out.Files, in.Files)
+	}
+}
+func (in *SandboxTemplateBuildSpec) DeepCopy() *SandboxTemplateBuildSpec {
+	if in == nil {
+		return nil
+	}
+	out := new(SandboxTemplateBuildSpec)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *SandboxTemplateBuildStatus) DeepCopyInto(out *SandboxTemplateBuildStatus) {
+	*out = *in
+	if in.StartedAt != nil {
+		*out.StartedAt = *in.StartedAt
+	}
+	if in.EndedAt != nil {
+		*out.EndedAt = *in.EndedAt
+	}
+}
+func (in *SandboxTemplateBuildStatus) DeepCopy() *SandboxTemplateBuildStatus {
+	if in == nil {
+		return nil
+	}
+	out := new(SandboxTemplateBuildStatus)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *TemplateFile) DeepCopyInto(out *TemplateFile) {
+	*out = *in
+}
+func (in *TemplateFile) DeepCopy() *TemplateFile {
+	if in == nil {
+		return nil
+	}
+	out := new(TemplateFile)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *SandboxTemplateBuildList) DeepCopy() *SandboxTemplateBuildList {
+	if in == nil {
+		return nil
+	}
+	out := new(SandboxTemplateBuildList)
+	*out = *in
+	if in.Items != nil {
+		out.Items = make([]SandboxTemplateBuild, len(in.Items))
+		for i := range in.Items {
+			in.Items[i].DeepCopyInto(&out.Items[i])
+		}
+	}
+	return out
+}
+
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+type SandboxTemplateBuildList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata"`
+	Items           []SandboxTemplateBuild `json:"items"`
+}
