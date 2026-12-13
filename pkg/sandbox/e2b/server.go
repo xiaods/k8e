@@ -55,6 +55,10 @@ type Server struct {
 	registry  stateStore
 	processes *ProcessTable
 
+	// templates is the KIP-31 M0 template registry (read-only); nil disables
+	// the registry endpoints.
+	templates TemplateRegistry
+
 	// ptys maps the E2B-facing session-leader pid to its canonical
 	// terminal_id (KIP-19). The E2B SDK addresses pty handles by pid;
 	// the gateway only speaks terminal_id, so this map is the compat
@@ -104,6 +108,11 @@ type Config struct {
 	// Defaults to an in-memory store; the embedded k8e-server mode injects a
 	// CRD-backed store so multi-node control planes share state.
 	StateStore stateStore
+	// Templates is the read-only template registry behind the KIP-31 M0
+	// registry endpoints (GET /v2/templates, GET /templates/aliases/{alias}).
+	// Nil disables those endpoints (they answer 503) — the create path's
+	// template resolution lives in the gateway and keeps working.
+	Templates TemplateRegistry
 }
 
 // NewServer builds an E2B server against the given gateway.
@@ -162,6 +171,7 @@ func NewServer(cfg Config, gw Gateway) *Server {
 		runtimes:        runtimes,
 		registry:        registry,
 		processes:       NewProcessTable(),
+		templates:       cfg.Templates,
 		ptys:            map[int]*ptyRow{},
 		sandboxd:        newSandboxdClient(gw),
 		lastErr:         map[string]error{},
@@ -274,6 +284,10 @@ func registerControlRoutes(r *mux.Router, s *Server) {
 	r.HandleFunc("/sandboxes/{id}/resume", auth(s.handleResume)).Methods(http.MethodPost)
 	r.HandleFunc("/sandboxes/{id}/metrics", auth(s.handleMetrics)).Methods(http.MethodGet)
 	r.HandleFunc("/v2/sandboxes", auth(s.handleList)).Methods(http.MethodGet)
+	// KIP-31 M0 template registry endpoints: read-only, same auth and error
+	// dialect as the rest of the control plane.
+	r.HandleFunc("/v2/templates", auth(s.handleListTemplates)).Methods(http.MethodGet)
+	r.HandleFunc("/templates/aliases/{alias}", auth(s.handleTemplateAlias)).Methods(http.MethodGet)
 	r.NotFoundHandler = http.HandlerFunc(s.controlNotFound)
 }
 

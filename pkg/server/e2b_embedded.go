@@ -80,6 +80,18 @@ func runEmbeddedE2B(ctx context.Context, cfg config.SandboxConfig, kubeconfig st
 	}
 
 	staticKey := resolveEmbeddedAPIKey(cfg.E2BAPIKey)
+	// KIP-31 M0: the template registry endpoints read the SandboxTemplate
+	// CRDs. Best-effort: a registry that cannot be built leaves the endpoints
+	// answering 503 while the rest of the E2B surface (and the create path's
+	// gateway-side template resolution) keeps working.
+	templates, err := sandboxe2b.NewTemplateRegistryFromConfig(sandboxe2b.TemplateRegistryOptions{
+		Kubeconfig: kubeconfig,
+		Namespace:  namespace,
+	})
+	if err != nil {
+		logrus.Warnf("e2b (embedded): template registry unavailable (%v); /v2/templates answers 503", err)
+		templates = nil
+	}
 	srv := sandboxe2b.NewServer(sandboxe2b.Config{
 		Listen:          cfg.E2BListen,
 		Endpoint:        gatewayAddr,
@@ -88,6 +100,7 @@ func runEmbeddedE2B(ctx context.Context, cfg config.SandboxConfig, kubeconfig st
 		DefaultMemoryMB: 512,
 		DefaultDiskMB:   10 * 1024,
 		StateStore:      store,
+		Templates:       templates,
 	}, sandboxe2b.GatewayFromClient(c))
 
 	cache := &e2bAPIKeyCache{static: staticKey}
