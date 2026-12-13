@@ -1,6 +1,15 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -187,5 +196,112 @@ func TestE2BAPIKeyCacheSuccessfulReloadReplacesSnapshot(t *testing.T) {
 	}
 	if !containsKey(keys, "cafebabe") || !containsKey(keys, "static") {
 		t.Errorf("new snapshot + static; got %v", keys)
+	}
+}
+
+// TestSandboxConfigCarriesDisableLocalAuth pins the --sandbox-disable-local-auth
+// wiring: the flag lives on SandboxConfig (default false = LocalAuth on, the
+// historical behavior) and pkg/server reads it when the embedded e2b client
+// decides how loudly to warn about a cert-less fallback.
+func TestSandboxConfigCarriesDisableLocalAuth(t *testing.T) {
+	cfg := config.SandboxConfig{}
+	if cfg.DisableLocalAuth {
+		t.Fatal("DisableLocalAuth should default false (LocalAuth on)")
+	}
+	cfg.DisableLocalAuth = true
+	if !cfg.DisableLocalAuth {
+		t.Fatal("DisableLocalAuth must be settable")
+	}
+}
+
+// genTestCA writes an ECDSA CA pair in the same PEM shapes the gateway's
+// ensureCA produces, so MintLocalClientCert can consume it.
+func genTestCA(t *testing.T, dir string) (certFile, keyFile string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "K8E Sandbox CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(10 * 365 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile = filepath.Join(dir, "sandbox-ca.crt")
+	keyFile = filepath.Join(dir, "sandbox-ca.key")
+	if err := os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return certFile, keyFile
+}
+
+// TestEmbeddedGatewayClientMintsCert pins the preferred end state of the
+// local-auth work: when the sandbox CA pair is present, the embedded e2b
+// client mints a client certificate from it and dials with full mTLS — no
+// error, even though no gateway is listening (grpc.NewClient is lazy).
+// The CA candidate paths are redirected to a temp dir so the test does not
+// depend on the host's /var/lib/k8e state.
+func TestEmbeddedGatewayClientMintsCert(t *testing.T) {
+	dir := t.TempDir()
+	certFile, keyFile := genTestCA(t, dir)
+
+	prev := sandboxCACandidates
+	sandboxCACandidates = [][2]string{{certFile, keyFile}}
+	defer func() { sandboxCACandidates = prev }()
+
+	c, err := embeddedGatewayClient("127.0.0.1:1", false)
+	if err != nil {
+		t.Fatalf("embedded gateway client with CA present: %v", err)
+	}
+	if c == nil {
+		t.Fatal("client must not be nil")
+	}
+	c.Close()
+}
+
+// TestEmbeddedGatewayClientFallbackWithoutCA pins the fallback: no CA pair
+// and LocalAuth enabled → the legacy cert-less local client is used (lazy
+// dial, no error). With LocalAuth DISABLED the same missing CA is a hard
+// error — the gateway would reject the cert-less client, so failing loudly
+// at startup beats a silently broken e2b surface.
+func TestEmbeddedGatewayClientFallbackWithoutCA(t *testing.T) {
+	// Neutralize an ambient K8E_SANDBOX_APIKEY: the legacy fallback resolves
+	// credentials from the environment, and a set key would push it down the
+	// remote-login path instead of the local client.
+	t.Setenv("K8E_SANDBOX_APIKEY", "")
+
+	dir := t.TempDir()
+	prev := sandboxCACandidates
+	sandboxCACandidates = [][2]string{{filepath.Join(dir, "missing.crt"), filepath.Join(dir, "missing.key")}}
+	defer func() { sandboxCACandidates = prev }()
+
+	// Shrink the wait: the CA will not appear.
+	oldWait := e2bCAWaitTimeout
+	e2bCAWaitTimeout = 50 * time.Millisecond
+	defer func() { e2bCAWaitTimeout = oldWait }()
+
+	c, err := embeddedGatewayClient("127.0.0.1:1", false)
+	if err != nil {
+		t.Fatalf("fallback with LocalAuth enabled: %v", err)
+	}
+	c.Close()
+
+	if _, err := embeddedGatewayClient("127.0.0.1:1", true); err == nil {
+		t.Fatal("fallback with LocalAuth disabled must be a hard error")
 	}
 }

@@ -246,16 +246,17 @@ func run(app *cli.Context, cfg *cmds.Server, leaderControllers server.CustomCont
 		GRPCPort:       cfg.SandboxGRPCPort,
 		Namespace:      cfg.SandboxNamespace,
 		// Server-side snapshot layer registry lives under the data dir.
-		LayerStoreDir:         filepath.Join(cfg.DataDir, "server", "sandbox-layers"),
-		CiliumDNSProxyEnabled: cfg.CiliumDNSProxyEnabled,
-		DisableE2B:            cfg.DisableE2B,
-		E2BListen:             cfg.E2BListen,
-		E2BAPIKey:             cfg.E2BAPIKey,
-		AdvertiseHostname:     cfg.SandboxAdvertiseHostname,
-		ExposeBaseURL:         cfg.SandboxExposeBaseURL,
-		SkipTLSMirror:         cfg.SkipTLSMirror,
+		LayerStoreDir:               filepath.Join(cfg.DataDir, "server", "sandbox-layers"),
+		CiliumDNSProxyEnabled:       cfg.CiliumDNSProxyEnabled,
+		DisableE2B:                  cfg.DisableE2B,
+		E2BListen:                   cfg.E2BListen,
+		E2BAPIKey:                   cfg.E2BAPIKey,
+		DisableLocalAuth:            cfg.SandboxDisableLocalAuth,
+		AdvertiseHostname:           cfg.SandboxAdvertiseHostname,
+		ExposeBaseURL:               cfg.SandboxExposeBaseURL,
+		SkipTLSMirror:               cfg.SkipTLSMirror,
 		SkipEndpointSliceController: cfg.SkipEndpointSlice,
-		SkipNodeRuntimeLabels:  cfg.SkipNodeRuntimeLabels,
+		SkipNodeRuntimeLabels:       cfg.SkipNodeRuntimeLabels,
 	}
 	serverConfig.ControlConfig.EtcdExposeMetrics = cfg.EtcdExposeMetrics
 	serverConfig.ControlConfig.EtcdDisableSnapshots = cfg.EtcdDisableSnapshots

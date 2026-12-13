@@ -120,6 +120,7 @@ type Server struct {
 	DisableE2B               bool
 	E2BListen                string
 	E2BAPIKey                string
+	SandboxDisableLocalAuth  bool
 	SandboxDefaultRuntime    string
 	SandboxDefaultImage      string
 	SandboxDefaultCPU        string
@@ -580,6 +581,12 @@ var ServerFlags = []cli.Flag{
 		Usage:       "(sandbox) API key for the embedded E2B-compatible server (KIP-18). Official e2b SDKs require \"e2b_\" + hex (client-side validateApiKey); configure the bare hex token (or omit this flag and let the server load keys from the sandbox-apikeys Secret created by `k8e sandbox-apikey create`). Pass the JSON e2b_key field to the SDK. K8E_E2B_APIKEY, K8E_SANDBOX_APIKEY",
 		Destination: &ServerConfig.E2BAPIKey,
 		EnvVar:      "K8E_E2B_APIKEY,K8E_SANDBOX_APIKEY",
+	},
+	&cli.BoolFlag{
+		Name:        "sandbox-disable-local-auth",
+		Usage:       "(sandbox) Require full mTLS (a client certificate) from EVERY gRPC gateway peer, including loopback. By default the gateway trusts loopback peers with no client certificate (LocalAuth), which is what the embedded e2b server and a local k8e-sandbox-cli dial with. With this flag set, those callers must present a certificate signed by the sandbox CA: the embedded e2b client mints one from the sandbox CA at startup, but a local k8e-sandbox-cli (no client cert) will be REJECTED until it authenticates with an API key (remote mode) — do not set this flag on a node where the CLI is used in local mode. K8E_SANDBOX_DISABLE_LOCAL_AUTH",
+		Destination: &ServerConfig.SandboxDisableLocalAuth,
+		EnvVar:      "K8E_SANDBOX_DISABLE_LOCAL_AUTH",
 	},
 	&cli.StringFlag{
 		Name:        "sandbox-default-runtime",
