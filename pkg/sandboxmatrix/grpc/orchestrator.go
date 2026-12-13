@@ -533,11 +533,10 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	}
 
 	now := time.Now()
-	// Use request allowed_hosts; fall back to SandboxMatrix.spec.defaultAllowedHosts.
+	// Request allowed_hosts; the template's allowlist and the
+	// SandboxMatrix.spec.defaultAllowedHosts fill in that order (most
+	// specific first) below, once the template is resolved.
 	allowedHosts := req.AllowedHosts
-	if len(allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
-		allowedHosts = matrixDefaultHosts
-	}
 	if err := validateSecretRefs(req.SecretRefs); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "secret_refs: %v", err)
 	}
@@ -563,6 +562,41 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 		tenantID = bound
 	}
 
+	// KIP-31 M0: resolve the template reference server-side, in the gateway,
+	// so the e2b layer and the native gRPC surface resolve identically (the
+	// SandboxTemplate CRD is the single source of truth). A resolved template
+	// pins the image, runtime class and resources, bakes its env into the
+	// session (caller env wins per key) and fills the egress allowlist.
+	cpu, memory := matrixCPU, matrixMemory
+	sessionEnv := req.Env
+	if req.GetTemplate() != "" || req.GetTemplateTag() != "" {
+		tpl, err := o.resolveTemplate(ctx, req.GetTemplate(), req.GetTemplateTag(), tenantID)
+		if err != nil {
+			return nil, err
+		}
+		if tpl != nil {
+			if tpl.RuntimeClass != "" {
+				runtimeClass = tpl.RuntimeClass
+			}
+			if tpl.Image != "" {
+				image = tpl.Image
+			}
+			if tpl.CPU != "" {
+				cpu = tpl.CPU
+			}
+			if tpl.Memory != "" {
+				memory = tpl.Memory
+			}
+			if len(tpl.AllowedHosts) > 0 && len(allowedHosts) == 0 {
+				allowedHosts = tpl.AllowedHosts
+			}
+			sessionEnv = mergeTemplateEnv(tpl.Env, req.Env)
+		}
+	}
+	if len(allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
+		allowedHosts = matrixDefaultHosts
+	}
+
 	session := &sandboxv1.SandboxSession{
 		TypeMeta:   metav1.TypeMeta{APIVersion: sandboxAPIVersion, Kind: "SandboxSession"},
 		ObjectMeta: metav1.ObjectMeta{Name: sessionID, Namespace: o.namespace},
@@ -571,7 +605,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 			AllowedHosts: allowedHosts,
 			RuntimeClass: runtimeClass,
 			Depth:        0,
-			Env:          req.Env,
+			Env:          sessionEnv,
 			SecretRefs:   pbSecretRefsToAPI(req.SecretRefs),
 		},
 	}
@@ -594,7 +628,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// dedicated session PVC attached. A running pod's volumes are fixed at boot,
 	// so persistency cannot be added after the fact — the pool exists to make it
 	// cheap.
-	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, matrixCPU, matrixMemory, image)
+	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, cpu, memory, image)
 	if err != nil {
 		// A failed claim leaves two objects behind: the session CRD created
 		// above, and (on the cold path) the workspace PVC that
