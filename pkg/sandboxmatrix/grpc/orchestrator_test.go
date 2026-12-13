@@ -1786,3 +1786,102 @@ func capacityTestPods(t *testing.T, k8s *kubefake.Clientset, name string, phase 
 		}
 	}
 }
+
+// TestPollRunCrossTenantDenied verifies PollRun resolves the run's session
+// through the tenant gate before it contacts sandboxd. The run registry maps
+// run_id → session_id without any tenant information, so without the explicit
+// check a run from another tenant would be polled straight from the registry.
+func TestPollRunCrossTenantDenied(t *testing.T) {
+	o := newTestOrchestrator()
+	ctx := context.Background()
+	if _, err := o.CreateSessionWithTTL(ctx, &pb.CreateSessionRequest{SessionId: "poll-acme", TenantId: "acme"}, 0); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	const runID = "poll-acme-bg-1"
+	o.mu.Lock()
+	o.runRegistry[runID] = "poll-acme"
+	o.mu.Unlock()
+
+	// A caller from another tenant must get NotFound, and the denial must
+	// happen before any sandboxd contact: the session has no pod IP, so an
+	// authorized caller fails with the pod-IP error instead.
+	_, err := o.PollRun(contextWithCallerTenant(ctx, "other"), runID)
+	if status.Code(err) != codes.NotFound || !strings.Contains(fmt.Sprint(err), "run "+runID) {
+		t.Fatalf("cross-tenant poll: got %v, want NotFound naming run %s", err, runID)
+	}
+
+	// The owner (and an unbound caller) passes the ownership gate and fails
+	// further down the stack instead, proving the denial is the tenant gate
+	// rather than a missing run.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"owner", contextWithCallerTenant(ctx, "acme")},
+		{"unbound", ctx},
+	} {
+		_, err := o.PollRun(tc.ctx, runID)
+		if err == nil {
+			t.Fatalf("%s: expected the pod-IP error, got success", tc.name)
+		}
+		if status.Code(err) == codes.NotFound && strings.Contains(fmt.Sprint(err), "run "+runID) {
+			t.Fatalf("%s: ownership gate must not fire for its own run, got %v", tc.name, err)
+		}
+	}
+}
+
+// TestRunSubAgentCrossTenantDenied is the regression test for the sub-agent
+// gate: RunSubAgent resolves the parent through the tenant-gated getSession, so
+// a caller from another tenant must not be able to fork a child off a session
+// it cannot see (and thereby inherit its workspace PVC and pod IP).
+func TestRunSubAgentCrossTenantDenied(t *testing.T) {
+	o := newTestOrchestrator()
+	ctx := context.Background()
+	parent := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": testAPIVer,
+		"kind":       "SandboxSession",
+		"metadata":   map[string]interface{}{"name": "parent-acme", "namespace": sandboxNS},
+		"spec":       map[string]interface{}{"depth": int64(0), "runtimeClass": "gvisor", "tenantID": "acme"},
+		"status":     map[string]interface{}{"workspacePVC": "workspace-parent-acme", "podIP": "10.0.0.9"},
+	}}
+	if _, err := o.dynamic.Resource(sessionGVR).Namespace(sandboxNS).Create(ctx, parent, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create parent: %v", err)
+	}
+
+	// A caller from another tenant gets NotFound, not a child session.
+	_, err := o.RunSubAgent(contextWithCallerTenant(ctx, "other"), &pb.RunSubAgentRequest{ParentSessionId: "parent-acme"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant RunSubAgent: got %v, want NotFound", err)
+	}
+	// No child session was created for the foreign tenant.
+	sessions, err := o.dynamic.Resource(sessionGVR).Namespace(sandboxNS).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list sessions: %v", err)
+	}
+	for _, s := range sessions.Items {
+		if strings.Contains(s.GetName(), "-sub-") {
+			t.Fatalf("unexpected sub-agent session %s for a cross-tenant caller", s.GetName())
+		}
+	}
+
+	// The owner and an unbound caller still can.
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"owner", contextWithCallerTenant(ctx, "acme")},
+		{"unbound", ctx},
+	} {
+		resp, err := o.RunSubAgent(tc.ctx, &pb.RunSubAgentRequest{ParentSessionId: "parent-acme"})
+		if err != nil {
+			t.Fatalf("%s RunSubAgent: %v", tc.name, err)
+		}
+		child, err := o.getSessionRaw(ctx, resp.SessionId)
+		if err != nil {
+			t.Fatalf("%s child lookup: %v", tc.name, err)
+		}
+		if child.Spec.TenantID != "acme" {
+			t.Fatalf("%s child tenant: got %q, want acme (inherited from parent)", tc.name, child.Spec.TenantID)
+		}
+	}
+}

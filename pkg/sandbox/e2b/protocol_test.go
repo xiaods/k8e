@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -77,6 +78,36 @@ func TestEnvdTokenMintVerify(t *testing.T) {
 	}
 	if verifyEnvdToken("other", "sandbox-1", token) {
 		t.Fatal("token must not verify with a different secret")
+	}
+}
+
+// TestEnvdTokenV2MintVerify pins the versioned token value: v2_ prefix, HMAC
+// keyed by the signing secret and the sandbox id, and no cross-sandbox or
+// cross-secret reuse. The v2 value must also differ from the v1 derivation
+// for the same sandbox, so a legacy token can never be mistaken for a v2 one.
+func TestEnvdTokenV2MintVerify(t *testing.T) {
+	token := envdTokenV2Value("secret", "sandbox-1")
+	if !strings.HasPrefix(token, envdTokenPrefixV2) {
+		t.Fatalf("v2 token = %q, want %q prefix", token, envdTokenPrefixV2)
+	}
+	if token == mintEnvdToken("secret", "sandbox-1") {
+		t.Fatal("v2 token must differ from the v1 derivation")
+	}
+	if !verifyEnvdTokenV2("secret", "sandbox-1", token) {
+		t.Fatal("v2 token should verify")
+	}
+	if verifyEnvdTokenV2("secret", "sandbox-2", token) {
+		t.Fatal("v2 token for sandbox-1 must not verify for sandbox-2")
+	}
+	if verifyEnvdTokenV2("other", "sandbox-1", token) {
+		t.Fatal("v2 token must not verify with a different secret")
+	}
+	if verifyEnvdTokenV2("secret", "sandbox-1", token[len(envdTokenPrefixV2):]) {
+		t.Fatal("the bare v1-shaped hex must not verify as v2")
+	}
+	// The v1 verifier must not accept a v2 token either.
+	if verifyEnvdToken("secret", "sandbox-1", token) {
+		t.Fatal("v1 verifier must not accept a v2 token")
 	}
 }
 

@@ -147,3 +147,53 @@ func TestRegistryPutCopiesEntry(t *testing.T) {
 		t.Fatalf("mutating the caller's metadata after put() changed the stored name: got %q", stored.metadata["name"])
 	}
 }
+
+// TestRegistryEnvdTokenRoundTrip pins the in-memory issuance record store:
+// put then get returns the same record, and the record is keyed by sandbox.
+func TestRegistryEnvdTokenRoundTrip(t *testing.T) {
+	r := newSandboxRegistry()
+	issued := time.Now().Truncate(time.Second)
+	rec := envdTokenRecord{IssuedAt: issued, ExpiresAt: issued.Add(envdTokenTTL), Caller: "tenant-a"}
+	r.putEnvdToken("s1", rec)
+
+	got, ok := r.envdToken("s1")
+	if !ok {
+		t.Fatal("envdToken(s1) not found")
+	}
+	if !got.IssuedAt.Equal(rec.IssuedAt) || !got.ExpiresAt.Equal(rec.ExpiresAt) || got.Caller != "tenant-a" {
+		t.Fatalf("record = %+v, want %+v", got, rec)
+	}
+	if _, ok := r.envdToken("s2"); ok {
+		t.Fatal("envdToken(s2) must not find s1's record")
+	}
+}
+
+// TestRegistryEnvdTokenDiesWithSession pins the binding to a live session:
+// deleting the sandbox drops the issuance record, so a token cannot outlive
+// the session it was minted for.
+func TestRegistryEnvdTokenDiesWithSession(t *testing.T) {
+	r := newSandboxRegistry()
+	r.put(&registryEntry{sandboxID: "s1"})
+	r.putEnvdToken("s1", envdTokenRecord{IssuedAt: time.Now(), ExpiresAt: time.Now().Add(envdTokenTTL)})
+
+	r.del("s1")
+	if _, ok := r.envdToken("s1"); ok {
+		t.Fatal("issuance record must be dropped when the sandbox is deleted")
+	}
+}
+
+// TestRegistryEnvdTokenDoesNotConjureEntry pins why the records live in their
+// own map: minting a token for a natively-created session (no registry entry)
+// must not create one — an entry would make a later connect extend the native
+// sandbox's deadline and subject it to the GC kill.
+func TestRegistryEnvdTokenDoesNotConjureEntry(t *testing.T) {
+	r := newSandboxRegistry()
+	r.putEnvdToken("native-1", envdTokenRecord{IssuedAt: time.Now(), ExpiresAt: time.Now().Add(envdTokenTTL)})
+
+	if _, ok := r.get("native-1"); ok {
+		t.Fatal("token mint must not conjure a registry entry")
+	}
+	if got := r.deadlineOf("native-1"); !got.IsZero() {
+		t.Fatalf("deadline = %v, want zero", got)
+	}
+}

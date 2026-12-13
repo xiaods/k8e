@@ -26,6 +26,12 @@ const (
 	// e2bNameIndexAnnotation maps metadata.name → sandboxID (idempotent
 	// create) so any node can resolve the name without its own map.
 	e2bNameIndexAnnotation = "sandbox.k8e.io/e2b-name"
+	// e2bTokenAnnotation carries the JSON-serialized envdTokenRecord: the
+	// server-side issuance record that gates envd access-token verification.
+	// It is deliberately a SEPARATE annotation from e2bState so the deadline
+	// / pause / metadata read-modify-write cycle (which round-trips through
+	// registryEntry) can never drop the token record by accident.
+	e2bTokenAnnotation = "sandbox.k8e.io/e2b-token"
 )
 
 var (
@@ -240,6 +246,9 @@ func (s *crdStateStore) del(sandboxID string) {
 	}
 	delete(ann, e2bStateAnnotation)
 	delete(ann, e2bNameIndexAnnotation)
+	// The token record dies with the session: a destroyed sandbox's envd
+	// access token must not keep verifying.
+	delete(ann, e2bTokenAnnotation)
 	u.SetAnnotations(ann)
 	_, _ = s.dyn.Resource(sessionGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
 	s.mu.Lock()
@@ -313,4 +322,49 @@ func (s *crdStateStore) markPaused(sandboxID string, paused bool) {
 func (s *crdStateStore) isPaused(sandboxID string) bool {
 	e, ok := s.get(sandboxID)
 	return ok && e.pausedByUser
+}
+
+// putEnvdToken records the envd access-token issuance on the session CRD as
+// its own annotation. Read-modify-write like every other annotation writer;
+// minting happens right after a confirmed session RPC, so the CRD exists.
+func (s *crdStateStore) putEnvdToken(sandboxID string, rec envdTokenRecord) {
+	ctx := context.Background()
+	u := s.getSession(ctx, sandboxID)
+	if u == nil {
+		return
+	}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	ann := u.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	ann[e2bTokenAnnotation] = string(raw)
+	u.SetAnnotations(ann)
+	_, _ = s.dyn.Resource(sessionGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+}
+
+// envdToken reads the recorded envd access-token issuance from the session
+// CRD. A session without the annotation (natively created, or pre-dating the
+// token gate) has no record and v2 tokens for it are refused.
+func (s *crdStateStore) envdToken(sandboxID string) (envdTokenRecord, bool) {
+	u := s.getSession(context.Background(), sandboxID)
+	if u == nil {
+		return envdTokenRecord{}, false
+	}
+	ann := u.GetAnnotations()
+	if ann == nil {
+		return envdTokenRecord{}, false
+	}
+	raw, ok := ann[e2bTokenAnnotation]
+	if !ok || raw == "" {
+		return envdTokenRecord{}, false
+	}
+	var rec envdTokenRecord
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		return envdTokenRecord{}, false
+	}
+	return rec, true
 }

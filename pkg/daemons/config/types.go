@@ -268,6 +268,15 @@ type SandboxConfig struct {
 	// are created with `k8e sandbox-apikey create`. Empty static key plus
 	// empty Secret rejects every control-plane request with 401.
 	E2BAPIKey string
+	// DisableLocalAuth turns off the gateway's loopback exemption
+	// (--sandbox-disable-local-auth / K8E_SANDBOX_DISABLE_LOCAL_AUTH): every
+	// gRPC peer, including loopback, must then present a client certificate
+	// signed by the sandbox CA. Default false preserves LocalAuth. The
+	// embedded e2b client mints such a certificate from the sandbox CA at
+	// startup; a local k8e-sandbox-cli (which dials loopback with no client
+	// cert) is rejected while this is set unless it authenticates with an
+	// API key.
+	DisableLocalAuth bool
 	// AdvertiseHostname is the external DNS name (or IP) remote clients dial to reach
 	// the sandbox gRPC gateway; it is added to the gateway's server cert SANs. In AWS
 	// the host's interfaces only carry private VPC IPs, so the public domain/EIP must be

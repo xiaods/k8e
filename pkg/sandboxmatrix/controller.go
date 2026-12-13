@@ -77,11 +77,16 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 		AdvertiseHostname: cfg.AdvertiseHostname,
 		ExposeBaseURL:     cfg.ExposeBaseURL,
 		AdvertiseIP:       cfg.AdvertiseIP,
-		// The embedded e2b server (same host process) dials the gateway over
-		// loopback with CA trust but NO client certificate (see
-		// runEmbeddedE2B / newLocalClient). LocalAuth permits exactly those
-		// loopback connections; every remote peer still requires full mTLS.
-		LocalAuth: true,
+		// Loopback peers with no client certificate are trusted only while
+		// LocalAuth is on (default). --sandbox-disable-local-auth turns the
+		// exemption off so every peer — loopback included — must present a
+		// client certificate signed by the sandbox CA. The embedded e2b server
+		// (same host process) is ready for that: runEmbeddedE2B mints itself a
+		// client cert from the sandbox CA before dialing the gateway over
+		// loopback. A local k8e-sandbox-cli in local mode does NOT present a
+		// certificate, so disabling LocalAuth rejects it unless it
+		// authenticates with an API key (remote mode) — see the flag's Usage.
+		LocalAuth: !cfg.DisableLocalAuth,
 	})
 	go func() {
 		if err := srv.Start(ctx); err != nil {

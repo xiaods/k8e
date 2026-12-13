@@ -23,6 +23,22 @@ const (
 	e2bAPIKeyReload     = 30 * time.Second
 )
 
+// sandboxCACandidates are the paths where the sandbox gateway's CA pair is
+// written (pkg/sandboxmatrix/controller.go tlsDir, which mirrors the server
+// data dir's tls/). The same list resolveSigningSecret uses for the e2b
+// signing key — the CA cert/key is the gateway's trust anchor and the
+// embedded client mints its own client certificate from it so the dial
+// passes full mTLS even when loopback LocalAuth is disabled.
+var sandboxCACandidates = [][2]string{
+	{"/var/lib/k8e/server/tls/sandbox-ca.crt", "/var/lib/k8e/server/tls/sandbox-ca.key"},
+	{"/etc/k8e/tls/sandbox-ca.crt", "/etc/k8e/tls/sandbox-ca.key"},
+}
+
+// e2bCAWaitTimeout bounds the wait for the gateway's CA pair. The gateway
+// goroutine (sandboxmatrix.Register) creates it in Start; the embedded e2b
+// client dials the same process, so the wait is normally one poll.
+var e2bCAWaitTimeout = 30 * time.Second
+
 // runEmbeddedE2B starts the KIP-18 E2B-compatible HTTP server inside the
 // k8e-server process (on by default; --disable-e2b to turn off). It dials
 // the in-process sandbox gRPC gateway over loopback — the gateway is started
@@ -45,9 +61,15 @@ func runEmbeddedE2B(ctx context.Context, cfg config.SandboxConfig, kubeconfig st
 	}
 	gatewayAddr := fmt.Sprintf("127.0.0.1:%d", cfg.GRPCPort)
 
-	// The in-process gateway uses mTLS with loopback LocalAuth (the sandbox
-	// client's NewClient resolves local credentials from the server TLS dir).
-	c, err := client.NewClientWithEndpoint(gatewayAddr, "")
+	// The in-process gateway uses mTLS. The embedded client presents a client
+	// certificate minted from the sandbox CA (whose key this same process
+	// already holds), so the dial passes FULL mTLS verification — this is what
+	// makes --sandbox-disable-local-auth safe: with it set, the gateway's
+	// loopback exemption is off and a cert-less client would be rejected.
+	// When the CA pair cannot be minted from (gateway not up yet, or its files
+	// unreadable), fall back to the cert-less local client, which only works
+	// while LocalAuth stays enabled.
+	c, err := embeddedGatewayClient(gatewayAddr, cfg.DisableLocalAuth)
 	if err != nil {
 		logrus.Errorf("e2b (embedded): connect to local gateway %s: %v", gatewayAddr, err)
 		return
@@ -112,6 +134,61 @@ func resolveEmbeddedAPIKey(configured string) string {
 		return key
 	}
 	return strings.TrimSpace(os.Getenv("K8E_SANDBOX_APIKEY"))
+}
+
+// embeddedGatewayClient builds the loopback gateway client for the embedded
+// e2b server: a client certificate minted from the sandbox CA when the CA
+// pair is available (waiting bounded for the gateway goroutine to write it),
+// otherwise the legacy cert-less local client. localAuthDisabled only
+// sharpens the log messages — with LocalAuth off the fallback client cannot
+// authenticate, and the operator must see why the e2b surface is failing.
+func embeddedGatewayClient(gatewayAddr string, localAuthDisabled bool) (*client.Client, error) {
+	caCertFile, caKeyFile, ok := waitForSandboxCA(e2bCAWaitTimeout)
+	if ok {
+		cert, merr := client.MintLocalClientCert(caCertFile, caKeyFile)
+		if merr == nil {
+			c, cerr := client.NewLocalClientWithCert(gatewayAddr, caCertFile, cert)
+			if cerr == nil {
+				logrus.Infof("e2b (embedded): gateway client authenticated with a client cert minted from %s", caCertFile)
+				return c, nil
+			}
+			merr = cerr
+		}
+		if localAuthDisabled {
+			logrus.Errorf("e2b (embedded): client cert mint failed (%v) and --sandbox-disable-local-auth is set: the gateway rejects cert-less loopback clients, so the e2b surface cannot serve until the mint succeeds (restart to retry)", merr)
+			return nil, merr
+		}
+		logrus.Warnf("e2b (embedded): client cert mint failed (%v); falling back to the cert-less loopback client (works only while LocalAuth is enabled)", merr)
+	} else if localAuthDisabled {
+		logrus.Errorf("e2b (embedded): sandbox CA not found and --sandbox-disable-local-auth is set: the gateway rejects cert-less loopback clients, so the e2b surface cannot serve until the gateway has written its CA (restart to retry)")
+		return nil, fmt.Errorf("sandbox CA pair not found under the known tls dirs")
+	} else {
+		logrus.Warnf("e2b (embedded): sandbox CA not found after %s; falling back to the cert-less loopback client (works only while LocalAuth is enabled)", e2bCAWaitTimeout)
+	}
+	return client.NewClientWithEndpoint(gatewayAddr, "")
+}
+
+// waitForSandboxCA polls the known CA locations until both files exist or
+// the timeout passes. The gateway creates the pair during its Start, which
+// races this goroutine on boot.
+func waitForSandboxCA(wait time.Duration) (caCertFile, caKeyFile string, ok bool) {
+	deadline := time.Now().Add(wait)
+	for {
+		for _, pair := range sandboxCACandidates {
+			if fileExists(pair[0]) && fileExists(pair[1]) {
+				return pair[0], pair[1], true
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return "", "", false
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+func fileExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir()
 }
 
 // e2bAPIKeyCache is the last authoritative sandbox-apikeys snapshot. The

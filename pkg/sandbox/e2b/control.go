@@ -90,7 +90,7 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key stri
 			s.registry.extendDeadline(id, timeoutSeconds)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
-			_ = json.NewEncoder(w).Encode(s.sessionView(sess))
+			_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
 			return true
 		}
 	}
@@ -168,7 +168,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(s.sessionView(sess))
+	_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
 	_ = resp
 }
 
@@ -223,7 +223,7 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(s.sessionView(sess))
+	_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
 }
 
 // handleGet implements GET /e2b/api/sandboxes/:id.
@@ -284,6 +284,17 @@ func (s *Server) handleTimeout(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.registry.extendDeadline(id, body.Timeout)
 		}
+		// keepAlive: a timeout refresh re-arms the envd token's TTL so a
+		// long-lived sandbox that is kept alive does not lose its envd access
+		// while the original issuance ages out. The issuing caller binding is
+		// preserved — the refresher may be a different (equally authorized)
+		// key than the original minter.
+		if rec, ok := s.registry.envdToken(id); ok {
+			now := time.Now()
+			rec.IssuedAt = now
+			rec.ExpiresAt = now.Add(envdTokenTTL)
+			s.registry.putEnvdToken(id, rec)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -332,7 +343,7 @@ func (s *Server) handleResume(w http.ResponseWriter, r *http.Request) {
 	s.sandboxd.invalidatePodIP(id)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(s.sessionView(sess))
+	_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
 }
 
 // handleMetrics implements GET /e2b/api/sandboxes/:id/metrics. K8E has no

@@ -169,3 +169,56 @@ func TestCRDStateStoreMissingSession(t *testing.T) {
 	// put on a missing session must not panic (best-effort write fails).
 	s.put(&registryEntry{sandboxID: "no-such"})
 }
+
+// TestCRDStateStoreEnvdTokenRoundTrip pins the CRD-backed issuance record:
+// it rides its own annotation on the session CRD, so every control-plane
+// node reads the same token state.
+func TestCRDStateStoreEnvdTokenRoundTrip(t *testing.T) {
+	s := newTestCRDStore(t)
+	seedSession(t, s, "s1")
+
+	issued := time.Now().Truncate(time.Second)
+	rec := envdTokenRecord{IssuedAt: issued, ExpiresAt: issued.Add(envdTokenTTL), Caller: "tenant-a"}
+	s.putEnvdToken("s1", rec)
+
+	got, ok := s.envdToken("s1")
+	if !ok {
+		t.Fatal("envdToken(s1) not found")
+	}
+	if !got.IssuedAt.Equal(rec.IssuedAt) || !got.ExpiresAt.Equal(rec.ExpiresAt) || got.Caller != "tenant-a" {
+		t.Fatalf("record = %+v, want %+v", got, rec)
+	}
+	if _, ok := s.envdToken("no-such"); ok {
+		t.Fatal("envdToken on missing session must be false")
+	}
+}
+
+// TestCRDStateStoreEnvdTokenSurvivesDeadlineWrites is the reason the token
+// record lives in its own annotation: the deadline / pause round-trip (which
+// marshals the whole e2bState payload) must not drop it.
+func TestCRDStateStoreEnvdTokenSurvivesDeadlineWrites(t *testing.T) {
+	s := newTestCRDStore(t)
+	seedSession(t, s, "s1")
+	s.putEnvdToken("s1", envdTokenRecord{IssuedAt: time.Now(), ExpiresAt: time.Now().Add(envdTokenTTL), Caller: "tenant-a"})
+
+	s.extendDeadline("s1", 120)
+	s.markPaused("s1", true)
+	s.clearDeadline("s1")
+
+	if _, ok := s.envdToken("s1"); !ok {
+		t.Fatal("issuance record must survive deadline/pause writes")
+	}
+}
+
+// TestCRDStateStoreEnvdTokenDiesWithSession: destroying the sandbox drops the
+// annotation, so the token cannot outlive the session.
+func TestCRDStateStoreEnvdTokenDiesWithSession(t *testing.T) {
+	s := newTestCRDStore(t)
+	seedSession(t, s, "s1")
+	s.putEnvdToken("s1", envdTokenRecord{IssuedAt: time.Now(), ExpiresAt: time.Now().Add(envdTokenTTL)})
+
+	s.del("s1")
+	if _, ok := s.envdToken("s1"); ok {
+		t.Fatal("issuance record must be dropped when the session is deleted")
+	}
+}

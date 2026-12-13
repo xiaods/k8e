@@ -200,3 +200,105 @@ func TestConfirmActionApprovalIDIsRandom(t *testing.T) {
 		t.Fatalf("approval ID %q is too short to be a capability", a.ApprovalId)
 	}
 }
+
+// TestApproveActionCrossTenantDenied verifies Approve gates on the approval's
+// session like ConfirmAction does: Approve matches by approval ID only, so
+// without the gate a second tenant could settle another tenant's confirmation
+// flow. Approval IDs are bearer capabilities, so a denial is NotFound (the
+// caller must not learn the approval exists) and consumes the approval.
+func TestApproveActionCrossTenantDenied(t *testing.T) {
+	o := newTestOrchestrator()
+	ctx := context.Background()
+	if _, err := o.CreateSessionWithTTL(ctx, &pb.CreateSessionRequest{SessionId: "approve-acme", TenantId: "acme"}, 0); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	foreign, err := o.ConfirmAction(ctx, &pb.ConfirmActionRequest{SessionId: "approve-acme", Action: "deploy"})
+	if err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	if _, err := o.ApproveAction(contextWithCallerTenant(ctx, "other"), &pb.ApproveActionRequest{ApprovalId: foreign.ApprovalId, Approved: true}); err == nil {
+		t.Fatal("cross-tenant approve: expected error, got success")
+	} else if status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant approve: got %v, want NotFound", err)
+	}
+	// The denied approval must be consumed: a leaked capability a second tenant
+	// could reach has already leaked, so it must not survive for its owner.
+	if _, err := o.ApproveAction(ctx, &pb.ApproveActionRequest{ApprovalId: foreign.ApprovalId, Approved: true}); err == nil {
+		t.Fatal("consumed approval: expected NotFound, got success")
+	}
+
+	// The owner and an unbound caller may still approve their own approvals.
+	owned, err := o.ConfirmAction(contextWithCallerTenant(ctx, "acme"), &pb.ConfirmActionRequest{SessionId: "approve-acme", Action: "deploy"})
+	if err != nil {
+		t.Fatalf("register owner: %v", err)
+	}
+	if _, err := o.ApproveAction(contextWithCallerTenant(ctx, "acme"), &pb.ApproveActionRequest{ApprovalId: owned.ApprovalId, Approved: true}); err != nil {
+		t.Fatalf("owner approve: %v", err)
+	}
+	unbound, err := o.ConfirmAction(ctx, &pb.ConfirmActionRequest{SessionId: "approve-acme", Action: "deploy"})
+	if err != nil {
+		t.Fatalf("register unbound: %v", err)
+	}
+	if _, err := o.ApproveAction(ctx, &pb.ApproveActionRequest{ApprovalId: unbound.ApprovalId, Approved: true}); err != nil {
+		t.Fatalf("unbound approve: %v", err)
+	}
+
+	// An approval for a session the caller cannot see is also refused when the
+	// session exists but the approval predates a tenant binding change.
+	stray, err := o.ConfirmAction(ctx, &pb.ConfirmActionRequest{SessionId: "approve-acme", Action: "deploy"})
+	if err != nil {
+		t.Fatalf("register stray: %v", err)
+	}
+	if _, err := o.ApproveAction(contextWithCallerTenant(ctx, "other"), &pb.ApproveActionRequest{ApprovalId: stray.ApprovalId}); status.Code(err) != codes.NotFound {
+		t.Fatalf("stray approval: got %v, want NotFound", err)
+	}
+}
+
+// TestGetPodIPCacheIsTenantGated verifies a cached pod IP is only served to a
+// caller that may see the session: the cache is keyed by session ID, so without
+// the gate a cached entry for tenant A would hand tenant B the sandboxd address
+// behind every file/exec/transcript/events/process/terminal RPC.
+func TestGetPodIPCacheIsTenantGated(t *testing.T) {
+	s := newTestServer()
+	ctx := context.Background()
+	if _, err := s.orch.CreateSessionWithTTL(ctx, &pb.CreateSessionRequest{SessionId: "podip-acme", TenantId: "acme"}, 0); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	stubSessionPodIP(ctx, t, s.orch, "podip-acme", "127.0.0.1")
+
+	acme := contextWithCallerTenant(ctx, "acme")
+	other := contextWithCallerTenant(ctx, "other")
+
+	// Prime the cache as the owner.
+	if ip, err := s.getPodIP(acme, "podip-acme"); err != nil || ip != "127.0.0.1" {
+		t.Fatalf("owner getPodIP: got %q %v, want 127.0.0.1", ip, err)
+	}
+	s.podIPMu.Lock()
+	_, cached := s.podIPCache["podip-acme"]
+	s.podIPMu.Unlock()
+	if !cached {
+		t.Fatal("expected the pod IP to be cached after the owner lookup")
+	}
+
+	// A cached entry must not bypass ownership for another tenant.
+	if _, err := s.getPodIP(other, "podip-acme"); status.Code(err) != codes.NotFound {
+		t.Fatalf("cross-tenant cached getPodIP: got %v, want NotFound", err)
+	}
+	// ... while the owner still gets the fast path.
+	if ip, err := s.getPodIP(acme, "podip-acme"); err != nil || ip != "127.0.0.1" {
+		t.Fatalf("owner cached getPodIP: got %q %v, want 127.0.0.1", ip, err)
+	}
+	// ... and an unbound caller (loopback / key without tenant) keeps full access.
+	if ip, err := s.getPodIP(ctx, "podip-acme"); err != nil || ip != "127.0.0.1" {
+		t.Fatalf("unbound cached getPodIP: got %q %v, want 127.0.0.1", ip, err)
+	}
+	// A session the other tenant owns itself still resolves.
+	if _, err := s.orch.CreateSessionWithTTL(ctx, &pb.CreateSessionRequest{SessionId: "podip-other", TenantId: "other"}, 0); err != nil {
+		t.Fatalf("create other: %v", err)
+	}
+	stubSessionPodIP(ctx, t, s.orch, "podip-other", "127.0.0.2")
+	if ip, err := s.getPodIP(other, "podip-other"); err != nil || ip != "127.0.0.2" {
+		t.Fatalf("own-session getPodIP: got %q %v, want 127.0.0.2", ip, err)
+	}
+}

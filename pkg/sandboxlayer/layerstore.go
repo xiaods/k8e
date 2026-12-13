@@ -12,9 +12,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -23,11 +26,21 @@ import (
 //
 // Layout:
 //
-//	<dir>/layers/<sha256>          immutable published layers
-//	<dir>/staging/                 temporary files before publish
-//	<dir>/manifests/<name>.json    snapshot manifests referencing layers
+//	<dir>/layers/<sha256>            immutable published layers
+//	<dir>/staging/                   temporary files before publish
+//	<dir>/manifests/<name>.json      snapshot manifests referencing layers
+//	<dir>/manifests/<tenant>/<name>  tenant-scoped manifests (KIP-30)
+//
+// Layers are content-addressed and therefore shared across tenants: a digest
+// carries no cross-tenant information. Manifests are the reference layer, so a
+// tenant-scoped Store (see Tenant) namespaces them per tenant.
 type Store struct {
 	dir string
+	// manifestNS is the manifest namespace the store reads and writes. The
+	// top-level store uses <dir>/manifests; a tenant view uses
+	// <dir>/manifests/<tenant>. The layers/ and staging/ trees are always
+	// shared.
+	manifestNS string
 }
 
 // New opens (creating if needed) a layer store at dir.
@@ -37,8 +50,67 @@ func New(dir string) (*Store, error) {
 			return nil, fmt.Errorf("layerstore mkdir %s: %w", sub, err)
 		}
 	}
-	return &Store{dir: dir}, nil
+	return &Store{dir: dir, manifestNS: filepath.Join(dir, "manifests")}, nil
 }
+
+// Tenant returns a view of s whose manifests live under manifests/<tenant>/. The
+// view shares s's layers (content addressing dedups across tenants) but can only
+// reach its own tenant's manifests, so one tenant can never read, overwrite or
+// list another tenant's snapshots. Unbound callers (loopback, or an API key
+// without a tenant) must use the store itself: its global view is the legacy
+// single-tenant behavior.
+func (s *Store) Tenant(tenant string) (*Store, error) {
+	if err := validTenantName(tenant); err != nil {
+		return nil, err
+	}
+	return &Store{dir: s.dir, manifestNS: filepath.Join(s.manifestRoot(), tenant)}, nil
+}
+
+// safeNameRe bounds any caller-controlled identifier that becomes a file or
+// directory name inside the store: no path separators, no traversal, no leading
+// dot. Manifest names and tenant identifiers both must match it, so a caller
+// cannot escape its manifests namespace with "..", "/" or an absolute path.
+var safeNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+
+// validManifestName rejects a snapshot manifest name that could escape the
+// manifests directory. SaveManifest/LoadManifest/DeleteManifest used to Join the
+// caller-supplied name verbatim, so "../../tls/dynamic-cert" published a file
+// outside the store.
+func validManifestName(name string) error {
+	if !safeNameRe.MatchString(name) {
+		return fmt.Errorf("invalid manifest name %q: must match %s", name, safeNameRe)
+	}
+	return nil
+}
+
+// validTenantName rejects a tenant identifier that could escape the manifests
+// root when used as a directory name.
+func validTenantName(tenant string) error {
+	if !safeNameRe.MatchString(tenant) {
+		return fmt.Errorf("invalid tenant %q: must match %s", tenant, safeNameRe)
+	}
+	return nil
+}
+
+// ValidateManifestName is the exported form of validManifestName, so the gRPC
+// gateway can reject the same names at its trust boundary (defense in depth).
+func ValidateManifestName(name string) error { return validManifestName(name) }
+
+// digestRe matches the only digest form the store publishes: 64 lowercase hex
+// characters (sha256, see Digest).
+var digestRe = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
+// isValidDigest reports whether d is a store-published digest. Caller-supplied
+// digests become file names through layerPath, so anything but the published
+// form is refused: "../../../etc/k8e/server/tls/dynamic-cert.json" must never be
+// read as a layer or folded into a published manifest.
+func isValidDigest(d string) bool {
+	return d != "" && d == filepath.Base(d) && digestRe.MatchString(d)
+}
+
+// IsValidDigest is the exported form of isValidDigest, so the gRPC gateway can
+// reject the same digests at its trust boundary (defense in depth).
+func IsValidDigest(d string) bool { return isValidDigest(d) }
 
 // Digest returns the hex sha256 of b.
 func Digest(b []byte) string {
@@ -85,6 +157,9 @@ func (s *Store) Put(content []byte) (string, error) {
 
 // Has reports whether a layer with digest exists.
 func (s *Store) Has(digest string) bool {
+	if !isValidDigest(digest) {
+		return false
+	}
 	_, err := os.Stat(s.layerPath(digest))
 	return err == nil
 }
@@ -135,6 +210,9 @@ func (s *Store) Assemble(digests []string) ([]byte, error) {
 
 // Get returns the (decompressed) layer content for digest.
 func (s *Store) Get(digest string) ([]byte, error) {
+	if !isValidDigest(digest) {
+		return nil, fmt.Errorf("layerstore get %s: not a valid digest", digest)
+	}
 	b, err := os.ReadFile(s.layerPath(digest))
 	if err != nil {
 		return nil, fmt.Errorf("layerstore get %s: %w", digest, err)
@@ -162,6 +240,17 @@ const SquashThreshold = 32
 // When the layer count exceeds SquashThreshold, the layers are squashed into
 // one consolidated layer first (KIP-16 M2 autosquash).
 func (s *Store) SaveManifest(name string, layers []string) error {
+	// The name and every layer digest become file names in the store, so they
+	// are validated before anything is written: a traversal name or digest
+	// would publish or read files outside the store tree.
+	if err := validManifestName(name); err != nil {
+		return err
+	}
+	for _, d := range layers {
+		if !isValidDigest(d) {
+			return fmt.Errorf("layerstore manifest %s: invalid layer digest %q", name, d)
+		}
+	}
 	if len(layers) > SquashThreshold {
 		consolidated, err := s.squash(layers)
 		if err != nil {
@@ -173,6 +262,11 @@ func (s *Store) SaveManifest(name string, layers []string) error {
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err
+	}
+	// A tenant view's manifests dir may not exist yet; the root store's always
+	// does (created by New), and MkdirAll is a no-op then.
+	if err := os.MkdirAll(s.manifestDir(), 0o700); err != nil {
+		return fmt.Errorf("layerstore manifests dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(s.manifestDir(), "manifest-")
 	if err != nil {
@@ -196,6 +290,9 @@ func (s *Store) SaveManifest(name string, layers []string) error {
 
 // LoadManifest reads a manifest by name.
 func (s *Store) LoadManifest(name string) (*Manifest, error) {
+	if err := validManifestName(name); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(filepath.Join(s.manifestDir(), name+".json"))
 	if err != nil {
 		return nil, fmt.Errorf("layerstore manifest %s: %w", name, err)
@@ -209,13 +306,21 @@ func (s *Store) LoadManifest(name string) (*Manifest, error) {
 
 // DeleteManifest removes a manifest by name, releasing its layers for GC.
 func (s *Store) DeleteManifest(name string) error {
+	if err := validManifestName(name); err != nil {
+		return err
+	}
 	return os.Remove(filepath.Join(s.manifestDir(), name+".json"))
 }
 
-// ListManifests returns manifest names (sorted).
+// ListManifests returns manifest names (sorted) in this store's namespace. A
+// tenant view whose namespace does not exist yet reports an empty list: no
+// snapshots have been published for that tenant.
 func (s *Store) ListManifests() ([]string, error) {
 	entries, err := os.ReadDir(s.manifestDir())
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var names []string
@@ -270,22 +375,29 @@ func (s *Store) GC() (int64, error) {
 	return removed, nil
 }
 
-// referencedLayers returns the set of layer digests leased by saved manifests.
+// referencedLayers returns the set of layer digests leased by saved manifests,
+// in EVERY namespace: the root store plus every tenant view. GC runs against
+// the shared layers/ tree, so a layer referenced by any tenant's manifest must
+// survive it.
 func (s *Store) referencedLayers() map[string]bool {
 	referenced := map[string]bool{}
-	names, err := s.ListManifests()
-	if err != nil {
-		return referenced
-	}
-	for _, n := range names {
-		m, err := s.LoadManifest(n)
+	_ = filepath.WalkDir(s.manifestRoot(), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, ".json") {
+			return nil
+		}
+		b, err := os.ReadFile(path)
 		if err != nil {
-			continue
+			return nil
 		}
-		for _, d := range m.Layers {
-			referenced[d] = true
+		var m Manifest
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil
 		}
-	}
+		for _, l := range m.Layers {
+			referenced[l] = true
+		}
+		return nil
+	})
 	return referenced
 }
 
@@ -316,10 +428,18 @@ func (s *Store) SizeBytes() (int64, error) {
 	return total, nil
 }
 
-func (s *Store) layerDir() string   { return filepath.Join(s.dir, "layers") }
-func (s *Store) stagingDir() string { return filepath.Join(s.dir, "staging") }
-func (s *Store) manifestDir() string {
+func (s *Store) layerDir() string { return filepath.Join(s.dir, "layers") }
+func (s *Store) stagingDir() string {
+	return filepath.Join(s.dir, "staging")
+}
+
+// manifestRoot is the top-level manifests directory tree, independent of which
+// namespace this store reads and writes.
+func (s *Store) manifestRoot() string {
 	return filepath.Join(s.dir, "manifests")
+}
+func (s *Store) manifestDir() string {
+	return s.manifestNS
 }
 func (s *Store) layerPath(digest string) string {
 	return filepath.Join(s.layerDir(), digest)
