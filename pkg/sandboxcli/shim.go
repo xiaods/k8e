@@ -673,22 +673,22 @@ func execLocalInterpreter(name string, argv []string) int {
 		fmt.Fprintf(os.Stderr, "k8e-sandbox: cannot resolve the shim dir: %v\n", err)
 		return 1
 	}
-	real := ""
+	bin := ""
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
 		if dir == "" || isSameDir(dir, shimDir) {
 			continue
 		}
 		candidate := filepath.Join(dir, argv[0])
 		if info, serr := os.Stat(candidate); serr == nil && !info.IsDir() {
-			real = candidate
+			bin = candidate
 			break
 		}
 	}
-	if real == "" {
+	if bin == "" {
 		fmt.Fprintf(os.Stderr, "k8e-sandbox: %s is not installed on this machine (the hook shim cannot fall back to it)\n", name)
 		return 127
 	}
-	cmd := exec.Command(real, argv[1:]...)
+	cmd := exec.Command(bin, argv[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr

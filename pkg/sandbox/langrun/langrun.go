@@ -37,10 +37,18 @@ type Language string
 // value is the unknown family, which classifies to bash (the honest default
 // for a shell command that names no supported interpreter).
 const (
-	LangUnknown    Language = ""
-	LangBash       Language = "bash"
-	LangPython     Language = "python"
+	// LangUnknown is the zero value: no supported interpreter was named, so
+	// the command classifies to bash (the honest default for a shell command).
+	LangUnknown Language = ""
+	// LangBash is a shell command — supported as a command language, not as
+	// one of the two SDK languages.
+	LangBash Language = "bash"
+	// LangPython is the Python toolchain (python3 / pip).
+	LangPython Language = "python"
+	// LangTypeScript is the TypeScript toolchain (tsx, tsc, ts-node).
 	LangTypeScript Language = "ts"
+	// LangJavaScript is the Node toolchain (node / npm / npx); the E2B
+	// TypeScript SDK lands here because it runs on node.
 	LangJavaScript Language = "node"
 )
 
