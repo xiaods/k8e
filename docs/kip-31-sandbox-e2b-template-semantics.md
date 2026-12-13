@@ -536,6 +536,16 @@ Mounted on the same control-plane router as KIP-18's routes
 (`GetTranscript`, KIP-16 M4) sliced at the cursor — the same mechanism the
 sandbox transcript already uses, no new plumbing.
 
+**M1 implementation notes** (the shipped M1 slice): the build logs are a
+capped tail on the build CRD (an annotation) rather than the full session
+transcript — the transcript cursor is a follow-up. A `USER` step is recorded
+(`spec.user`, used from M3 on) but not switched at exec time, because the exec
+path has no per-call user. A start command without a ready command does not
+wait: the ready gate is what makes "the server is up" observable, and without
+it the E2B 20 s wait is pure latency. The workspace artifact export into the
+PVC (§2.2) is M2 — a finished M1 build marks the template Ready without a
+workspace digest yet.
+
 ### 6.2 Native (non-E2B) surface
 
 Templates are not an E2B-only concept; the native surface gets them too:
@@ -579,6 +589,7 @@ message) rather than papered over.
 | **D6** | Templates are scoped to a **project**; public templates are shared | Templates are scoped to a **tenant** inside the sandbox namespace | `project/name` references resolve through the `sandbox.k8e.io/project` label; the caller's tenant is the default project. There is no cross-tenant public template registry in this KIP. |
 | **D7** | A template build produces an artifact on E2B's infrastructure | The artifact lives in a cluster volume with an access mode | RWX → cluster-wide; RWO → template sessions are pinned to the artifact's node (affinity). Reported in the template status. |
 | **D8** | `Template.build` streams logs | K8E polls the build transcript | Same `logsOffset` cursor semantics, so the SDK's polling loop is unchanged. |
+| **D9** | Build artifacts live in E2B's object store; upload links are presigned S3 URLs | The uploaded COPY payloads are staged in a **local content-addressed directory** on the server (`K8E_TEMPLATE_ARTIFACTS_DIR`); the signed upload URL points **back at the server itself** and the PUT verifies the sha256 content address | A deployment with S3 swaps the store behind the same hash-addressed interface; the response shape (`{present, url, headers}`) is already E2B's. |
 
 ## 8. Security
 
