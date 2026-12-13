@@ -432,7 +432,9 @@ func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1
 		return
 	}
 	env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env")
-	_ = unstructured.SetNestedField(tpl.Object, effectiveEnv(env, build.Spec.Steps), "spec", "env")
+	if merged := effectiveEnv(env, build.Spec.Steps); merged != nil {
+		_ = unstructured.SetNestedField(tpl.Object, merged, "spec", "env")
+	}
 	if wd := finalWorkdir(build.Spec.Steps, "/workspace"); wd != "/workspace" {
 		_ = unstructured.SetNestedField(tpl.Object, wd, "spec", "workdir")
 	}
