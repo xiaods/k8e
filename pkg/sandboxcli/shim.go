@@ -591,7 +591,7 @@ func waitShimTerminal(c *client.Client, ctx context.Context, terminalID string, 
 	case sig := <-sigCh:
 		if isWindowResize(sig) {
 			resizeShimTerminal(c, ctx, terminalID)
-			return shimInteractiveWait(c, stream, exit, 1)
+			return shimInteractiveWait(stream, exit)
 		}
 		killShimTerminal(c, ctx, terminalID)
 		select {
@@ -625,13 +625,14 @@ func killShimTerminal(c *client.Client, ctx context.Context, terminalID string) 
 }
 
 // shimInteractiveWait continues draining a terminal after a resize signal
-// (the resize handler must not return before the session ends).
-func shimInteractiveWait(c *client.Client, stream pb.SandboxService_TerminalStreamClient, exit chan int, exitCode int) int {
+// (the resize handler must not return before the session ends). The timeout
+// is the honest bound for a session the caller can no longer influence.
+func shimInteractiveWait(stream pb.SandboxService_TerminalStreamClient, exit chan int) int {
 	select {
 	case code := <-exit:
 		return code
 	case <-time.After(30 * time.Minute):
-		return exitCode
+		return 1
 	}
 }
 

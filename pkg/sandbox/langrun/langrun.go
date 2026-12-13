@@ -614,20 +614,6 @@ func isValueFlag(interp Interpreter, arg string) bool {
 	return false
 }
 
-// hasInlineCode reports whether the argv carries its code inline (-c / -e),
-// which means there is nothing to stage and no REPL to open. The check is a
-// plain membership scan: whenever a standalone -c/-e/--eval token is present
-// the interpreter reads its program from that token's value, so no file
-// argument can be the script.
-func hasInlineCode(_ Interpreter, args []string) bool {
-	for _, a := range args {
-		if a == "-c" || a == "-e" || a == "--eval" {
-			return true
-		}
-	}
-	return false
-}
-
 // forcesInteractive reports whether the argv asks for the interactive REPL
 // even though it carries flags: python's -i is the documented form.
 func forcesInteractive(interp Interpreter, args []string) bool {
