@@ -10,6 +10,7 @@ import (
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 
@@ -92,6 +93,15 @@ func runEmbeddedE2B(ctx context.Context, cfg config.SandboxConfig, kubeconfig st
 		logrus.Warnf("e2b (embedded): template registry unavailable (%v); /v2/templates answers 503", err)
 		templates = nil
 	}
+	// KIP-31 M1: the build endpoints write SandboxTemplateBuild CRDs through
+	// the same dynamic client. Best-effort like the registry: without it the
+	// build endpoints answer 503 and the SDK's Template.build is unavailable,
+	// while the rest of the surface keeps working.
+	builds, err := newEmbeddedBuildStore(kubeconfig, namespace)
+	if err != nil {
+		logrus.Warnf("e2b (embedded): build store unavailable (%v); the template build API answers 503", err)
+		builds = nil
+	}
 	srv := sandboxe2b.NewServer(sandboxe2b.Config{
 		Listen:          cfg.E2BListen,
 		Endpoint:        gatewayAddr,
@@ -101,6 +111,8 @@ func runEmbeddedE2B(ctx context.Context, cfg config.SandboxConfig, kubeconfig st
 		DefaultDiskMB:   10 * 1024,
 		StateStore:      store,
 		Templates:       templates,
+		Builds:          builds,
+		Namespace:       namespace,
 	}, sandboxe2b.GatewayFromClient(c))
 
 	cache := &e2bAPIKeyCache{static: staticKey}
@@ -237,4 +249,19 @@ func newEmbeddedStateStore(kubeconfig, namespace string) (sandboxe2b.StateStore,
 		Kubeconfig: kubeconfig,
 		Namespace:  namespace,
 	})
+}
+
+// newEmbeddedBuildStore builds the CRD-backed KIP-31 M1 build store (the
+// SandboxTemplateBuild CRDs the build endpoints write and the leader-gated
+// build controller reconciles).
+func newEmbeddedBuildStore(kubeconfig, namespace string) (sandboxe2b.BuildStore, error) {
+	restConfig, err := clientcmd.BuildConfigFromFlags("", kubeconfig)
+	if err != nil {
+		return nil, err
+	}
+	dyn, err := dynamic.NewForConfig(restConfig)
+	if err != nil {
+		return nil, err
+	}
+	return sandboxe2b.NewBuildStore(dyn, namespace), nil
 }

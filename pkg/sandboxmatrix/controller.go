@@ -92,7 +92,7 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 
 	caps := &capacityCache{}
 	go runLeaderGated(ctx, k8s, cfg, func(leaderCtx context.Context) {
-		startLeaderReconcilers(leaderCtx, k8s, dyn, cfg, refillTrigger, orch, caps)
+		startLeaderReconcilers(leaderCtx, k8s, dyn, cfg, refillTrigger, orch, caps, srv)
 	})
 
 	logFirecrackerRuntimeSupport()
@@ -162,7 +162,7 @@ func onState(enabled bool, flag string) string {
 
 // startLeaderReconcilers launches every leader-gated reconciler loop. Extracted
 // from Register to keep its cyclomatic complexity low (SonarCloud GO-R1005).
-func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refillTrigger <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache) {
+func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refillTrigger <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache, gw sandboxgrpc.SessionExecutor) {
 	// Each reconciler is a blocking loop; start them concurrently so a
 	// leader runs all of them. The TLS mirror loop (KIP-30 M3.2) is the
 	// opt-out one: operators who manage the sandbox-e2b Secret externally
@@ -185,6 +185,20 @@ func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn d
 	if !cfg.SkipNodeRuntimeLabels {
 		go runNodeRuntimeLabelLoop(ctx, k8s)
 	}
+	// KIP-31 M1: run template builds on the leader. The build session is a
+	// real sandbox session created/executed through the gRPC gateway
+	// (SessionExecutor = *sandboxgrpc.Server).
+	go runBuildController(ctx, dyn, gw, cfg)
+}
+
+// runBuildController runs the KIP-31 M1 build loop: claim Pending
+// SandboxTemplateBuild CRDs and execute their steps in a build session.
+func runBuildController(ctx context.Context, dyn dynamic.Interface, gw sandboxgrpc.SessionExecutor, cfg config.SandboxConfig) {
+	if gw == nil {
+		return
+	}
+	c := sandboxgrpc.NewBuildController(dyn, gw, cfg.Namespace, sandboxv1.ResolveTemplateArtifactsDir(""))
+	c.Run(ctx)
 }
 
 func runWarmPoolReconciler(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refill <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache) {
