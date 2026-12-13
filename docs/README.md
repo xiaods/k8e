@@ -13,7 +13,7 @@ Status values:
 | **Partially implemented** | Core shipped; remainder is named in the KIP. |
 | **Outdated** | Historical. Superseded or abandoned — keep for the decision trail, do not implement. |
 
-Last audited: **2026-12-12**, against the in-tree sandbox matrix, gRPC proto,
+Last audited: **2026-12-13**, against the in-tree sandbox matrix, gRPC proto,
 `sandboxd`, CLI, E2B compat layer, and dsh plugin family.
 
 ## Index
@@ -67,6 +67,7 @@ Last audited: **2026-12-12**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-24](kip-24-sandbox-service-exposure.md) | Service exposure via k8e API Gateway reverse proxy | Implemented (M1–M3); live-cluster e2e (M4) still pending |
 | [KIP-31](kip-31-sandbox-e2b-template-semantics.md) | E2B template semantics for K8E sandboxes (registry, build API, golden workspace, start command) | Proposed — M0 (template registry) is the ship-first slice; M1–M5 follow |
 | [KIP-32](kip-32-sandbox-e2b-wildcard-domain.md) | E2B access modes — Mode A wildcard-domain zero-config onboarding (`E2B_DOMAIN` + `E2B_API_KEY`; `api.<domain>` control plane, `<envd-port>-<sandboxID>.<domain>` envd via Host parsing) + Mode B1 explicit URLs (`E2B_API_URL`/`E2B_SANDBOX_URL=/e2b/envd`) | Accepted — revised: B2/root-mounted envd and random-token design closed; implementation pending |
+| [KIP-33](kip-33-agent-language-hook.md) | Python/TypeScript E2B scope + the agent language hook — `pkg/sandbox/langrun` as the shared language layer (command→language routing, KIP-13's Node npm redirect, argv→sandbox-exec planner) and `k8e-sandbox-cli hook install` intercepting python3/pip/node/npm/npx/tsx on the agent's own machine | Implemented |
 
 ### Outdated (do not implement)
 

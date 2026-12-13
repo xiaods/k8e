@@ -293,7 +293,12 @@ func (s *Server) runProcessStream(r *http.Request, sandboxID string, rec *Proces
 		// The per-call env (the E2B SDK's commands.run(envs={...})). It used
 		// to be dropped here: cfg.Envs was parsed and then never handed to
 		// the gateway, so the SDK's envs had no effect on the command.
-		Env: cfg.Envs,
+		//
+		// KIP-33: the command's language contributes a workspace-redirect
+		// base layer (the Node half of KIP-13, which sandboxd does not
+		// implement), under the SDK's own envs so a caller that sets PATH
+		// keeps responsibility for it.
+		Env: languageExecEnv(command, cfg.Envs),
 	}
 
 	stream, err := s.gw.ExecStream(r.Context(), req)

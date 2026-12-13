@@ -154,10 +154,54 @@ If you only see a platform-suffixed name in the user's environment (no symlink y
 
 ## Hard rules
 
-1. **All code and shell execution goes through `k8e-sandbox-cli`** — never run `python3`, `node`, `pip`, `npm`, `curl`, compilers, or tests on the host for this goal.
+1. **All code and shell execution goes through `k8e-sandbox-cli`** — never run `python3`, `node`, `pip`, `npm`, `curl`, compilers, or tests on the host for this goal. If the **language hook** (KIP-33) is installed and active, an invocation of `python3` / `pip` / `node` / `npm` / `npx` / `tsx` is already routed to the sandbox automatically — treat it the same as `k8e-sandbox-cli run`.
 2. Prefer auto session mode: `k8e-sandbox-cli run "..."` (creates/reuses session).
 3. Parse JSON with `jq` unless `--raw` is used.
 4. If the gateway is unreachable, tell the user to run `k8e-sandbox-cli connect` (local) or `k8e-sandbox-cli connect --endpoint <host>:50051 --apikey <key>` (remote). Multi-cluster: `--profile <name>` / `~/.k8e/sandbox/profiles.yaml` (KIP-17).
+
+## Language hook — python/typescript on this machine run in the sandbox (KIP-33)
+
+`k8e-sandbox-cli hook install` puts PATH shims for `python3`, `python`, `py`,
+`pip`, `pip3`, `node`, `nodejs`, `npm`, `npx`, `tsx`, `ts-node` on this
+machine. Every shimmed invocation is planned by the shared language layer,
+staged into the session's workspace, and executed in the sandbox pod — with
+streaming stdout/stderr, the real exit code, and an interactive REPL (`python3`
+with no arguments) over a PTY.
+
+```bash
+k8e-sandbox-cli hook install               # symlink ~/.k8e/sandbox/shims/*
+export PATH=~/.k8e/sandbox/shims:$PATH     # from the printed snippet
+
+python3 train.py            # staged + run in the sandbox
+pip install pandas          # installs into the sandbox's /workspace/.venv
+node -e 'console.log(1)'    # run in the sandbox (nothing staged)
+npm install                 # project staged, installed under /workspace
+tsx src/index.ts            # staged + run in the sandbox
+```
+
+Semantics you can rely on:
+
+- **Same session as everything else.** The hook resolves the tenant session
+  from `~/.k8e/sandbox/<tenant>/state.json`, so it shares one pod + workspace
+  with `k8e-sandbox-cli run`, `push`/`pull`, and every other shimmed
+  invocation — a `pip install` in one call is present in the next.
+- **Project staging.** A script run inside a project directory (marker:
+  `package.json`, `pyproject.toml`, `requirements.txt`, `tsconfig.json`, …)
+  stages a bounded view of the project (≤256 MiB, `node_modules`/`.venv`/
+  `.git` skipped) into `/workspace/<name>` and runs there. A lone script
+  outside a project stages only itself.
+- **Fail-closed.** With the hook on (default `K8E_SANDBOX_HOOK=1`) an
+  invocation whose gateway is unreachable **fails** instead of running
+  locally. Escape hatches: `K8E_SANDBOX_HOOK=0` runs the real local
+  interpreter; `K8E_SANDBOX_HOOK=auto` probes first.
+- **Speed.** Already-current files are skipped via a per-tenant staging
+  manifest, so repeated `python3 train.py` costs one exec RPC.
+- **Debug the routing** with `K8E_SANDBOX_HOOK_VERBOSE=1` (prints
+  `[k8e-sandbox] python3 → session <id>` on stderr) and
+  `k8e-sandbox-cli hook status`.
+
+Do not confuse it with the dsh plugin (KIP-20), which replaces the execution
+seams *inside* the sandbox; the hook is for the agent's own machine.
 
 ## Auth & multi-profile (KIP-14 / KIP-17 / #538)
 
@@ -258,7 +302,7 @@ k8e-sandbox-cli run "python3 -m http.server 8080 --bind 127.0.0.1" --background
 k8e-sandbox-cli expose 8080     # -> {"url":"http://<gateway>/k8e/expose/<sid>/8080/",...}
 ```
 
-Useful commands: `run`, `write`, `read`, `list`, `push`, `pull`, `create`, `get`, `sessions`, `destroy`, `status`, `log`, `events`, `ps`, `poll`, `subagent`, `confirm`, `approve`, `snapshot`, `benchmark`, `catalog`, `expose`, `unexpose`, `exposed`, `allow-hosts`, `doctor`, `login`, `tls`, `mcp-serve`.
+Useful commands: `run`, `write`, `read`, `list`, `push`, `pull`, `create`, `get`, `sessions`, `destroy`, `status`, `log`, `events`, `ps`, `poll`, `subagent`, `confirm`, `approve`, `snapshot`, `benchmark`, `catalog`, `expose`, `unexpose`, `exposed`, `allow-hosts`, `hook`, `doctor`, `login`, `tls`, `mcp-serve`.
 
 ### 4. Report
 
@@ -320,6 +364,9 @@ k8e-sandbox-cli connect --endpoint <server-ip>:50051 --apikey <64-hex key> --ca-
 | `k8e-sandbox-cli benchmark` | Warm-pool latency metrics (`--pool-size`, `--iterations`) |
 | `k8e-sandbox-cli tls export-ca` | Write the sandbox gateway CA to `~/.k8e/sandbox-ca.crt` (or `--output` / `-` for stdout) so IP-only gateways / MCP / e2b clients can trust it |
 | `k8e-sandbox-cli catalog` | Emit machine-readable command surface (SDK generation) |
+| `k8e-sandbox-cli hook install` | Route python/typescript invocations on **this machine** to the sandbox (KIP-33): shims for python3/pip/node/npm/npx/tsx on PATH |
+| `k8e-sandbox-cli hook status` | Report which interpreters the hook intercepts and the active mode (`K8E_SANDBOX_HOOK`) |
+| `k8e-sandbox-cli hook uninstall` | Remove the shims |
 | `k8e-sandbox-cli destroy <sid>` | Tear down session |
 
 Default `run` output is JSON: `stdout`, `stderr`, `exit_code`, `session_id`, `status`, `duration_ms`, `truncated`, `language`; `run --background` returns `run_id`, `status`, `session_id`. Use `--raw` to stream plain text instead.
