@@ -102,6 +102,8 @@ func HookCommand() cli.Command {
 	}
 }
 
+// hookInstallCommand returns the `hook install` subcommand: write the shims
+// and print the PATH snippet that activates them.
 func hookInstallCommand() cli.Command {
 	return cli.Command{
 		Name:  "install",
@@ -113,6 +115,8 @@ func hookInstallCommand() cli.Command {
 	}
 }
 
+// hookUninstallCommand returns the `hook uninstall` subcommand: remove the
+// shim directory (the PATH entry in the shell config is the user's to drop).
 func hookUninstallCommand() cli.Command {
 	return cli.Command{
 		Name:   "uninstall",
@@ -121,6 +125,8 @@ func hookUninstallCommand() cli.Command {
 	}
 }
 
+// hookStatusCommand returns the `hook status` subcommand: a JSON report of
+// what is installed, what wins on PATH, and the active mode.
 func hookStatusCommand() cli.Command {
 	return cli.Command{
 		Name:   "status",
@@ -129,6 +135,8 @@ func hookStatusCommand() cli.Command {
 	}
 }
 
+// hookListCommand returns the `hook list` subcommand: the intercepted names
+// with their language family and remote binary.
 func hookListCommand() cli.Command {
 	return cli.Command{
 		Name:   "list",
@@ -227,6 +235,8 @@ func pathSnippet(dir string) string {
 	return fmt.Sprintf("export PATH=%s:$PATH", dir)
 }
 
+// hookInstallAction writes the shims (idempotent, --force for foreign files)
+// and prints the activation snippet.
 func hookInstallAction(ctx *cli.Context) error {
 	dir, err := HookDir()
 	if err != nil {
@@ -251,6 +261,7 @@ func hookInstallAction(ctx *cli.Context) error {
 	return nil
 }
 
+// hookUninstallAction removes the shim directory.
 func hookUninstallAction(ctx *cli.Context) error {
 	dir, err := HookDir()
 	if err != nil {
@@ -265,6 +276,7 @@ func hookUninstallAction(ctx *cli.Context) error {
 	return nil
 }
 
+// hookStatusAction prints the JSON status report.
 func hookStatusAction(ctx *cli.Context) error {
 	dir, err := HookDir()
 	if err != nil {
@@ -307,6 +319,7 @@ func hookStatusAction(ctx *cli.Context) error {
 	return nil
 }
 
+// hookListAction prints the intercepted interpreter table.
 func hookListAction(ctx *cli.Context) error {
 	names := langrun.ShimNames()
 	out := make([]map[string]string, 0, len(names))

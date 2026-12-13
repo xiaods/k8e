@@ -33,6 +33,9 @@ import (
 // on ExecRequest.language and used by the hook to pick staging rules.
 type Language string
 
+// Language values are the runtime families the sandbox can run. The zero
+// value is the unknown family, which classifies to bash (the honest default
+// for a shell command that names no supported interpreter).
 const (
 	LangUnknown    Language = ""
 	LangBash       Language = "bash"
@@ -121,6 +124,8 @@ func MergeEnv(langEnv, callEnv map[string]string) map[string]string {
 // Kind says what an entry in the table does.
 type Kind int
 
+// Kind says what an entry in the interpreter table does: an interpreter runs
+// code, a package manager manages dependencies or runs project tasks.
 const (
 	// KindInterpreter runs code (python3, node, tsx).
 	KindInterpreter Kind = iota
@@ -307,6 +312,8 @@ func fieldWords(cmd string) []string {
 	return words
 }
 
+// isEnvAssignment reports whether a word is a shell environment assignment
+// (`FOO=bar`), which the command classifier skips when looking for the command.
 func isEnvAssignment(word string) bool {
 	i := strings.IndexByte(word, '=')
 	if i <= 0 {
@@ -336,6 +343,8 @@ func classifyShellWords(words []string) Language {
 	return LangUnknown
 }
 
+// baseOf strips a word down to the binary name the interpreter table is keyed
+// on (`/usr/bin/python3` → `python3`).
 func baseOf(word string) string {
 	// Strip a leading env-assignment prefix that survived fieldWords (FOO=bar).
 	if i := strings.IndexByte(word, '='); i > 0 && isEnvAssignment(word) {
@@ -411,6 +420,8 @@ type PlanOptions struct {
 	Stat func(path string) FileFacts
 }
 
+// stat resolves a path with the injected stat function (os.Stat in
+// production), so the planner is testable without a filesystem.
 func (o *PlanOptions) stat(path string) FileFacts {
 	if o.Stat != nil {
 		return o.Stat(path)
@@ -422,6 +433,8 @@ func (o *PlanOptions) stat(path string) FileFacts {
 	return FileFacts{Exists: true, IsDir: info.IsDir(), IsRegular: info.Mode().IsRegular(), Size: info.Size()}
 }
 
+// maxStage returns the effective staging ceiling for this plan (the explicit
+// value, or the package default).
 func (o *PlanOptions) maxStage() int64 {
 	if o.MaxStageBytes > 0 {
 		return o.MaxStageBytes
@@ -787,6 +800,9 @@ func stageDir(root, remoteRoot string, opt *PlanOptions, plan *Plan) error {
 	return walkStage(root, root, remoteRoot, opt, plan, &total)
 }
 
+// walkStage is stageDir's recursive worker: it walks one directory level,
+// skips dependency caches and noise files, enforces the running staging total
+// against the ceiling, and appends every kept file to the plan.
 func walkStage(root, dir, remoteRoot string, opt *PlanOptions, plan *Plan, total *int64) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -822,6 +838,8 @@ func walkStage(root, dir, remoteRoot string, opt *PlanOptions, plan *Plan, total
 	return nil
 }
 
+// hasStageEntry reports whether the plan already stages a given sandbox path
+// (a file can be reached both as the script and inside the staged project).
 func hasStageEntry(plan *Plan, remote string) bool {
 	for _, s := range plan.Stage {
 		if s.Remote == remote {
@@ -845,8 +863,12 @@ var stageSkipFiles = map[string]bool{
 	".DS_Store": true, "Thumbs.db": true,
 }
 
+// skipStageDir reports whether a directory name is dependency-cache or build
+// output that must not travel with a staged project.
 func skipStageDir(name string) bool { return stageSkipDirs[name] }
 
+// skipStageFile reports whether a file name is OS/editor noise or a compiled
+// artifact that must not travel with a staged project.
 func skipStageFile(name string) bool {
 	if stageSkipFiles[name] {
 		return true

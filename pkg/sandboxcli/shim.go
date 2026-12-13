@@ -251,6 +251,8 @@ func ensureShimSession(c *client.Client) (string, error) {
 	return resp.SessionId, nil
 }
 
+// nonEmptyTenant maps an empty tenant to the state file's default tenant, so
+// the hook and the CLI resolve the same session for the same configuration.
 func nonEmptyTenant(tenant string) string {
 	if tenant != "" {
 		return tenant
@@ -342,6 +344,10 @@ func stageFileBytes(s langrun.StageFile) (data []byte, size int64, mtime int64, 
 // exceed the gRPC message cap.
 const shimChunkBytes = 4 << 20
 
+// writeShimFile writes one staged file into the sandbox in 4 MiB base64
+// chunks — the chunked transfer `push` uses, so memory stays bounded, binary
+// payloads survive, and files larger than the gRPC message cap still land.
+// An empty file still gets created remotely.
 func writeShimFile(c *client.Client, sid, path string, data []byte) error {
 	// An empty file still has to exist remotely: `python3 empty.py` must not
 	// fail with "no such file" because the staging loop had nothing to write.
@@ -402,6 +408,9 @@ func stageManifestPath() (string, error) {
 	return filepath.Join(stateDir(tenant), "staged.json"), nil
 }
 
+// loadStageManifest reads the tenant's staging manifest (an absent or
+// corrupt file is an empty manifest, never an error: the worst case is one
+// redundant upload).
 func loadStageManifest() map[string]stageManifestEntry {
 	path, err := stageManifestPath()
 	if err != nil {
@@ -414,6 +423,8 @@ func loadStageManifest() map[string]stageManifestEntry {
 	return out
 }
 
+// saveStageManifest persists the staging manifest atomically (temp file +
+// rename), so a crash never leaves a truncated manifest behind.
 func saveStageManifest(m map[string]stageManifestEntry) error {
 	path, err := stageManifestPath()
 	if err != nil {
@@ -538,7 +549,7 @@ func shimInteractive(c *client.Client, sid, name string, argv []string) (int, er
 	// Local stdin → the remote terminal. A quit signal (Ctrl-D at the REPL,
 	// an EOF from a closed stdin) ends the pump cleanly.
 	inputDone := make(chan struct{})
-	go pumpStdinToTerminal(c, streamCtx, terminalID, inputDone)
+	go pumpStdinToTerminal(streamCtx, c, terminalID, inputDone)
 
 	// Window resizes and process-directed signals are forwarded; signals the
 	// TTY itself generates (Ctrl-C) travel as input bytes through the PTY.
@@ -547,13 +558,13 @@ func shimInteractive(c *client.Client, sid, name string, argv []string) (int, er
 	exit := make(chan int, 1)
 	go func() { exit <- drainTerminal(stream) }()
 
-	return waitShimTerminal(c, streamCtx, terminalID, stream, exit, inputDone, sigCh), nil
+	return waitShimTerminal(streamCtx, c, terminalID, stream, exit, inputDone, sigCh), nil
 }
 
 // pumpStdinToTerminal copies local stdin into the remote terminal until EOF.
 // It never returns an error to the caller: a write failure ends the pump, and
 // the terminal's own exit (or the 10s wait deadline) decides the outcome.
-func pumpStdinToTerminal(c *client.Client, ctx context.Context, terminalID string, done chan<- struct{}) {
+func pumpStdinToTerminal(ctx context.Context, c *client.Client, terminalID string, done chan<- struct{}) {
 	defer close(done)
 	buf := make([]byte, 4096)
 	for {
@@ -575,7 +586,7 @@ func pumpStdinToTerminal(c *client.Client, ctx context.Context, terminalID strin
 // three events that can end it early: the terminal exiting, the local stdin
 // closing, and a forwarded signal (a resize re-renders; anything else kills
 // the session).
-func waitShimTerminal(c *client.Client, ctx context.Context, terminalID string, stream pb.SandboxService_TerminalStreamClient, exit chan int, inputDone chan struct{}, sigCh chan os.Signal) int {
+func waitShimTerminal(ctx context.Context, c *client.Client, terminalID string, stream pb.SandboxService_TerminalStreamClient, exit chan int, inputDone chan struct{}, sigCh chan os.Signal) int {
 	select {
 	case code := <-exit:
 		return code
@@ -590,10 +601,10 @@ func waitShimTerminal(c *client.Client, ctx context.Context, terminalID string, 
 		}
 	case sig := <-sigCh:
 		if isWindowResize(sig) {
-			resizeShimTerminal(c, ctx, terminalID)
+			resizeShimTerminal(ctx, c, terminalID)
 			return shimInteractiveWait(stream, exit)
 		}
-		killShimTerminal(c, ctx, terminalID)
+		killShimTerminal(ctx, c, terminalID)
 		select {
 		case code := <-exit:
 			return code
@@ -605,7 +616,7 @@ func waitShimTerminal(c *client.Client, ctx context.Context, terminalID string, 
 
 // resizeShimTerminal forwards the local terminal's current size to the
 // sandbox terminal (best-effort).
-func resizeShimTerminal(c *client.Client, ctx context.Context, terminalID string) {
+func resizeShimTerminal(ctx context.Context, c *client.Client, terminalID string) {
 	r, cc := terminalSizeOrDefault()
 	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 	_, _ = c.SandboxServiceClient.TerminalResize(rctx, &pb.TerminalResizeRequest{
@@ -616,7 +627,7 @@ func resizeShimTerminal(c *client.Client, ctx context.Context, terminalID string
 
 // killShimTerminal signals the sandbox terminal's process group to die
 // (best-effort; the terminal's own exit frame still decides the code).
-func killShimTerminal(c *client.Client, ctx context.Context, terminalID string) {
+func killShimTerminal(ctx context.Context, c *client.Client, terminalID string) {
 	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
 	_, _ = c.SandboxServiceClient.TerminalSignal(rctx, &pb.TerminalSignalRequest{
 		TerminalId: terminalID, Signal: pb.TerminalSignal_TERMINAL_SIGNAL_KILL,
