@@ -69,8 +69,11 @@ func resolveRuntimeClass(runtimes map[string]struct{}, templateID string) (runti
 // reacquireByKey serves the Dormice idempotent-create extension: a live
 // sandbox under the same metadata.name key is reused (deadline extended like
 // a connect). A protocol-dead one is destroyed so the caller builds fresh
-// under the same key. Returns true when the response was fully written.
-func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key string, timeoutSeconds int) bool {
+// under the same key. A live sandbox whose resolved template differs from
+// the one the caller now asks for is replaced (KIP-31 replacement addendum):
+// destroyed and recreated under the new template. Returns true when the
+// response was fully written.
+func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key, templateRef string, timeoutSeconds int) bool {
 	if key == "" {
 		return false
 	}
@@ -87,6 +90,12 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key stri
 			return true
 		}
 		if sessionState(sess.Phase) == stateRunning {
+			// Template change = replace; same template = idempotent reacquire.
+			if templateChanged(sess.GetTemplate(), templateRef) {
+				_, _ = s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: id})
+				s.registry.del(id)
+				return false
+			}
 			s.registry.extendDeadline(id, timeoutSeconds)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -99,6 +108,16 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key stri
 	_, _ = s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: id})
 	s.registry.del(id)
 	return false
+}
+
+// templateChanged reports whether a live session's resolved template differs
+// from the one the caller now asks for (KIP-31 replacement addendum). Both
+// sides are normalized like the gateway resolver (trim, lowercase, `_` →
+// `-`, tag stripped): "my_template" and "my-template:v1" name the same
+// template as "my-template". A tag-only change is not detected — the session
+// records the resolved template name, not the tag.
+func templateChanged(current, requested string) bool {
+	return normalizeTemplateID(current) != normalizeTemplateID(requested)
 }
 
 // handleCreate implements POST /e2b/api/sandboxes.
@@ -129,8 +148,9 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The Dormice extension: metadata.name makes create idempotent — same
-	// key, same sandbox (an acquire in E2B clothes).
-	if s.reacquireByKey(w, r, requestedKey, timeoutSeconds) {
+	// key, same sandbox (an acquire in E2B clothes) — unless the template
+	// changed, which replaces the sandbox (KIP-31 replacement addendum).
+	if s.reacquireByKey(w, r, requestedKey, templateRef, timeoutSeconds) {
 		return
 	}
 

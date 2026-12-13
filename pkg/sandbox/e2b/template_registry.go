@@ -193,6 +193,15 @@ func normalizeAlias(alias string) string {
 	return strings.ReplaceAll(strings.ToLower(strings.TrimSpace(alias)), "_", "-")
 }
 
+// normalizeTemplateID normalizes a template reference for the
+// same-template comparison behind template replacement (KIP-31 replacement
+// addendum): trim, lowercase, `_` → `-`, tag stripped — "my-template:v1"
+// names the same template as "my-template".
+func normalizeTemplateID(ref string) string {
+	name, _, _ := strings.Cut(strings.TrimSpace(ref), ":")
+	return normalizeAlias(name)
+}
+
 // handleListTemplates implements GET /v2/templates (KIP-31 M0): the
 // templates visible to the authenticated tenant, in the control plane's
 // {code, message} error dialect.

@@ -913,3 +913,85 @@ func TestEnvdAutoResumePaused(t *testing.T) {
 		t.Fatal("registry should no longer mark paused after auto-resume")
 	}
 }
+
+// TestControlCreateTemplateReplacement tables the KIP-31 replacement
+// addendum: the same metadata.name with the same template (compared
+// normalized, alias spelling and tag-insensitive) is the idempotent
+// reacquire; a different template destroys the old sandbox and recreates
+// under the new one.
+func TestControlCreateTemplateReplacement(t *testing.T) {
+	cases := []struct {
+		name         string
+		first        string
+		second       string
+		wantReplaces bool
+	}{
+		{"same template is idempotent", "my-template", "my-template", false},
+		{"alias spelling is the same template", "my-template", "my_template", false},
+		{"tag does not change the template", "my-template", "my-template:v1", false},
+		{"different template replaces", "my-template", "other-template", true},
+		{"adding a template replaces", "", "my-template", true},
+		{"dropping a template replaces", "my-template", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newFakeGateway()
+			gw.templates["my-template"] = true
+			gw.templates["other-template"] = true
+			_, ts := testServer(t, gw)
+
+			first := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
+			if tc.first != "" {
+				first["templateID"] = tc.first
+			}
+			r1 := controlReq(t, ts, "POST", "/sandboxes", first)
+			if r1.StatusCode != 201 {
+				t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+			}
+
+			second := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
+			if tc.second != "" {
+				second["templateID"] = tc.second
+			}
+			r2 := controlReq(t, ts, "POST", "/sandboxes", second)
+			if r2.StatusCode != 201 {
+				t.Fatalf("second create: %d %s", r2.StatusCode, readBody(t, r2))
+			}
+
+			wantCreates, wantDestroys := 1, 0
+			if tc.wantReplaces {
+				wantCreates, wantDestroys = 2, 1
+			}
+			if len(gw.created) != wantCreates {
+				t.Fatalf("CreateSession calls = %d, want %d", len(gw.created), wantCreates)
+			}
+			if len(gw.destroyed) != wantDestroys {
+				t.Fatalf("DestroySession calls = %d, want %d", len(gw.destroyed), wantDestroys)
+			}
+			if tc.wantReplaces && gw.created[1].GetTemplate() != tc.second {
+				t.Fatalf("replacement create template = %q, want %q", gw.created[1].GetTemplate(), tc.second)
+			}
+		})
+	}
+}
+
+// TestTemplateChanged unit-tables the comparison itself.
+func TestTemplateChanged(t *testing.T) {
+	cases := []struct {
+		current, requested string
+		want               bool
+	}{
+		{"my-template", "my-template", false},
+		{"my-template", "my_template", false},
+		{"my-template", "my-template:v2", false},
+		{"my-template", "other-template", true},
+		{"my-template", "", true},
+		{"", "my-template", true},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		if got := templateChanged(tc.current, tc.requested); got != tc.want {
+			t.Fatalf("templateChanged(%q, %q) = %v, want %v", tc.current, tc.requested, got, tc.want)
+		}
+	}
+}
