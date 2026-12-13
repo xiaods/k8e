@@ -31,67 +31,130 @@ func snapshotTestServer(t *testing.T) (*Server, *sandboxlayer.Store, string) {
 // is scoped by the caller's tenant (KIP-30 principle 6): a bound caller may only
 // put, get, overwrite and list its own tenant's snapshots. Unbound callers
 // (loopback / keys without a tenant) keep the legacy global view, so
-// single-tenant installs are unchanged.
+// single-tenant installs are unchanged. Each scenario runs against its own
+// fixture on a fresh server and layer store.
 func TestSnapshotRPCs_CrossTenantDenied(t *testing.T) {
-	s, _, dir := snapshotTestServer(t)
-	ctx := context.Background()
-	acme := contextWithCallerTenant(ctx, "acme")
-	other := contextWithCallerTenant(ctx, "other")
-
-	layer := sandboxlayer.Digest([]byte("snapshot layer"))
-	if _, err := s.SnapshotPut(acme, &pb.SnapshotPutRequest{Name: "snap-acme", Layers: []string{layer}}); err != nil {
-		t.Fatalf("put as acme: %v", err)
-	}
-
-	// The owner sees its snapshot; a second tenant neither reads nor lists it.
-	if _, err := s.SnapshotGet(acme, &pb.SnapshotGetRequest{Name: "snap-acme"}); err != nil {
-		t.Fatalf("get as acme: %v", err)
-	}
-	if _, err := s.SnapshotGet(other, &pb.SnapshotGetRequest{Name: "snap-acme"}); status.Code(err) != codes.NotFound {
-		t.Fatalf("get as other: got %v, want NotFound", err)
-	}
-	if list, err := s.SnapshotList(other, &pb.SnapshotListRequest{}); err != nil || len(list.Names) != 0 {
-		t.Fatalf("list as other: got %v err=%v, want empty", list.Names, err)
-	}
-	if list, err := s.SnapshotList(acme, &pb.SnapshotListRequest{}); err != nil || len(list.Names) != 1 || list.Names[0] != "snap-acme" {
-		t.Fatalf("list as acme: got %v err=%v, want only snap-acme", list.Names, err)
-	}
-
-	// Overwriting under the same name must create the other tenant's own
-	// snapshot, not clobber the owner's (a shared name is not a shared slot).
-	if _, err := s.SnapshotPut(other, &pb.SnapshotPutRequest{Name: "snap-acme", Layers: []string{sandboxlayer.Digest([]byte("other layer"))}}); err != nil {
-		t.Fatalf("put as other: %v", err)
-	}
-	got, err := s.SnapshotGet(acme, &pb.SnapshotGetRequest{Name: "snap-acme"})
-	if err != nil {
-		t.Fatalf("get as acme after other put: %v", err)
-	}
-	if len(got.Layers) != 1 || got.Layers[0] != layer {
-		t.Fatalf("acme manifest must be untouched, got %v", got.Layers)
-	}
-
-	// The two tenants occupy separate server-side namespaces: the manifest
-	// files live under manifests/<tenant>/, never one overwriting the other.
-	for _, tenant := range []string{"acme", "other"} {
-		if _, err := os.Stat(filepath.Join(dir, "manifests", tenant, "snap-acme.json")); err != nil {
-			t.Fatalf("manifest for tenant %s: %v", tenant, err)
+	t.Run("tenant puts, gets and lists its own snapshot", func(t *testing.T) {
+		f := newSnapshotAuthzFixture(t)
+		mustSnapshotPut(t, f.s, f.acme, "snap-acme", f.layer)
+		got := mustSnapshotGet(t, f.s, f.acme, "snap-acme")
+		if len(got.Layers) != 1 || got.Layers[0] != f.layer {
+			t.Fatalf("own snapshot layers: got %v, want [%s]", got.Layers, f.layer)
 		}
-	}
+		expectSnapshotList(t, f.s, f.acme, "snap-acme")
+	})
 
-	// An unbound caller keeps the legacy global view: root-level manifests are
-	// the single-tenant set, and they are not hidden behind a namespace.
-	if _, err := s.SnapshotPut(ctx, &pb.SnapshotPutRequest{Name: "snap-global", Layers: []string{layer}}); err != nil {
-		t.Fatalf("put unbound: %v", err)
+	t.Run("cross-tenant get is denied", func(t *testing.T) {
+		f := newSnapshotAuthzFixture(t)
+		mustSnapshotPut(t, f.s, f.acme, "snap-acme", f.layer)
+		// A second tenant cannot read the owner's snapshot.
+		expectSnapshotGetCode(t, f.s, f.other, "snap-acme", codes.NotFound)
+	})
+
+	t.Run("cross-tenant overwrite does not clobber the owner", func(t *testing.T) {
+		f := newSnapshotAuthzFixture(t)
+		mustSnapshotPut(t, f.s, f.acme, "snap-acme", f.layer)
+		// Overwriting under the same name must create the other tenant's own
+		// snapshot, not clobber the owner's (a shared name is not a shared slot).
+		mustSnapshotPut(t, f.s, f.other, "snap-acme", sandboxlayer.Digest([]byte("other layer")))
+		got := mustSnapshotGet(t, f.s, f.acme, "snap-acme")
+		if len(got.Layers) != 1 || got.Layers[0] != f.layer {
+			t.Fatalf("acme manifest must be untouched, got %v", got.Layers)
+		}
+		// The two tenants occupy separate server-side namespaces: the manifest
+		// files live under manifests/<tenant>/, never one overwriting the other.
+		for _, tenant := range []string{"acme", "other"} {
+			if _, err := os.Stat(filepath.Join(f.dir, "manifests", tenant, "snap-acme.json")); err != nil {
+				t.Fatalf("manifest for tenant %s: %v", tenant, err)
+			}
+		}
+	})
+
+	t.Run("cross-tenant list sees only its own snapshots", func(t *testing.T) {
+		f := newSnapshotAuthzFixture(t)
+		mustSnapshotPut(t, f.s, f.acme, "snap-acme", f.layer)
+		expectSnapshotList(t, f.s, f.other)
+		expectSnapshotList(t, f.s, f.acme, "snap-acme")
+	})
+
+	t.Run("unbound caller keeps the legacy global view", func(t *testing.T) {
+		f := newSnapshotAuthzFixture(t)
+		ctx := context.Background()
+		// An unbound caller keeps the legacy global view: root-level manifests
+		// are the single-tenant set, and they are not hidden behind a namespace.
+		mustSnapshotPut(t, f.s, ctx, "snap-global", f.layer)
+		mustSnapshotGet(t, f.s, ctx, "snap-global")
+		expectSnapshotList(t, f.s, ctx, "snap-global")
+		// ... and a tenant-bound caller cannot reach that global namespace.
+		expectSnapshotGetCode(t, f.s, f.acme, "snap-global", codes.NotFound)
+	})
+}
+
+// snapshotAuthzFixture is the shared starting state for the cross-tenant
+// snapshot scenarios: a server with the snapshot registry enabled, the acme
+// and other caller contexts, and one published layer digest.
+type snapshotAuthzFixture struct {
+	s     *Server
+	dir   string
+	acme  context.Context
+	other context.Context
+	layer string
+}
+
+// newSnapshotAuthzFixture builds the fixture on a fresh server and layer
+// store, so every scenario starts from the same state.
+func newSnapshotAuthzFixture(t *testing.T) *snapshotAuthzFixture {
+	t.Helper()
+	s, _, dir := snapshotTestServer(t)
+	return &snapshotAuthzFixture{
+		s:     s,
+		dir:   dir,
+		acme:  contextWithCallerTenant(context.Background(), "acme"),
+		other: contextWithCallerTenant(context.Background(), "other"),
+		layer: sandboxlayer.Digest([]byte("snapshot layer")),
 	}
-	if _, err := s.SnapshotGet(ctx, &pb.SnapshotGetRequest{Name: "snap-global"}); err != nil {
-		t.Fatalf("get unbound: %v", err)
+}
+
+// mustSnapshotPut publishes a snapshot, failing the test on error.
+func mustSnapshotPut(t *testing.T, s *Server, ctx context.Context, name string, layers ...string) {
+	t.Helper()
+	if _, err := s.SnapshotPut(ctx, &pb.SnapshotPutRequest{Name: name, Layers: layers}); err != nil {
+		t.Fatalf("put snapshot %q: %v", name, err)
 	}
-	if list, err := s.SnapshotList(ctx, &pb.SnapshotListRequest{}); err != nil || len(list.Names) != 1 || list.Names[0] != "snap-global" {
-		t.Fatalf("list unbound: got %v err=%v, want only snap-global", list.Names, err)
+}
+
+// mustSnapshotGet loads a snapshot, failing the test on error.
+func mustSnapshotGet(t *testing.T, s *Server, ctx context.Context, name string) *pb.SnapshotGetResponse {
+	t.Helper()
+	got, err := s.SnapshotGet(ctx, &pb.SnapshotGetRequest{Name: name})
+	if err != nil {
+		t.Fatalf("get snapshot %q: %v", name, err)
 	}
-	// ... and a tenant-bound caller cannot reach that global namespace.
-	if _, err := s.SnapshotGet(acme, &pb.SnapshotGetRequest{Name: "snap-global"}); status.Code(err) != codes.NotFound {
-		t.Fatalf("tenant must not reach the unbound global namespace: got %v, want NotFound", err)
+	return got
+}
+
+// expectSnapshotGetCode asserts SnapshotGet for name fails with the wanted code.
+func expectSnapshotGetCode(t *testing.T, s *Server, ctx context.Context, name string, want codes.Code) {
+	t.Helper()
+	if _, err := s.SnapshotGet(ctx, &pb.SnapshotGetRequest{Name: name}); status.Code(err) != want {
+		t.Fatalf("get snapshot %q: got %v, want %v", name, status.Code(err), want)
+	}
+}
+
+// expectSnapshotList asserts SnapshotList returns exactly the wanted names.
+func expectSnapshotList(t *testing.T, s *Server, ctx context.Context, want ...string) {
+	t.Helper()
+	list, err := s.SnapshotList(ctx, &pb.SnapshotListRequest{})
+	if err != nil {
+		t.Fatalf("list snapshots: %v", err)
+	}
+	if len(list.Names) != len(want) {
+		t.Fatalf("list snapshots: got %v, want %v", list.Names, want)
+	}
+	for i := range want {
+		if list.Names[i] != want[i] {
+			t.Fatalf("list snapshots: got %v, want %v", list.Names, want)
+		}
 	}
 }
 

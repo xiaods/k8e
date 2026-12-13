@@ -592,8 +592,104 @@ func TestAssembleRejectsTraversalDigest(t *testing.T) {
 
 // TestStore_TenantManifestIsolation verifies a tenant-scoped view can only
 // reach its own manifests: a tenant can put and read its own snapshots, and
-// can never get, overwrite or list another tenant's (KIP-30 principle 6).
+// can never get, overwrite, list or delete another tenant's (KIP-30
+// principle 6). Each scenario runs against its own fixture with the same
+// starting state: one shared layer and the acme/other tenant views.
 func TestStore_TenantManifestIsolation(t *testing.T) {
+	t.Run("tenant puts and reads its own manifest", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		m, err := f.acme.LoadManifest("snap-acme")
+		if err != nil {
+			t.Fatalf("load own manifest: %v", err)
+		}
+		if len(m.Layers) != 1 || m.Layers[0] != f.layer {
+			t.Fatalf("own manifest: got %+v, want one layer %s", m, f.layer)
+		}
+		expectList(t, f.acme, "snap-acme")
+	})
+
+	t.Run("cannot get another tenant's manifest", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		expectLoadError(t, f.other, "snap-acme")
+		// The owner still reads its own snapshot.
+		if _, err := f.acme.LoadManifest("snap-acme"); err != nil {
+			t.Fatalf("acme load: %v", err)
+		}
+	})
+
+	t.Run("cannot list another tenant's manifests", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		expectList(t, f.other)
+		expectList(t, f.acme, "snap-acme")
+	})
+
+	t.Run("cannot overwrite another tenant's manifest", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		// Overwriting under the same name must create other's own snapshot,
+		// not clobber acme's.
+		mustPutManifest(t, f.other, "snap-acme", []string{f.layer})
+		m, err := f.acme.LoadManifest("snap-acme")
+		if err != nil {
+			t.Fatalf("acme load after other put: %v", err)
+		}
+		if len(m.Layers) != 1 || m.Layers[0] != f.layer {
+			t.Fatalf("acme manifest must be untouched: %+v", m)
+		}
+		expectList(t, f.acme, "snap-acme")
+	})
+
+	t.Run("cannot delete another tenant's manifest", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		// Deleting is scoped too: other cannot delete a name only acme has.
+		if err := f.other.DeleteManifest("snap-acme"); err == nil {
+			t.Fatal("other delete of acme's manifest: expected rejection")
+		}
+		if _, err := f.acme.LoadManifest("snap-acme"); err != nil {
+			t.Fatalf("acme manifest must still exist: %v", err)
+		}
+	})
+
+	t.Run("deleting its own manifest leaves others intact", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		mustPutManifest(t, f.other, "snap-acme", []string{f.layer})
+		// other may delete its own copy under the same name; acme's survives.
+		if err := f.other.DeleteManifest("snap-acme"); err != nil {
+			t.Fatalf("other delete of its own manifest: %v", err)
+		}
+		expectLoadError(t, f.other, "snap-acme")
+		if _, err := f.acme.LoadManifest("snap-acme"); err != nil {
+			t.Fatalf("acme manifest must survive other's delete: %v", err)
+		}
+	})
+
+	t.Run("global view does not expose tenant namespaces", func(t *testing.T) {
+		f := newTenantIsolationFixture(t)
+		mustPutManifest(t, f.acme, "snap-acme", []string{f.layer})
+		// The unbound (global) view keeps the legacy behavior: only root-level
+		// manifests, which in a single-tenant install is exactly the set.
+		expectList(t, f.s)
+	})
+}
+
+// tenantIsolationFixture is the shared starting state for the tenant
+// isolation scenarios: a store with one published layer and two tenant views.
+type tenantIsolationFixture struct {
+	s     *Store
+	acme  *Store
+	other *Store
+	layer string
+}
+
+// newTenantIsolationFixture builds the fixture in a fresh store, so every
+// scenario starts from the same state.
+func newTenantIsolationFixture(t *testing.T) *tenantIsolationFixture {
+	t.Helper()
 	s, err := New(t.TempDir())
 	if err != nil {
 		t.Fatalf("new store: %v", err)
@@ -602,7 +698,6 @@ func TestStore_TenantManifestIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("put: %v", err)
 	}
-
 	acme, err := s.Tenant("acme")
 	if err != nil {
 		t.Fatalf("tenant acme: %v", err)
@@ -611,53 +706,39 @@ func TestStore_TenantManifestIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tenant other: %v", err)
 	}
+	return &tenantIsolationFixture{s: s, acme: acme, other: other, layer: layer}
+}
 
-	if err := acme.SaveManifest("snap-acme", []string{layer}); err != nil {
-		t.Fatalf("acme save: %v", err)
+// mustPutManifest saves a manifest under name, failing the test on error.
+func mustPutManifest(t *testing.T, s *Store, name string, layers []string) {
+	t.Helper()
+	if err := s.SaveManifest(name, layers); err != nil {
+		t.Fatalf("save manifest %q: %v", name, err)
 	}
-	// Tenant A sees its snapshot; tenant B does not.
-	names, err := acme.ListManifests()
-	if err != nil || len(names) != 1 || names[0] != "snap-acme" {
-		t.Fatalf("acme list: %v err=%v", names, err)
+}
+
+// expectLoadError asserts loading name from s fails.
+func expectLoadError(t *testing.T, s *Store, name string) {
+	t.Helper()
+	if _, err := s.LoadManifest(name); err == nil {
+		t.Fatalf("load %q: expected rejection, got nil", name)
 	}
-	if names, err := other.ListManifests(); err != nil || len(names) != 0 {
-		t.Fatalf("other list: got %v err=%v, want empty", names, err)
+}
+
+// expectList asserts ListManifests returns exactly the wanted names.
+func expectList(t *testing.T, s *Store, want ...string) {
+	t.Helper()
+	names, err := s.ListManifests()
+	if err != nil {
+		t.Fatalf("list manifests: %v", err)
 	}
-	if _, err := other.LoadManifest("snap-acme"); err == nil {
-		t.Fatal("other load of acme's manifest: expected rejection")
+	if len(names) != len(want) {
+		t.Fatalf("list manifests: got %v, want %v", names, want)
 	}
-	// Deleting is scoped too: B cannot delete a name only A has.
-	if err := other.DeleteManifest("snap-acme"); err == nil {
-		t.Fatal("other delete of acme's manifest: expected rejection")
-	}
-	if _, err := acme.LoadManifest("snap-acme"); err != nil {
-		t.Fatalf("acme manifest must still exist: %v", err)
-	}
-	// Overwriting under the same name must create B's own snapshot, not clobber
-	// A's.
-	if err := other.SaveManifest("snap-acme", []string{layer}); err != nil {
-		t.Fatalf("other save: %v", err)
-	}
-	if m, err := acme.LoadManifest("snap-acme"); err != nil || len(m.Layers) != 1 || m.Layers[0] != layer {
-		t.Fatalf("acme manifest must be untouched: %+v err=%v", m, err)
-	}
-	if names, _ := acme.ListManifests(); len(names) != 1 || names[0] != "snap-acme" {
-		t.Fatalf("acme list must stay its own: %v", names)
-	}
-	// B may delete its own copy under the same name; A's survives.
-	if err := other.DeleteManifest("snap-acme"); err != nil {
-		t.Fatalf("other delete of its own manifest: %v", err)
-	}
-	if _, err := other.LoadManifest("snap-acme"); err == nil {
-		t.Fatal("other's copy must be gone after its delete")
-	}
-	if _, err := acme.LoadManifest("snap-acme"); err != nil {
-		t.Fatalf("acme manifest must survive B's delete: %v", err)
-	}
-	// The unbound (global) view keeps the legacy behavior: only root-level
-	// manifests, which in a single-tenant install is exactly the set.
-	if names, err := s.ListManifests(); err != nil || len(names) != 0 {
-		t.Fatalf("global list must not expose tenant namespaces: %v err=%v", names, err)
+	for i := range want {
+		if names[i] != want[i] {
+			t.Fatalf("list manifests: got %v, want %v", names, want)
+		}
 	}
 }
 
