@@ -143,19 +143,96 @@ type SandboxWarmPoolStatus struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // SandboxTemplate defines the pod template used for sandbox sessions.
+// KIP-31 M0 makes it the authoritative template record: a session created
+// from the template inherits its image, runtime class, resources and env.
 type SandboxTemplate struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec SandboxTemplateSpec `json:"spec,omitempty"`
+	Spec   SandboxTemplateSpec   `json:"spec,omitempty"`
+	Status SandboxTemplateStatus `json:"status,omitempty"`
 }
 
+// SandboxTemplateSpec is the reusable, named environment a session is created
+// from. Every field is optional; an empty spec means "the default template"
+// (the cluster's default image + default runtime class).
 type SandboxTemplateSpec struct {
 	RuntimeClass   string              `json:"runtimeClass,omitempty"`
 	AllowedHosts   []string            `json:"allowedHosts,omitempty"`
 	ResourceLimits corev1.ResourceList `json:"resourceLimits,omitempty"`
 	Image          string              `json:"image,omitempty"`
+	// Env is baked into every session created from the template. It must pass
+	// the create-time env validation rules (KIP-31 §8).
+	Env map[string]string `json:"env,omitempty"`
+	// Workdir is the default exec workdir (used from M3 on).
+	Workdir string `json:"workdir,omitempty"`
+	// User is the default exec user (used from M3 on).
+	User string `json:"user,omitempty"`
+	// StartCmd runs at session start (M3, KIP-31 §4.4).
+	StartCmd string `json:"startCmd,omitempty"`
+	// ReadyCmd is the readiness gate for StartCmd (M3).
+	ReadyCmd string `json:"readyCmd,omitempty"`
+	// Parent is the base template (E2B fromTemplate).
+	Parent string `json:"parent,omitempty"`
+	// Tags are version labels; "name:tag" references match against them.
+	Tags []string `json:"tags,omitempty"`
+	// Steps are the recorded build steps (M1 records them; M0 is declarative).
+	Steps []TemplateStep `json:"steps,omitempty"`
 }
 
 // Ensure resource package is used
 var _ = resource.Quantity{}
+
+// Template metadata keys shared by the gateway resolver (KIP-31 §3) and the
+// E2B registry endpoints: the alias annotation keeps the original E2B
+// spelling of a template name (E2B allows `_`, K8s object names do not), and
+// the tenant label scopes a template to one tenant.
+const (
+	// TemplateAliasAnnotation records the original E2B template name a
+	// SandboxTemplate was created under, so "my_template" resolves to the
+	// same template as its normalized DNS-1123 name.
+	TemplateAliasAnnotation = "sandbox.k8e.io/e2b-alias"
+	// TemplateTenantLabel scopes a SandboxTemplate to a tenant. An unlabelled
+	// template belongs to the default tenant, mirroring the Secret tenant
+	// label convention.
+	TemplateTenantLabel = "sandbox.k8e.io/tenant"
+)
+
+// TemplateStep is one recorded build layer (E2B's instruction set, KIP-31 §1.4).
+type TemplateStep struct {
+	// Type is the step kind: COPY | RUN | ENV | WORKDIR | USER.
+	Type string `json:"type"`
+	// Args are the type-specific arguments (§1.4).
+	Args []string `json:"args,omitempty"`
+	// FilesHash is the sha256 of the COPY payload.
+	FilesHash string `json:"filesHash,omitempty"`
+	// Force bypasses the cache for this layer.
+	Force bool `json:"force,omitempty"`
+}
+
+// TemplateWorkspace is the golden workspace artifact a built template's
+// sessions are seeded from (KIP-31 §2.2).
+type TemplateWorkspace struct {
+	// ArtifactPVC holds the exported golden workspace tar.
+	ArtifactPVC string `json:"artifactPVC,omitempty"`
+	// Digest is the sha256 of the exported tar (content addressing).
+	Digest string `json:"digest,omitempty"`
+	// SizeBytes is the tar size (seed cost).
+	SizeBytes int64 `json:"sizeBytes,omitempty"`
+	// BuiltFrom is the build that produced this workspace.
+	BuiltFrom string `json:"builtFrom,omitempty"`
+}
+
+// SandboxTemplateStatus is what the build controller resolves the template
+// into: the artifact a session is seeded from, and the last build
+// (KIP-31 §2.1). M0 records the phase; the workspace is populated from M2 on.
+type SandboxTemplateStatus struct {
+	// Phase is Ready | Building | Error.
+	Phase string `json:"phase,omitempty"`
+	// Workspace is the golden workspace artifact (M2).
+	Workspace *TemplateWorkspace `json:"workspace,omitempty"`
+	// LastBuild is the last build ID.
+	LastBuild string `json:"lastBuild,omitempty"`
+	// BuiltAt is when the last build finished.
+	BuiltAt *metav1.Time `json:"builtAt,omitempty"`
+}

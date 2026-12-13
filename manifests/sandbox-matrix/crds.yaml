@@ -223,6 +223,44 @@ spec:
               allowedHosts:
                 type: array
                 items: {type: string}
+              env:
+                type: object
+                additionalProperties: {type: string}
+              workdir: {type: string}
+              user: {type: string}
+              startCmd: {type: string}
+              readyCmd: {type: string}
+              parent: {type: string}
+              tags:
+                type: array
+                items: {type: string}
+              steps:
+                type: array
+                items:
+                  type: object
+                  required: [type]
+                  properties:
+                    type: {type: string}
+                    args:
+                      type: array
+                      items: {type: string}
+                    filesHash: {type: string}
+                    force: {type: boolean}
+          status:
+            type: object
+            properties:
+              phase: {type: string}
+              workspace:
+                type: object
+                properties:
+                  artifactPVC: {type: string}
+                  digest: {type: string}
+                  sizeBytes: {type: integer}
+                  builtFrom: {type: string}
+              lastBuild: {type: string}
+              builtAt: {type: string, format: date-time}
+    subresources:
+      status: {}
     additionalPrinterColumns:
     - name: Runtime
       type: string
@@ -230,3 +268,6 @@ spec:
     - name: Image
       type: string
       jsonPath: .spec.image
+    - name: Phase
+      type: string
+      jsonPath: .status.phase

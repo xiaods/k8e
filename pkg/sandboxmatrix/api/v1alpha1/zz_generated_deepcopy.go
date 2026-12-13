@@ -214,6 +214,7 @@ func (in *SandboxTemplate) DeepCopyInto(out *SandboxTemplate) {
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
 	in.Spec.DeepCopyInto(&out.Spec)
+	in.Status.DeepCopyInto(&out.Status)
 }
 func (in *SandboxTemplateSpec) DeepCopyInto(out *SandboxTemplateSpec) {
 	*out = *in
@@ -223,6 +224,63 @@ func (in *SandboxTemplateSpec) DeepCopyInto(out *SandboxTemplateSpec) {
 	if in.ResourceLimits != nil {
 		in.ResourceLimits.DeepCopyInto(&out.ResourceLimits)
 	}
+	if in.Env != nil {
+		out.Env = make(map[string]string, len(in.Env))
+		for k, v := range in.Env {
+			out.Env[k] = v
+		}
+	}
+	if in.Tags != nil {
+		out.Tags = append([]string{}, in.Tags...)
+	}
+	if in.Steps != nil {
+		out.Steps = make([]TemplateStep, len(in.Steps))
+		for i := range in.Steps {
+			in.Steps[i].DeepCopyInto(&out.Steps[i])
+		}
+	}
+}
+func (in *TemplateStep) DeepCopyInto(out *TemplateStep) {
+	*out = *in
+	if in.Args != nil {
+		out.Args = append([]string{}, in.Args...)
+	}
+}
+func (in *TemplateStep) DeepCopy() *TemplateStep {
+	if in == nil {
+		return nil
+	}
+	out := new(TemplateStep)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *TemplateWorkspace) DeepCopyInto(out *TemplateWorkspace) {
+	*out = *in
+}
+func (in *TemplateWorkspace) DeepCopy() *TemplateWorkspace {
+	if in == nil {
+		return nil
+	}
+	out := new(TemplateWorkspace)
+	in.DeepCopyInto(out)
+	return out
+}
+func (in *SandboxTemplateStatus) DeepCopyInto(out *SandboxTemplateStatus) {
+	*out = *in
+	if in.Workspace != nil {
+		out.Workspace = in.Workspace.DeepCopy()
+	}
+	if in.BuiltAt != nil {
+		*out.BuiltAt = *in.BuiltAt
+	}
+}
+func (in *SandboxTemplateStatus) DeepCopy() *SandboxTemplateStatus {
+	if in == nil {
+		return nil
+	}
+	out := new(SandboxTemplateStatus)
+	in.DeepCopyInto(out)
+	return out
 }
 func (in *SandboxTemplateList) DeepCopy() *SandboxTemplateList {
 	if in == nil {
