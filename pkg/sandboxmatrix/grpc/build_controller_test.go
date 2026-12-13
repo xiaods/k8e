@@ -81,7 +81,7 @@ func newBuildTestController(t *testing.T, exec SessionExecutor) (*BuildControlle
 		scheme.AddKnownTypeWithName(gvk, &unstructured.UnstructuredList{})
 	}
 	listKinds := map[schema.GroupVersionResource]string{
-		{Group: testGroupK8e, Version: "v1alpha1", Resource: "sandboxtemplates"}:       "SandboxTemplateList",
+		{Group: testGroupK8e, Version: "v1alpha1", Resource: "sandboxtemplates"}:      "SandboxTemplateList",
 		{Group: testGroupK8e, Version: "v1alpha1", Resource: "sandboxtemplatebuilds"}: "SandboxTemplateBuildList",
 	}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
