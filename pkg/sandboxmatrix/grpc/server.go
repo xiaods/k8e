@@ -207,12 +207,12 @@ type Server struct {
 }
 
 type podIPCacheEntry struct {
-	ip string
+	ip        string
+	expiresAt time.Time
 	// tenant is the session's tenant at cache time. The cache is keyed by
 	// session ID only, so the entry carries the tenant to keep a cached pod IP
 	// from being served to a caller that cannot see the session (KIP-30).
-	tenant    string
-	expiresAt time.Time
+	tenant string
 }
 
 // podIPTTL bounds how stale a cached pod IP may be. Short enough that a
