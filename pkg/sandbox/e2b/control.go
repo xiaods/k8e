@@ -116,13 +116,16 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	meta := sanitizeMetadata(body.Metadata)
 	requestedKey := meta["name"]
 
-	// templateID resolution: a known runtime class wins; 'base' and absence
-	// mean the default runtime; anything else is 404 — the SDK default is the
-	// literal string 'base'.
-	runtimeClass, ok := resolveRuntimeClass(s.runtimes, body.TemplateID)
-	if !ok {
-		s.writeControlError(w, apiError(404, "template '"+body.TemplateID+"' not found"))
-		return
+	// templateID resolution: a reserved runtime-class alias ('gvisor' /
+	// 'kata' / 'firecracker', or 'base' / empty = the default) resolves here
+	// exactly as before. Anything else is a template reference: KIP-31 M0
+	// forwards it unchanged and the gateway resolves it against the
+	// SandboxTemplate CRD — unknown names still 404 with the same dialect,
+	// from the gateway's NotFound.
+	runtimeClass, isAlias := resolveRuntimeClass(s.runtimes, body.TemplateID)
+	templateRef := ""
+	if !isAlias {
+		templateRef = body.TemplateID
 	}
 
 	// The Dormice extension: metadata.name makes create idempotent — same
@@ -135,12 +138,17 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if sessionID == "" {
 		sessionID = "e2b-" + randomID()
 	}
-	resp, err := s.gw.CreateSession(r.Context(), &pb.CreateSessionRequest{
-		SessionId:    sessionID,
-		TenantId:     tenantFromContext(r.Context()),
-		RuntimeClass: runtimeClass,
-		Env:          normalizeEnvVars(body.EnvVars),
-	})
+	createReq := &pb.CreateSessionRequest{
+		SessionId: sessionID,
+		TenantId:  tenantFromContext(r.Context()),
+		Env:       normalizeEnvVars(body.EnvVars),
+	}
+	if isAlias {
+		createReq.RuntimeClass = runtimeClass
+	} else {
+		createReq.Template = templateRef
+	}
+	resp, err := s.gw.CreateSession(r.Context(), createReq)
 	if err != nil {
 		s.writeControlError(w, gwErrorToE2B(err, "create sandbox failed"))
 		return
@@ -156,6 +164,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		createdAt:   time.Now(),
 		metadata:    meta,
 		runtimeName: runtimeClass,
+		templateRef: templateRef,
 	}
 	if !neverTimeout {
 		entry.deadlineAt = time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
