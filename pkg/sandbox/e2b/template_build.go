@@ -365,20 +365,20 @@ func (a *artifactStore) put(hash string, data []byte) error {
 // createTemplateRequest is the serialized E2B template JSON the SDK's
 // Template.build sends to POST /v3/templates (KIP-31 §1.4, §5.1).
 type createTemplateRequest struct {
-	Name          string                      `json:"name"`
-	Tags          []string                    `json:"tags"`
-	CPUCount      int32                       `json:"cpuCount"`
-	MemoryMB      int32                       `json:"memoryMB"`
-	MinFreeDiskMb int32                       `json:"minFreeDiskMb"`
-	FromImage     string                      `json:"fromImage"`
-	FromTemplate  string                      `json:"fromTemplate"`
-	StartCmd      string                      `json:"startCmd"`
-	ReadyCmd      string                      `json:"readyCmd"`
-	Force         bool                        `json:"force"`
-	Steps         []sandboxv1.TemplateStep    `json:"steps"`
-	Env           map[string]string           `json:"env"`
-	AllowedHosts  []string                    `json:"allowedHosts"`
-	RuntimeClass  string                      `json:"runtimeClass"`
+	Name          string                   `json:"name"`
+	Tags          []string                 `json:"tags"`
+	CPUCount      int32                    `json:"cpuCount"`
+	MemoryMB      int32                    `json:"memoryMB"`
+	MinFreeDiskMb int32                    `json:"minFreeDiskMb"`
+	FromImage     string                   `json:"fromImage"`
+	FromTemplate  string                   `json:"fromTemplate"`
+	StartCmd      string                   `json:"startCmd"`
+	ReadyCmd      string                   `json:"readyCmd"`
+	Force         bool                     `json:"force"`
+	Steps         []sandboxv1.TemplateStep `json:"steps"`
+	Env           map[string]string        `json:"env"`
+	AllowedHosts  []string                 `json:"allowedHosts"`
+	RuntimeClass  string                   `json:"runtimeClass"`
 	// Files are the pre-staged COPY payloads (hash + original path).
 	Files []templateFileRef `json:"files"`
 }

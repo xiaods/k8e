@@ -41,4 +41,3 @@ func SandboxTemplateBuildFromUnstructured(u *unstructured.Unstructured) (*Sandbo
 	}
 	return b, nil
 }
-

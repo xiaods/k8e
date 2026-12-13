@@ -45,13 +45,13 @@ func TestRequestBuildShape(t *testing.T) {
 	_, ts, store := buildTestServer(t, newFakeGateway())
 
 	resp := controlReq(t, ts, "POST", "/v3/templates", map[string]any{
-		"name":     "My_Template",
-		"tags":     []string{"v1"},
-		"cpuCount": 2,
-		"memoryMB": 1024,
+		"name":      "My_Template",
+		"tags":      []string{"v1"},
+		"cpuCount":  2,
+		"memoryMB":  1024,
 		"fromImage": "ubuntu:22.04",
-		"startCmd": "python -m http.server",
-		"readyCmd": "curl -fs localhost:8000",
+		"startCmd":  "python -m http.server",
+		"readyCmd":  "curl -fs localhost:8000",
 		"steps": []map[string]any{
 			{"type": "RUN", "args": []string{"pip install requests"}},
 			{"type": "ENV", "args": []string{"A", "1"}},
