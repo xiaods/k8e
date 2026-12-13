@@ -91,6 +91,7 @@ func ensureSession(client *client.Client, ctx *cli.Context) (string, bool, error
 	defer cancel()
 	resp, err := client.SandboxServiceClient.CreateSession(cctx, &pb.CreateSessionRequest{
 		TenantId: ctx.String("tenant"), RuntimeClass: "gvisor", AllowedHosts: hosts,
+		Template: ctx.String("template"),
 	})
 	if err != nil {
 		// Never leave a "creating" placeholder behind on failure: the next run
@@ -174,6 +175,7 @@ func RunCommand() cli.Command {
 			cli.IntFlag{Name: "timeout", Value: 30, Usage: "Timeout in seconds. With --background it caps how long the run may live; omit it to leave a background run uncapped"},
 			cli.StringFlag{Name: "session-id", EnvVar: "K8E_SANDBOX_SESSION_ID", Usage: "Explicit session ID"},
 			cli.StringFlag{Name: "tenant", EnvVar: "K8E_SANDBOX_TENANT", Usage: "Tenant for cross-process session reuse"},
+			cli.StringFlag{Name: "template", Usage: "Template reference to create from (KIP-31; only when auto-creating session)"},
 			cli.BoolFlag{Name: "background", Usage: "Submit asynchronously, return run_id immediately"},
 			cli.BoolFlag{Name: "raw", Usage: "Stream raw output (no JSON wrapper)"},
 			cli.StringFlag{Name: "manifest", Usage: "Path to workspace manifest (only when auto-creating session)"},
@@ -510,6 +512,7 @@ func CreateCommand() cli.Command {
 		Usage: "Create a new sandbox session",
 		Flags: []cli.Flag{
 			cli.StringFlag{Name: "runtime", Value: "gvisor", Usage: "Runtime class: gvisor, kata, firecracker"},
+			cli.StringFlag{Name: "template", Usage: "Template reference to create from (KIP-31; e.g. my-template or my-template:v1)"},
 			cli.StringFlag{Name: "tenant", EnvVar: "K8E_SANDBOX_TENANT", Usage: "Tenant identifier"},
 			cli.StringFlag{Name: "allowed-hosts", Usage: "Comma-separated FQDN egress allowlist"},
 			cli.StringFlag{Name: "session-id", Usage: "Custom session ID"},
@@ -545,6 +548,7 @@ func CreateCommand() cli.Command {
 				SessionId:    ctx.String("session-id"),
 				TenantId:     ctx.String("tenant"),
 				RuntimeClass: ctx.String("runtime"),
+				Template:     ctx.String("template"),
 				AllowedHosts: hosts,
 				Env:          env,
 				SecretRefs:   secretRefs,

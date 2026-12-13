@@ -1,6 +1,7 @@
 package sandboxcli
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
@@ -12,6 +13,9 @@ import (
 	"testing"
 
 	"github.com/urfave/cli"
+	"github.com/xiaods/k8e/pkg/sandbox/client"
+	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
+	"google.golang.org/grpc"
 )
 
 // runTemplateAction invokes a template subcommand action with the given args
@@ -283,4 +287,70 @@ func asExitError(err error, target **ExitError) bool {
 		return true
 	}
 	return false
+}
+
+// captureCreatePBClient records the CreateSessionRequest the action sends.
+type captureCreatePBClient struct {
+	pb.SandboxServiceClient
+	req *pb.CreateSessionRequest
+}
+
+func (c *captureCreatePBClient) CreateSession(ctx context.Context, req *pb.CreateSessionRequest, _ ...grpc.CallOption) (*pb.CreateSessionResponse, error) {
+	c.req = req
+	id := req.SessionId
+	if id == "" {
+		id = "sess-generated" // the real gateway assigns one
+	}
+	return &pb.CreateSessionResponse{SessionId: id}, nil
+}
+
+// TestEnsureSession_ForwardsTemplateFlag pins the --template plumbing: the
+// auto-create path carries the template reference into the gRPC create body
+// (KIP-31 §6.2).
+func TestEnsureSession_ForwardsTemplateFlag(t *testing.T) {
+	withTempStateDir(t)
+	fake := &captureCreatePBClient{}
+	realClient := &client.Client{SandboxServiceClient: fake}
+
+	app := cli.NewApp()
+	set := flag.NewFlagSet("test", flag.ContinueOnError)
+	set.String("tenant", "", "")
+	set.String("session-id", "", "")
+	set.String("template", "", "")
+	set.String("allowed-hosts", "", "")
+	set.String("manifest", "", "")
+	set.String("git-repo", "", "")
+	set.String("git-ref", "", "")
+	set.String("git-path", "", "")
+	if err := set.Set("template", "my-template"); err != nil {
+		t.Fatal(err)
+	}
+	cctx := cli.NewContext(app, set, nil)
+
+	sid, _, err := ensureSession(realClient, cctx)
+	if err != nil {
+		t.Fatalf("ensureSession: %v", err)
+	}
+	if sid == "" || fake.req == nil {
+		t.Fatalf("no create: sid=%q req=%v", sid, fake.req)
+	}
+	if fake.req.GetTemplate() != "my-template" {
+		t.Fatalf("create template = %q, want my-template", fake.req.GetTemplate())
+	}
+}
+
+// TestCreateAndRunCommandsCarryTemplateFlag asserts both commands expose the
+// flag (the catalog/SDK surface depends on it).
+func TestCreateAndRunCommandsCarryTemplateFlag(t *testing.T) {
+	for _, cmd := range []cli.Command{CreateCommand(), RunCommand()} {
+		found := false
+		for _, f := range cmd.Flags {
+			if strings.Contains(f.GetName(), "template") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("command %q has no --template flag", cmd.Name)
+		}
+	}
 }
