@@ -12,6 +12,14 @@ import (
 )
 
 func main() {
+	// KIP-33 language hook: when this binary is invoked through one of the
+	// interpreter shims (argv[0] == python3 / node / tsx / …), the invocation
+	// is routed to the sandbox before any CLI work happens. DispatchShim
+	// returns -1 for an ordinary CLI invocation.
+	if code := sandboxcli.DispatchShim(); code >= 0 {
+		os.Exit(code)
+	}
+
 	// Stage embedded skill files for connect (agent harness install).
 	if len(os.Args) < 2 || os.Args[1] != "mcp-serve" {
 		if err := sandboxcli.StageSkills(); err != nil {
@@ -59,6 +67,7 @@ func main() {
 		sandboxcli.AllowHostsCommand(),
 		sandboxcli.BenchmarkCommand(),
 		sandboxcli.TLSCommand(),
+		sandboxcli.HookCommand(),
 	}
 	// M9 catalog: emits the full command surface (single source for SDK stubs).
 	commands = append(commands, sandboxcli.CatalogCommand(commands))

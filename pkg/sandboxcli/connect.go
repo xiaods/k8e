@@ -328,6 +328,8 @@ func printConnectSuccess(mode, endpoint, cliPath string, agents []string, result
 	if cliPath != "" {
 		fmt.Fprintf(os.Stderr, "  CLI:      %s\n", cliPath)
 	}
+	fmt.Fprintf(os.Stderr, "\n  Run python/typescript from this machine in the sandbox (KIP-33):\n")
+	fmt.Fprintf(os.Stderr, "    k8e-sandbox-cli hook install   # then put the printed shim dir first on PATH\n")
 
 	if len(results) > 0 {
 		fmt.Fprintf(os.Stderr, "  Skills:   installed (%d location(s))\n", len(results))
