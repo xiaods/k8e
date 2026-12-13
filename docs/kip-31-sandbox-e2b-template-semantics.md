@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-10-20 | Proposed — M0 (template registry) is the ship-first slice; M1–M3 add the E2B build API, the golden workspace and the start command; M4–M5 add tags/cache/lifecycle and the native (non-E2B) surface |
+| @xiaods | 2026-10-20 | Implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped; honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation) and the replacement addendum below records the one semantic the KIP body did not cover |
 
 ## Summary
 
@@ -426,6 +426,28 @@ promise observable: `Sandbox.create(...)` returns only when the port is up,
 which is the E2B behaviour users depend on, minus the ~80 ms snapshot restore
 (K8E pays a process start instead).
 
+## 4a. Replacement addendum — template change replaces the sandbox
+
+Not in the original KIP body; added because the issue's "替换 template"
+requirement needed a pragmatic shape. The E2B idempotent-create extension
+(`metadata.name` acquires) grows one rule:
+
+- **Same template → idempotent reacquire** (unchanged): deadline extended
+  like a connect.
+- **Different template → replace**: the live sandbox under that name is
+  destroyed and recreated under the new template — the Round 1 resolver
+  applies the new image/env/startCmd.
+
+The comparison is normalized (trim, lowercase, `_` → `-`, tag stripped)
+against the template the session records (`SandboxSession.spec.templateRef`,
+surfaced as `template` on `GetSession` — `get`/`show` report where a session
+came from). `my_template` and `my-template:v1` name the same template as
+`my-template`; a **tag-only change is not detected** — the session records
+the resolved template name, not the tag.
+
+Implemented in `pkg/sandbox/e2b/control.go` (`reacquireByKey`),
+table-tested both paths.
+
 ## 5. The build service (M1–M2)
 
 ### 5.1 Flow
@@ -732,6 +754,6 @@ the 404 into a working path for hand-authored templates.
 | `POST /templates/tags` | assign tags | M4 |
 | `DELETE /templates/tags` | remove tags | M4 |
 | `GET /templates/aliases/{alias}` | name availability | M0 |
-| `GET /v2/templates` | template list | M4 |
-| `DELETE /templates/{id}` | delete template + artifact | M4 |
-| `Sandbox.create(template)` | `POST /v2/sandboxes` with a resolved template | **M0** (registry) / M2 (artifact) |
+| `GET /v2/templates` | template list | Implemented (tenant-scoped) |
+| `DELETE /templates/{id}` | delete template + artifact | Implemented as `DELETE /v2/templates/{id}` (the template record; build records survive, artifact GC is a follow-up) |
+| `Sandbox.create(template)` | `POST /v2/sandboxes` with a resolved template | **M0** (registry) / M2 (artifact); §4a replacement addendum shipped |
