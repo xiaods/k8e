@@ -320,6 +320,9 @@ func registerControlRoutes(r *mux.Router, s *Server) {
 	// dialect as the rest of the control plane.
 	r.HandleFunc("/v2/templates", auth(s.handleListTemplates)).Methods(http.MethodGet)
 	r.HandleFunc("/templates/aliases/{alias}", auth(s.handleTemplateAlias)).Methods(http.MethodGet)
+	// KIP-31 M4 lifecycle slice: tenant-scoped template delete (the CLI's
+	// `template rm` drives it).
+	r.HandleFunc("/v2/templates/{templateID}", auth(s.handleDeleteTemplate)).Methods(http.MethodDelete)
 	// KIP-31 M1 build API. The file route carries both the GET (upload link,
 	// API-key auth) and the PUT (the SDK's tar upload, signature auth — the
 	// signed URL is the capability), so it is registered unwrapped and

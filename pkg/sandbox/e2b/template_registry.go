@@ -42,14 +42,18 @@ type TemplateInfo struct {
 	Phase string `json:"phase,omitempty"`
 }
 
-// TemplateRegistry is the read-only template registry the E2B registry
-// endpoints serve. It is tenant-scoped like every other E2B surface.
+// TemplateRegistry is the template registry the E2B registry endpoints
+// serve. It is tenant-scoped like every other E2B surface.
 type TemplateRegistry interface {
 	// ListTemplates lists the templates visible to the tenant.
 	ListTemplates(ctx context.Context, tenant string) ([]TemplateInfo, error)
 	// TemplateByAlias reports the template an alias (E2B template name)
 	// resolves to, whether it exists, and any error.
 	TemplateByAlias(ctx context.Context, alias, tenant string) (TemplateInfo, bool, error)
+	// DeleteTemplate removes the template an alias names (KIP-31 M4
+	// lifecycle slice) and reports whether it existed. Build records are
+	// historical and survive the delete.
+	DeleteTemplate(ctx context.Context, alias, tenant string) (bool, error)
 }
 
 // crdTemplateRegistry reads SandboxTemplate CRDs through the dynamic client.
@@ -143,6 +147,37 @@ func (r *crdTemplateRegistry) TemplateByAlias(ctx context.Context, alias, tenant
 		}
 	}
 	return TemplateInfo{}, false, nil
+}
+
+// DeleteTemplate removes the SandboxTemplate an alias names, scoped to the
+// tenant (KIP-31 M4 lifecycle slice). Resolution matches the read path:
+// normalized object name or the e2b-alias annotation. Build records are
+// historical and survive the delete.
+func (r *crdTemplateRegistry) DeleteTemplate(ctx context.Context, alias, tenant string) (bool, error) {
+	if tenant == "" {
+		tenant = "default"
+	}
+	normalized := normalizeAlias(alias)
+	list, err := r.dyn.Resource(templateGVR).Namespace(r.namespace).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for i := range list.Items {
+		obj := &list.Items[i]
+		if templateTenantOf(obj) != tenant {
+			continue
+		}
+		if obj.GetName() == normalized || normalizeAlias(templateAliasOf(obj)) == normalized {
+			if err := r.dyn.Resource(templateGVR).Namespace(r.namespace).Delete(ctx, obj.GetName(), metav1.DeleteOptions{}); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func templateInfoOf(obj *unstructured.Unstructured) TemplateInfo {
@@ -243,4 +278,26 @@ func (s *Server) handleTemplateAlias(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(info)
+}
+
+// handleDeleteTemplate implements DELETE /v2/templates/{templateID} — the
+// KIP-31 M4 lifecycle slice the `k8e-sandbox-cli template rm` command
+// drives. Tenant-scoped like every other template surface: a template that
+// belongs to another tenant is indistinguishable from a missing one (404).
+func (s *Server) handleDeleteTemplate(w http.ResponseWriter, r *http.Request) {
+	templateID := mux.Vars(r)["templateID"]
+	if s.templates == nil {
+		s.writeControlError(w, apiError(http.StatusServiceUnavailable, "template registry unavailable"))
+		return
+	}
+	deleted, err := s.templates.DeleteTemplate(r.Context(), templateID, tenantFromContext(r.Context()))
+	if err != nil {
+		s.writeControlError(w, apiError(http.StatusInternalServerError, "delete template: "+err.Error()))
+		return
+	}
+	if !deleted {
+		s.writeControlError(w, apiError(http.StatusNotFound, "template '"+templateID+"' not found"))
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

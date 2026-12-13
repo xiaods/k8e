@@ -15,6 +15,7 @@ type fakeTemplateRegistry struct {
 	byAlias   map[string]TemplateInfo
 	tenants   []string
 	listErr   error
+	deleted   []string
 }
 
 func (f *fakeTemplateRegistry) ListTemplates(ctx context.Context, tenant string) ([]TemplateInfo, error) {
@@ -29,6 +30,16 @@ func (f *fakeTemplateRegistry) TemplateByAlias(ctx context.Context, alias, tenan
 	f.tenants = append(f.tenants, tenant)
 	info, ok := f.byAlias[alias]
 	return info, ok, nil
+}
+
+func (f *fakeTemplateRegistry) DeleteTemplate(ctx context.Context, alias, tenant string) (bool, error) {
+	f.tenants = append(f.tenants, tenant)
+	if _, ok := f.byAlias[alias]; !ok {
+		return false, nil
+	}
+	delete(f.byAlias, alias)
+	f.deleted = append(f.deleted, alias)
+	return true, nil
 }
 
 // TestControlCreateForwardsTemplate pins the KIP-31 M0 forwarding: a
@@ -145,5 +156,41 @@ func TestTemplateAlias(t *testing.T) {
 	_ = json.Unmarshal([]byte(readBody(t, free)), &errBody)
 	if !strings.Contains(errBody["message"].(string), "available") {
 		t.Fatalf("free-alias message: %v", errBody)
+	}
+}
+
+// TestTemplateDelete tables the KIP-31 M4 delete endpoint: an existing
+// template is removed (204), a missing one is 404, and the delete is
+// tenant-scoped (the registry sees the caller's tenant).
+func TestTemplateDelete(t *testing.T) {
+	reg := &fakeTemplateRegistry{byAlias: map[string]TemplateInfo{
+		"my-template": {Name: "my-template"},
+	}}
+	s, ts := testServer(t, newFakeGateway())
+	s.templates = reg
+	s.ReplaceAPIKeysWithTenants([]string{"test-key"}, map[string]string{"test-key": "tenant-a"})
+
+	gone := controlReq(t, ts, "DELETE", "/v2/templates/my-template", nil)
+	if gone.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete existing should 204, got %d: %s", gone.StatusCode, readBody(t, gone))
+	}
+	if len(reg.deleted) != 1 || reg.deleted[0] != "my-template" {
+		t.Fatalf("registry deleted = %v", reg.deleted)
+	}
+	if len(reg.tenants) != 1 || reg.tenants[0] != "tenant-a" {
+		t.Fatalf("delete must be tenant-scoped, got %v", reg.tenants)
+	}
+
+	missing := controlReq(t, ts, "DELETE", "/v2/templates/my-template", nil)
+	if missing.StatusCode != http.StatusNotFound {
+		t.Fatalf("delete missing should 404, got %d: %s", missing.StatusCode, readBody(t, missing))
+	}
+}
+
+func TestTemplateDeleteNoRegistry(t *testing.T) {
+	_, ts := testServer(t, newFakeGateway())
+	resp := controlReq(t, ts, "DELETE", "/v2/templates/my-template", nil)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("nil registry should 503, got %d: %s", resp.StatusCode, readBody(t, resp))
 	}
 }
