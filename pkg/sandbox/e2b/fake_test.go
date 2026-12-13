@@ -41,6 +41,10 @@ type fakeGateway struct {
 	// exposed records KIP-24 expose registrations per session (ports).
 	exposed map[string][]int32
 
+	// lastExec records the most recent ExecStream request (language-layer
+	// wiring assertions).
+	lastExec *pb.ExecRequest
+
 	// term records KIP-19 terminal RPCs for pty.* compat tests.
 	term *terminalRows
 	// hangTerminals makes unseeded TerminalStream calls hang forever (no
@@ -131,6 +135,7 @@ func (f *fakeGateway) Exec(ctx context.Context, req *pb.ExecRequest) (*pb.ExecRe
 
 func (f *fakeGateway) ExecStream(ctx context.Context, req *pb.ExecRequest) (ExecStreamReader, error) {
 	f.mu.Lock()
+	f.lastExec = req
 	var chunks []*pb.ExecStreamResponse
 	for key, c := range f.streams {
 		if strings.Contains(req.Command, key) {
@@ -368,6 +373,14 @@ func (f *fakeGateway) ListExposed(ctx context.Context, req *pb.ListExposedReques
 		svcs = append(svcs, &pb.ExposedService{Port: p, Url: fmt.Sprintf("http://gw/k8e/expose/%s/%d/", req.SessionId, p)})
 	}
 	return &pb.ListExposedResponse{Services: svcs}, nil
+}
+
+// lastExecStream returns the most recent ExecStream request the gateway
+// saw (nil when none) — the language-layer wiring assertions read it.
+func (f *fakeGateway) lastExecStream() *pb.ExecRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lastExec
 }
 
 // fakeTermStream yields canned terminal frames then EOF.
