@@ -1786,3 +1786,39 @@ func capacityTestPods(t *testing.T, k8s *kubefake.Clientset, name string, phase 
 		}
 	}
 }
+
+// TestCreateSession_ImageResolution pins KIP-31 P0: cold-started session pods
+// honor --sandbox-default-image, the same setting the warm pool already
+// booted its pods with, so both pod paths resolve images the same way.
+func TestCreateSession_ImageResolution(t *testing.T) {
+	t.Run("default image", func(t *testing.T) {
+		o := newTestOrchestrator()
+		sess, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{SessionId: "img-default"})
+		if err != nil {
+			t.Fatalf(msgCreate, err)
+		}
+		pod, err := o.k8s.CoreV1().Pods(sandboxNS).Get(context.Background(), sess.Status.PodName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("pod not found: %v", err)
+		}
+		if got := pod.Spec.Containers[0].Image; got != sandboxImage {
+			t.Fatalf("cold pod image: got %q, want default %q", got, sandboxImage)
+		}
+	})
+
+	t.Run("configured image", func(t *testing.T) {
+		o := newTestOrchestrator()
+		o.SetDefaultImage("registry.example.com/sandbox:9.9")
+		sess, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{SessionId: "img-custom"})
+		if err != nil {
+			t.Fatalf(msgCreate, err)
+		}
+		pod, err := o.k8s.CoreV1().Pods(sandboxNS).Get(context.Background(), sess.Status.PodName, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("pod not found: %v", err)
+		}
+		if got := pod.Spec.Containers[0].Image; got != "registry.example.com/sandbox:9.9" {
+			t.Fatalf("cold pod image: got %q, want configured %q", got, "registry.example.com/sandbox:9.9")
+		}
+	})
+}

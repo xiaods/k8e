@@ -165,6 +165,12 @@ type Orchestrator struct {
 	// fqdnEgressEnabled enables Cilium toFQDNs egress rules for sessions with
 	// allowedHosts (requires the Cilium DNS proxy; see KIP-16 M10 / #510).
 	fqdnEgressEnabled bool
+
+	// defaultImage is the image cold-started session pods run. KIP-31 P0
+	// unifies it with the warm-pool path: both honor --sandbox-default-image
+	// (threaded from SandboxConfig.DefaultImage), and a resolved template
+	// image (M0) overrides it per session.
+	defaultImage string
 }
 
 func NewOrchestrator(k8s kubernetes.Interface, dyn dynamic.Interface, namespace string) *Orchestrator {
@@ -180,7 +186,21 @@ func NewOrchestrator(k8s kubernetes.Interface, dyn dynamic.Interface, namespace 
 		exposed:            make(map[string][]*ExposedEntry),
 		warmPodHealthCheck: defaultWarmPodHealthCheck,
 		maxBackgroundRuns:  defaultMaxBackgroundRuns,
+		defaultImage:       sandboxImage,
 	}
+}
+
+// SetDefaultImage overrides the image cold-started session pods run
+// (--sandbox-default-image). The warm pool reads the same setting through
+// SandboxConfig.DefaultImage, so both pod paths resolve images the same way
+// (KIP-31 P0).
+func (o *Orchestrator) SetDefaultImage(image string) {
+	if image == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.defaultImage = image
 }
 
 // defaultWarmPodHealthCheck reports whether a warm pod's sandboxd is actually
@@ -505,6 +525,12 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	if runtimeClass == "" {
 		runtimeClass = "gvisor"
 	}
+	// KIP-31 P0: cold-started pods run the configured default image (the same
+	// one the warm pool boots); a resolved template image overrides it (M0).
+	image := o.defaultImage
+	if image == "" {
+		image = sandboxImage
+	}
 
 	now := time.Now()
 	// Use request allowed_hosts; fall back to SandboxMatrix.spec.defaultAllowedHosts.
@@ -568,7 +594,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// dedicated session PVC attached. A running pod's volumes are fixed at boot,
 	// so persistency cannot be added after the fact — the pool exists to make it
 	// cheap.
-	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, matrixCPU, matrixMemory)
+	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, matrixCPU, matrixMemory, image)
 	if err != nil {
 		// A failed claim leaves two objects behind: the session CRD created
 		// above, and (on the cold path) the workspace PVC that
@@ -1255,7 +1281,7 @@ func (o *Orchestrator) updateSessionStatus(ctx context.Context, session *sandbox
 	}
 }
 
-func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeClass, pvcName, cpu, memory string) (*corev1.Pod, string, error) {
+func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeClass, pvcName, cpu, memory, image string) (*corev1.Pod, string, error) {
 	start := time.Now()
 	// A caller that already owns a PVC (resume) must cold-start with it
 	// attached: warm pods boot with their own pre-provisioned claim and a
@@ -1327,7 +1353,7 @@ func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeC
 			},
 			Annotations: GvisorAnnotations(runtimeClass),
 		},
-		Spec: sandboxPodSpec(runtimeClass, pvcName, cpu, memory),
+		Spec: sandboxPodSpec(runtimeClass, pvcName, cpu, memory, image),
 	}
 	created, cerr := o.k8s.CoreV1().Pods(o.namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if cerr == nil {
@@ -1336,8 +1362,11 @@ func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeC
 	return created, pvcName, cerr
 }
 
-func sandboxPodSpec(runtimeClass, pvcName, cpu, memory string) corev1.PodSpec {
-	return SandboxPodSpec(runtimeClass, pvcName, cpu, memory, sandboxImage)
+func sandboxPodSpec(runtimeClass, pvcName, cpu, memory, image string) corev1.PodSpec {
+	if image == "" {
+		image = sandboxImage
+	}
+	return SandboxPodSpec(runtimeClass, pvcName, cpu, memory, image)
 }
 
 // SandboxPodSpec builds a PodSpec for a sandbox session. Exported for use by the controller.
@@ -1524,7 +1553,7 @@ func (o *Orchestrator) ResumeSession(ctx context.Context, sessionID string) (*co
 	// filesystem survives, in-memory state does not).
 	matrixCPU, matrixMemory := o.matrixResourceDefaults(ctx)
 	pod, _, perr := o.claimOrCreatePod(ctx, sessionID, session.Spec.RuntimeClass,
-		session.Status.WorkspacePVC, matrixCPU, matrixMemory)
+		session.Status.WorkspacePVC, matrixCPU, matrixMemory, o.defaultImage)
 	if perr != nil {
 		return nil, status.Errorf(codes.Internal, "resume: create pod: %v", perr)
 	}

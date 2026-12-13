@@ -160,6 +160,11 @@ type ServerConfig struct {
 	// as the default host for exposed-service URLs so `k8e sandbox expose`
 	// returns a working URL one-click, with no flags.
 	AdvertiseIP string
+	// DefaultImage is the sandbox image cold-started session pods run
+	// (--sandbox-default-image). KIP-31 P0 unifies the session path with the
+	// warm-pool path, which already honored this setting; a resolved template
+	// image overrides it (M0).
+	DefaultImage string
 }
 
 // Server implements the SandboxService gRPC interface.
@@ -254,6 +259,9 @@ func NewServer(cfg ServerConfig) *Server {
 		podIPCache:            make(map[string]podIPCacheEntry),
 	}
 	s.orch = NewOrchestrator(cfg.K8s, cfg.Dyn, namespace)
+	if cfg.DefaultImage != "" {
+		s.orch.SetDefaultImage(cfg.DefaultImage)
+	}
 	if cfg.FQDNEnabled {
 		s.orch.SetFQDNEGressEnabled(true)
 	}

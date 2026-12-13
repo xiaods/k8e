@@ -77,6 +77,7 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 		AdvertiseHostname: cfg.AdvertiseHostname,
 		ExposeBaseURL:     cfg.ExposeBaseURL,
 		AdvertiseIP:       cfg.AdvertiseIP,
+		DefaultImage:      cfg.DefaultImage,
 		// The embedded e2b server (same host process) dials the gateway over
 		// loopback with CA trust but NO client certificate (see
 		// runEmbeddedE2B / newLocalClient). LocalAuth permits exactly those
