@@ -110,6 +110,11 @@ message GetSessionResponse {
   repeated string secret_env_vars = 8; // env_var names from secret_refs only
   int32           background_runs = 9; // active entries known to gateway registry
   repeated string allowed_hosts   = 10; // current egress allowlist (KIP-24)
+  // KIP-31: the resolved template reference the session was created from
+  // (the SandboxTemplate CRD object name; empty for runtime-class aliases
+  // and template-less sessions). Reporting only — resolution happened at
+  // create time.
+  string          template       = 11;
 }
 
 message ListSessionsRequest {

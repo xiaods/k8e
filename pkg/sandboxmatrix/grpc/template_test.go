@@ -290,3 +290,47 @@ func TestCreateSession_UnknownTemplate404(t *testing.T) {
 		t.Fatalf("404 dialect changed: %q", status.Convert(err).Message())
 	}
 }
+
+// TestCreateSession_RecordsResolvedTemplateRef verifies the session CRD
+// records the resolved SandboxTemplate name (KIP-31: get/show report where a
+// session came from) and that GetSession surfaces it. Runtime-class aliases
+// stay unrecorded — the runtime class itself is the record.
+func TestCreateSession_RecordsResolvedTemplateRef(t *testing.T) {
+	o := newTemplateTestOrchestrator()
+	seedTemplate(t, o, "web-template", nil, nil, map[string]interface{}{
+		"image": "reg.example.com/web:7",
+	})
+
+	sess, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{
+		SessionId: "tpl-ref",
+		Template:  "web-template",
+	})
+	if err != nil {
+		t.Fatalf(msgCreate, err)
+	}
+	if sess.Spec.TemplateRef != "web-template" {
+		t.Fatalf("spec.templateRef = %q, want web-template", sess.Spec.TemplateRef)
+	}
+
+	srv := &Server{k8s: o.k8s, dyn: o.dynamic, orch: o}
+	view, err := srv.GetSession(context.Background(), &pb.GetSessionRequest{SessionId: "tpl-ref"})
+	if err != nil {
+		t.Fatalf("get session: %v", err)
+	}
+	if view.Template != "web-template" {
+		t.Fatalf("GetSession template = %q, want web-template", view.Template)
+	}
+
+	// A runtime-class alias resolves to a runtime, not a template: nothing
+	// recorded, the runtime class itself is the provenance.
+	aliasSess, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{
+		SessionId: "alias-ref",
+		Template:  "kata",
+	})
+	if err != nil {
+		t.Fatalf(msgCreate, err)
+	}
+	if aliasSess.Spec.TemplateRef != "" {
+		t.Fatalf("alias session recorded templateRef %q, want empty", aliasSess.Spec.TemplateRef)
+	}
+}

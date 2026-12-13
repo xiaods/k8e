@@ -96,6 +96,7 @@ func (f *fakeGateway) CreateSession(ctx context.Context, req *pb.CreateSessionRe
 		RuntimeClass: req.RuntimeClass,
 		PodIp:        "10.0.0.1",
 		TenantId:     req.TenantId,
+		Template:     req.GetTemplate(),
 	}
 	f.created = append(f.created, req)
 	return &pb.CreateSessionResponse{SessionId: id}, nil

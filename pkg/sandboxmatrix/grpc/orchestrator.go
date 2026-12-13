@@ -569,12 +569,14 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// session (caller env wins per key) and fills the egress allowlist.
 	cpu, memory := matrixCPU, matrixMemory
 	sessionEnv := req.Env
+	resolvedTemplateName := ""
 	if req.GetTemplate() != "" || req.GetTemplateTag() != "" {
 		tpl, err := o.resolveTemplate(ctx, req.GetTemplate(), req.GetTemplateTag(), tenantID)
 		if err != nil {
 			return nil, err
 		}
 		if tpl != nil {
+			resolvedTemplateName = tpl.Name
 			if tpl.RuntimeClass != "" {
 				runtimeClass = tpl.RuntimeClass
 			}
@@ -607,6 +609,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 			Depth:        0,
 			Env:          sessionEnv,
 			SecretRefs:   pbSecretRefsToAPI(req.SecretRefs),
+			TemplateRef:  resolvedTemplateName,
 		},
 	}
 	// Use the CREATED object (with its assigned resourceVersion) for the

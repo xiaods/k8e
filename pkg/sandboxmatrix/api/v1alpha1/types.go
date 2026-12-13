@@ -78,6 +78,11 @@ type SandboxSessionSpec struct {
 	Env map[string]string `json:"env,omitempty"`
 	// SecretRefs are resolved from K8s Secrets at exec time; values are never stored here.
 	SecretRefs []SecretRef `json:"secretRefs,omitempty"`
+	// TemplateRef is the resolved SandboxTemplate the session was created
+	// from (the CRD object name; empty for runtime-class aliases and
+	// template-less sessions). Reporting only — the template was resolved
+	// at create time (KIP-31); get/show report where a session came from.
+	TemplateRef string `json:"templateRef,omitempty"`
 }
 
 type SandboxSessionStatus struct {

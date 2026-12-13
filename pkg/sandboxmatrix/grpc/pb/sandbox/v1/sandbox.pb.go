@@ -359,8 +359,13 @@ type GetSessionResponse struct {
 	SecretEnvVars  []string               `protobuf:"bytes,8,rep,name=secret_env_vars,json=secretEnvVars,proto3" json:"secret_env_vars,omitempty"`   // env_var names from secret_refs only
 	BackgroundRuns int32                  `protobuf:"varint,9,opt,name=background_runs,json=backgroundRuns,proto3" json:"background_runs,omitempty"` // active entries known to gateway registry
 	AllowedHosts   []string               `protobuf:"bytes,10,rep,name=allowed_hosts,json=allowedHosts,proto3" json:"allowed_hosts,omitempty"`       // current egress allowlist (KIP-24)
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// KIP-31: the resolved template reference the session was created from
+	// (the SandboxTemplate CRD object name; empty for runtime-class aliases
+	// and template-less sessions). Reporting only — resolution happened at
+	// create time.
+	Template      string `protobuf:"bytes,11,opt,name=template,proto3" json:"template,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetSessionResponse) Reset() {
@@ -461,6 +466,13 @@ func (x *GetSessionResponse) GetAllowedHosts() []string {
 		return x.AllowedHosts
 	}
 	return nil
+}
+
+func (x *GetSessionResponse) GetTemplate() string {
+	if x != nil {
+		return x.Template
+	}
+	return ""
 }
 
 type ListSessionsRequest struct {
@@ -4175,7 +4187,7 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\x06pod_ip\x18\x02 \x01(\tR\x05podIp\"2\n" +
 	"\x11GetSessionRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\xd2\x02\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xee\x02\n" +
 	"\x12GetSessionResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -4189,7 +4201,8 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\x0fsecret_env_vars\x18\b \x03(\tR\rsecretEnvVars\x12'\n" +
 	"\x0fbackground_runs\x18\t \x01(\x05R\x0ebackgroundRuns\x12#\n" +
 	"\rallowed_hosts\x18\n" +
-	" \x03(\tR\fallowedHosts\"+\n" +
+	" \x03(\tR\fallowedHosts\x12\x1a\n" +
+	"\btemplate\x18\v \x01(\tR\btemplate\"+\n" +
 	"\x13ListSessionsRequest\x12\x14\n" +
 	"\x05phase\x18\x01 \x01(\tR\x05phase\"R\n" +
 	"\x14ListSessionsResponse\x12:\n" +

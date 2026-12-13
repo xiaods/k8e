@@ -687,6 +687,7 @@ func sessionViewJSON(s *pb.GetSessionResponse) map[string]any {
 		"env_keys":        s.EnvKeys,
 		"secret_env_vars": s.SecretEnvVars,
 		"background_runs": s.BackgroundRuns,
+		"template":        s.Template,
 	}
 }
 
