@@ -538,73 +538,90 @@ func shimInteractive(c *client.Client, sid, name string, argv []string) (int, er
 	// Local stdin → the remote terminal. A quit signal (Ctrl-D at the REPL,
 	// an EOF from a closed stdin) ends the pump cleanly.
 	inputDone := make(chan struct{})
-	go func() {
-		defer close(inputDone)
-		buf := make([]byte, 4096)
-		for {
-			n, rerr := os.Stdin.Read(buf)
-			if n > 0 {
-				wctx, wcancel := context.WithTimeout(streamCtx, 30*time.Second)
-				_, _ = c.SandboxServiceClient.TerminalWrite(wctx, &pb.TerminalWriteRequest{
-					TerminalId: terminalID, Data: buf[:n],
-				})
-				wcancel()
-			}
-			if rerr != nil {
-				return
-			}
-		}
-	}()
+	go pumpStdinToTerminal(c, streamCtx, terminalID, inputDone)
 
 	// Window resizes and process-directed signals are forwarded; signals the
 	// TTY itself generates (Ctrl-C) travel as input bytes through the PTY.
-	// SIGWINCH is unix-only; on Windows only the process signals apply.
-	sigCh := make(chan os.Signal, 4)
-	sigCh = notifyShimSignals(sigCh)
+	sigCh := notifyShimSignals(make(chan os.Signal, 4))
 
-	exitCode := 1
 	exit := make(chan int, 1)
-	go func() {
-		exit <- drainTerminal(stream)
-	}()
+	go func() { exit <- drainTerminal(stream) }()
 
+	return waitShimTerminal(c, streamCtx, terminalID, stream, exit, inputDone, sigCh), nil
+}
+
+// pumpStdinToTerminal copies local stdin into the remote terminal until EOF.
+// It never returns an error to the caller: a write failure ends the pump, and
+// the terminal's own exit (or the 10s wait deadline) decides the outcome.
+func pumpStdinToTerminal(c *client.Client, ctx context.Context, terminalID string, done chan<- struct{}) {
+	defer close(done)
+	buf := make([]byte, 4096)
+	for {
+		n, rerr := os.Stdin.Read(buf)
+		if n > 0 {
+			wctx, wcancel := context.WithTimeout(ctx, 30*time.Second)
+			_, _ = c.SandboxServiceClient.TerminalWrite(wctx, &pb.TerminalWriteRequest{
+				TerminalId: terminalID, Data: buf[:n],
+			})
+			wcancel()
+		}
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// waitShimTerminal waits for the terminal session to end, reacting to the
+// three events that can end it early: the terminal exiting, the local stdin
+// closing, and a forwarded signal (a resize re-renders; anything else kills
+// the session).
+func waitShimTerminal(c *client.Client, ctx context.Context, terminalID string, stream pb.SandboxService_TerminalStreamClient, exit chan int, inputDone chan struct{}, sigCh chan os.Signal) int {
 	select {
 	case code := <-exit:
-		exitCode = code
+		return code
 	case <-inputDone:
 		select {
 		case code := <-exit:
-			exitCode = code
+			return code
 		case <-time.After(10 * time.Second):
 			// The REPL's stdin closed but the process did not exit: destroy
 			// the terminal rather than waiting forever.
-			exitCode = 0
+			return 0
 		}
 	case sig := <-sigCh:
-		switch {
-		case isWindowResize(sig):
-			if r, cc := terminalSizeOrDefault(); r > 0 && cc > 0 {
-				rctx, rcancel := context.WithTimeout(streamCtx, 10*time.Second)
-				_, _ = c.SandboxServiceClient.TerminalResize(rctx, &pb.TerminalResizeRequest{
-					TerminalId: terminalID, Rows: r, Cols: cc,
-				})
-				rcancel()
-			}
-			return shimInteractiveWait(c, stream, exit, exitCode), nil
-		default:
-			rctx, rcancel := context.WithTimeout(streamCtx, 10*time.Second)
-			_, _ = c.SandboxServiceClient.TerminalSignal(rctx, &pb.TerminalSignalRequest{
-				TerminalId: terminalID, Signal: pb.TerminalSignal_TERMINAL_SIGNAL_KILL,
-			})
-			rcancel()
-			select {
-			case code := <-exit:
-				exitCode = code
-			case <-time.After(10 * time.Second):
-			}
+		if isWindowResize(sig) {
+			resizeShimTerminal(c, ctx, terminalID)
+			return shimInteractiveWait(c, stream, exit, 1)
+		}
+		killShimTerminal(c, ctx, terminalID)
+		select {
+		case code := <-exit:
+			return code
+		case <-time.After(10 * time.Second):
+			return 1
 		}
 	}
-	return exitCode, nil
+}
+
+// resizeShimTerminal forwards the local terminal's current size to the
+// sandbox terminal (best-effort).
+func resizeShimTerminal(c *client.Client, ctx context.Context, terminalID string) {
+	r, cc := terminalSizeOrDefault()
+	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+	_, _ = c.SandboxServiceClient.TerminalResize(rctx, &pb.TerminalResizeRequest{
+		TerminalId: terminalID, Rows: r, Cols: cc,
+	})
+	rcancel()
+}
+
+// killShimTerminal signals the sandbox terminal's process group to die
+// (best-effort; the terminal's own exit frame still decides the code).
+func killShimTerminal(c *client.Client, ctx context.Context, terminalID string) {
+	rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+	_, _ = c.SandboxServiceClient.TerminalSignal(rctx, &pb.TerminalSignalRequest{
+		TerminalId: terminalID, Signal: pb.TerminalSignal_TERMINAL_SIGNAL_KILL,
+	})
+	rcancel()
 }
 
 // shimInteractiveWait continues draining a terminal after a resize signal

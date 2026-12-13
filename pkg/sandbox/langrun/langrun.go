@@ -472,55 +472,81 @@ func PlanInterpreter(argv []string, opt PlanOptions) (*Plan, error) {
 		Env:  EnvFor(interp.Lang),
 	}
 
-	switch {
 	// A script from stdin: `python3 -`, `node -`, or a bare invocation whose
 	// stdin is not a terminal (the local interpreter's own rule: with no
 	// other program source, stdin IS the program).
-	case scriptIdx >= 0 && scriptLocal == "-":
-		remote, err := stageStdin(interp, &opt, plan)
-		if err != nil {
-			return nil, err
-		}
-		argv2 := make([]string, len(args))
-		copy(argv2, args)
-		argv2[scriptIdx] = remote
-		plan.Command = shellJoin(append([]string{interp.Remote}, argv2...))
+	if scriptIdx >= 0 && scriptLocal == "-" {
+		return planScriptFromStdin(interp, args, scriptIdx, &opt, plan)
+	}
 	// A script file: when the invocation sits in a project directory the
 	// whole project stages (so the script's data files travel with it);
 	// otherwise only the script itself.
-	case scriptIdx >= 0:
-		remote, err := stageScript(scriptLocal, cwd, &opt, plan)
-		if err != nil {
-			return nil, err
-		}
-		argv2 := make([]string, len(args))
-		copy(argv2, args)
-		argv2[scriptIdx] = remote
-		plan.Command = shellJoin(append([]string{interp.Remote}, argv2...))
+	if scriptIdx >= 0 {
+		return planScriptFile(interp, args, scriptIdx, scriptLocal, cwd, &opt, plan)
+	}
 	// Inline code (-c / -e) or an invocation with arguments: argv verbatim.
 	// `python3 -m pytest`, `node --version` and `python3 -i` all have a
 	// program source that is not stdin, so the planner never stages a
 	// program for them.
-	case hasInlineCode(interp, args) || len(args) > 0:
-		if forcesInteractive(interp, args) && opt.StdinIsTTY {
-			plan.Interactive = true
-			plan.Command = shellQuote(interp.Remote)
-			return plan, nil
-		}
-		plan.Command = shellJoin(append([]string{interp.Remote}, args...))
-	// Bare interpreter on a TTY: the interactive REPL.
-	case opt.StdinIsTTY:
+	if len(args) > 0 {
+		return planWithArgs(interp, args, &opt, plan)
+	}
+	// Bare interpreter: a TTY makes it the interactive REPL; piped stdin
+	// makes the stdin bytes the program.
+	if opt.StdinIsTTY {
 		plan.Interactive = true
 		plan.Command = shellQuote(interp.Remote)
-	// Bare interpreter with a non-TTY stdin: the stdin bytes are the program.
-	default:
-		remote, err := stageStdin(interp, &opt, plan)
-		if err != nil {
-			return nil, err
-		}
-		plan.Command = shellJoin(append([]string{interp.Remote, remote}, args...))
+		return plan, nil
 	}
+	return planScriptFromStdin(interp, args, -1, &opt, plan)
+}
+
+// planScriptFromStdin stages the stdin bytes as the program and rewrites the
+// argv entry that named stdin (scriptIdx < 0: a bare invocation with no argv
+// entry to rewrite — the staged file is appended).
+func planScriptFromStdin(interp Interpreter, args []string, scriptIdx int, opt *PlanOptions, plan *Plan) (*Plan, error) {
+	remote, err := stageStdin(interp, opt, plan)
+	if err != nil {
+		return nil, err
+	}
+	if scriptIdx < 0 {
+		plan.Command = shellJoin(append([]string{interp.Remote, remote}, args...))
+		return plan, nil
+	}
+	plan.Command = shellJoin(append([]string{interp.Remote}, rewriteArg(args, scriptIdx, remote)...))
 	return plan, nil
+}
+
+// planScriptFile stages the script named by args[scriptIdx] (together with
+// its project, when the invocation sits in one) and rewrites that argv entry
+// to the staged path.
+func planScriptFile(interp Interpreter, args []string, scriptIdx int, scriptLocal, cwd string, opt *PlanOptions, plan *Plan) (*Plan, error) {
+	remote, err := stageScript(scriptLocal, cwd, opt, plan)
+	if err != nil {
+		return nil, err
+	}
+	plan.Command = shellJoin(append([]string{interp.Remote}, rewriteArg(args, scriptIdx, remote)...))
+	return plan, nil
+}
+
+// planWithArgs carries an argv that names its own program source (inline code,
+// a module, flags) verbatim — except `python3 -i`, which asks for the REPL.
+func planWithArgs(interp Interpreter, args []string, opt *PlanOptions, plan *Plan) (*Plan, error) {
+	if forcesInteractive(interp, args) && opt.StdinIsTTY {
+		plan.Interactive = true
+		plan.Command = shellQuote(interp.Remote)
+		return plan, nil
+	}
+	plan.Command = shellJoin(append([]string{interp.Remote}, args...))
+	return plan, nil
+}
+
+// rewriteArg returns a copy of args with args[idx] replaced by value.
+func rewriteArg(args []string, idx int, value string) []string {
+	out := make([]string, len(args))
+	copy(out, args)
+	out[idx] = value
+	return out
 }
 
 // findScriptArg returns the index (into args) and the absolute local path of
