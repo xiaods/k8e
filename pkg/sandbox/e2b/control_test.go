@@ -360,7 +360,11 @@ func TestControlCreate(t *testing.T) {
 	if session["envdVersion"] != EnvdVersion {
 		t.Fatalf("envdVersion=%v", session["envdVersion"])
 	}
-	if session["envdAccessToken"] != mintEnvdToken("signing-secret", session["sandboxID"].(string)) {
+	tok, _ := session["envdAccessToken"].(string)
+	if !strings.HasPrefix(tok, envdTokenPrefixV2) {
+		t.Fatalf("envdAccessToken = %q, want %q prefix", tok, envdTokenPrefixV2)
+	}
+	if tok != envdTokenV2Value("signing-secret", session["sandboxID"].(string)) {
 		t.Fatal("envdAccessToken not minted from signing secret")
 	}
 	if len(gw.created) != 1 {

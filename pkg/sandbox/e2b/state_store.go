@@ -39,4 +39,14 @@ type stateStore interface {
 	markPaused(sandboxID string, paused bool)
 	// isPaused reports whether the sandbox is explicitly paused by the user.
 	isPaused(sandboxID string) bool
+
+	// putEnvdToken records the envd access-token issuance for a sandbox
+	// (issued-at + TTL + issuing caller). The record is the server-side
+	// state that makes the token verifiable as bound to a live session:
+	// destroying the sandbox (del) drops it, so a token cannot outlive the
+	// session it was minted for.
+	putEnvdToken(sandboxID string, rec envdTokenRecord)
+	// envdToken returns the recorded envd access-token issuance for a
+	// sandbox, if one exists and has not been dropped.
+	envdToken(sandboxID string) (envdTokenRecord, bool)
 }

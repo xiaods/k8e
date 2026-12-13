@@ -31,12 +31,19 @@ type sandboxRegistry struct {
 	mu     sync.Mutex
 	byID   map[string]*registryEntry
 	byName map[string]string // metadata.name → sandboxID (idempotent create)
+	// envdTokens holds the envd access-token issuance records, separate from
+	// the entries: a token minted for a natively-created session (connect on
+	// a session the E2B layer did not create) must not conjure a registry
+	// entry — that would make a later connect extend the native sandbox's
+	// deadline and subject it to the GC kill.
+	envdTokens map[string]envdTokenRecord
 }
 
 func newSandboxRegistry() *sandboxRegistry {
 	return &sandboxRegistry{
-		byID:   map[string]*registryEntry{},
-		byName: map[string]string{},
+		byID:       map[string]*registryEntry{},
+		byName:     map[string]string{},
+		envdTokens: map[string]envdTokenRecord{},
 	}
 }
 
@@ -101,6 +108,9 @@ func (r *sandboxRegistry) del(sandboxID string) {
 		}
 	}
 	delete(r.byID, sandboxID)
+	// The token record dies with the session: a destroyed sandbox's envd
+	// access token must not keep verifying.
+	delete(r.envdTokens, sandboxID)
 }
 
 // deadlineOf returns the entry's kill deadline, or the zero time.
@@ -154,6 +164,21 @@ func (r *sandboxRegistry) isPaused(sandboxID string) bool {
 	defer r.mu.Unlock()
 	e, ok := r.byID[sandboxID]
 	return ok && e.pausedByUser
+}
+
+// putEnvdToken records the envd access-token issuance for a sandbox.
+func (r *sandboxRegistry) putEnvdToken(sandboxID string, rec envdTokenRecord) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.envdTokens[sandboxID] = rec
+}
+
+// envdToken returns the recorded envd access-token issuance for a sandbox.
+func (r *sandboxRegistry) envdToken(sandboxID string) (envdTokenRecord, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, ok := r.envdTokens[sandboxID]
+	return rec, ok
 }
 
 // expireForTest forces a sandbox's deadline into the past (used by GC tests

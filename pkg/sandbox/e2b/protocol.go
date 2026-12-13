@@ -148,19 +148,87 @@ func readFirstMessage(payload []byte) (map[string]any, error) {
 
 // --- envd access tokens ---------------------------------------------------
 
-// mintEnvdToken derives the per-sandbox envd access token:
+// envdTokenPrefixV2 marks the versioned envd access token. v1 tokens were a
+// bare stateless HMAC with no expiry, no issuance record and no binding to a
+// live session: anyone who once saw a token could replay it forever against
+// ANY sandbox id (the gate verified the token against the attacker-supplied
+// E2b-Sandbox-Id header). v2 tokens carry the prefix so the gate can tell
+// them apart and apply the issuance-record checks; the value stays an HMAC
+// (the SDK treats it as opaque).
+const envdTokenPrefixV2 = "v2_"
+
+// envdTokenTTL bounds the life of one v2 envd access token issuance.
+//
+// Why 24h: the E2B SDK mints a token per sandbox handle at create/connect/
+// resume and holds it for the handle's lifetime — a typical interactive
+// session is minutes to hours (the E2B default sandbox timeout is 300s), so
+// 24h is comfortably above any sane session between reconnects, while a
+// stolen token stops working within a day instead of living forever. Every
+// mint (create/connect/resume) and every keepAlive timeout refresh re-arms
+// the record, so a token only expires when its sandbox has been idle of
+// control-plane traffic for a full day; destroying the sandbox drops the
+// record and kills the token immediately.
+const envdTokenTTL = 24 * time.Hour
+
+// envdV1GraceEnd is the instant after which legacy v1 envd tokens are refused
+// outright. Until then the gate dual-verifies: a v1 token must still match
+// the HMAC AND name a live session (a session whose bookkeeping exists),
+// which closes the "works for any sandbox id" replay for in-flight clients
+// without invalidating tokens already held by SDK processes. The window is a
+// fixed calendar date rather than a duration from deploy so that restarting
+// servers cannot extend it by accident; in-flight clients are expected to
+// reconnect (create/connect/resume all mint v2) well before it passes.
+var envdV1GraceEnd = time.Date(2027, 3, 31, 0, 0, 0, 0, time.UTC)
+
+// envdTokenRecord is the server-side issuance record for one sandbox's envd
+// access token: when it was issued, when it expires, and the identity (tenant)
+// of the control-plane caller it was issued to. Empty Caller means the token
+// was minted by an unbound (legacy shared-credential) key.
+type envdTokenRecord struct {
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+	Caller    string
+}
+
+// envdTokenV2Value derives the v2 token value for a sandbox:
+// "v2_" + HMAC(signingSecret, "envd2:"+sandboxID). The value is deterministic
+// per (secret, sandbox), so every node mints the same token for the same
+// session; the security no longer rests on the value being secret-and-forever
+// but on the server-side issuance record gating verification.
+func envdTokenV2Value(signingSecret, sandboxID string) string {
+	mac := hmac.New(sha256.New, []byte(signingSecret))
+	mac.Write([]byte("envd2:" + sandboxID))
+	return envdTokenPrefixV2 + fmt.Sprintf("%x", mac.Sum(nil))
+}
+
+// verifyEnvdTokenV2 checks a presented v2 token constant-time against the
+// minted value (both sides hashed so timingSafeEqual sees equal lengths).
+func verifyEnvdTokenV2(signingSecret, sandboxID, presented string) bool {
+	expected := envdTokenV2Value(signingSecret, sandboxID)
+	return hmac.Equal([]byte(sha256Hex(expected)), []byte(sha256Hex(presented)))
+}
+
+// mintEnvdToken derives the LEGACY v1 per-sandbox envd access token:
 // HMAC(signingSecret, "envd:"+sandboxID). Stateless — the server verifies
 // without a lookup, and the SDK treats the value as opaque (it just echoes
 // what create returned). Keyed by the signing secret, never the API key, so
 // the two credentials rotate independently.
+//
+// v1 is no longer minted for new sessions (sessionView issues v2 through
+// Server.mintEnvdAccess, which records an issuance); it survives as the
+// derivation for the dual-verify window and as the key material of the
+// signed file-URL signature (fileSignature), which is its own scheme with
+// its own expiration.
 func mintEnvdToken(signingSecret, sandboxID string) string {
 	mac := hmac.New(sha256.New, []byte(signingSecret))
 	mac.Write([]byte("envd:" + sandboxID))
 	return fmt.Sprintf("%x", mac.Sum(nil))
 }
 
-// verifyEnvdToken checks a presented token constant-time against the minted
-// value (both sides hashed so timingSafeEqual sees equal lengths).
+// verifyEnvdToken checks a presented LEGACY v1 token constant-time against
+// the minted value (both sides hashed so timingSafeEqual sees equal lengths).
+// This is only the HMAC half: the envd gate additionally requires the grace
+// window to be open and the sandbox id to name a live session.
 func verifyEnvdToken(signingSecret, sandboxID, presented string) bool {
 	expected := mintEnvdToken(signingSecret, sandboxID)
 	return hmac.Equal([]byte(sha256Hex(expected)), []byte(sha256Hex(presented)))

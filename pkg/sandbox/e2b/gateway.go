@@ -158,14 +158,18 @@ func sessionState(phase string) sandboxState {
 	}
 }
 
-// sessionView is what create/connect answer with.
-func (s *Server) sessionView(sess *pb.GetSessionResponse) map[string]any {
+// sessionView is what create/connect answer with. The envd access token is
+// minted through the server's issuance path: a versioned v2 HMAC gated by a
+// server-side issuance record (TTL + issuing caller), so the value the SDK
+// holds is bound to this live session instead of being a forever-valid
+// stateless hash.
+func (s *Server) sessionView(r *http.Request, sess *pb.GetSessionResponse) map[string]any {
 	return map[string]any{
 		"sandboxID":       sess.SessionId,
 		"clientID":        s.nodeID,
 		"templateID":      s.templateIDFor(sess.RuntimeClass),
 		"envdVersion":     EnvdVersion,
-		"envdAccessToken": mintEnvdToken(s.signingSecret, sess.SessionId),
+		"envdAccessToken": s.mintEnvdAccess(sess.SessionId, tenantFromContext(r.Context())),
 	}
 }
 

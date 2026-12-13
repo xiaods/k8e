@@ -430,13 +430,90 @@ func (s *Server) envdKeyAuth(next http.Handler) http.Handler {
 		}
 		sandboxID := r.Header.Get("E2b-Sandbox-Id")
 		token := r.Header.Get("X-Access-Token")
-		if sandboxID == "" || token == "" || !verifyEnvdToken(s.signingSecret, sandboxID, token) {
+		if sandboxID == "" || token == "" {
 			jsonWriter(w, http.StatusUnauthorized, errorBody(connectError("unauthenticated", "invalid envd access token")))
+			return
+		}
+		// Caller identity when the request presents one: the envd protocol
+		// itself authenticates only with the access token, but a client that
+		// also sends its control-plane API key lets the gate enforce the
+		// issuance binding (token issued to caller X vs caller Y presenting
+		// it). SDKs that omit the key skip this check — the binding is then
+		// still enforced at mint time, where every issuer is authenticated.
+		caller := ""
+		if bare := credentialFromHeaders(r); bare != "" {
+			if tenant, ok := s.acceptKey(bare); ok {
+				caller = tenant
+			}
+		}
+		if e := s.verifyEnvdAccess(sandboxID, token, caller); e != nil {
+			jsonWriter(w, http.StatusUnauthorized, errorBody(e))
 			return
 		}
 		ctx := withSandboxID(r.Context(), sandboxID)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// mintEnvdAccess issues the envd access token for a live session and records
+// the issuance (issued-at + TTL + issuing caller) in the state store. Every
+// control-plane path that returns a session view (create / connect / resume /
+// idempotent reacquire) goes through here, so an SDK that reconnects always
+// gets a fresh 24h window. The token value is the versioned v2 HMAC
+// (protocol.go) — opaque to the SDK, gated server-side by the record.
+func (s *Server) mintEnvdAccess(sandboxID, caller string) string {
+	now := time.Now()
+	s.registry.putEnvdToken(sandboxID, envdTokenRecord{
+		IssuedAt:  now,
+		ExpiresAt: now.Add(envdTokenTTL),
+		Caller:    caller,
+	})
+	return envdTokenV2Value(s.signingSecret, sandboxID)
+}
+
+// verifyEnvdAccess gates one envd request. v2 tokens must match the HMAC AND
+// a live, unexpired issuance record for exactly this sandbox id (and the
+// issuing caller, when the request identifies itself). Legacy v1 tokens are
+// dual-verified until envdV1GraceEnd: HMAC plus the sandbox id naming a live
+// session — the stateless "works for any sandbox id, forever" replay is
+// closed as far as possible without invalidating tokens already held by
+// in-flight SDK clients.
+func (s *Server) verifyEnvdAccess(sandboxID, token, caller string) *E2bError {
+	if strings.HasPrefix(token, envdTokenPrefixV2) {
+		if !verifyEnvdTokenV2(s.signingSecret, sandboxID, token) {
+			return connectError("unauthenticated", "invalid envd access token")
+		}
+		rec, ok := s.registry.envdToken(sandboxID)
+		if !ok {
+			// No issuance record: the sandbox was destroyed (the record dies
+			// with it), the record was never written, or the token predates
+			// the gate. All are refusals — the token no longer stands alone.
+			return connectError("unauthenticated", "envd access token is not valid for this sandbox")
+		}
+		if time.Now().After(rec.ExpiresAt) {
+			return connectError("unauthenticated", "envd access token is expired; reconnect to obtain a new one")
+		}
+		if caller != "" && rec.Caller != "" && rec.Caller != caller {
+			return connectError("unauthenticated", "envd access token was issued to a different caller")
+		}
+		return nil
+	}
+
+	// Legacy v1: HMAC first (cheap, no store hit for garbage).
+	if !verifyEnvdToken(s.signingSecret, sandboxID, token) {
+		return connectError("unauthenticated", "invalid envd access token")
+	}
+	if time.Now().After(envdV1GraceEnd) {
+		return connectError("unauthenticated", "legacy envd access tokens are no longer accepted; reconnect to obtain a v2 token")
+	}
+	// The v1 binding: the sandbox id must name a session this layer knows
+	// (an E2B-created sandbox here; any live session CRD in the embedded
+	// CRD-backed store). A v1 token presented for an unknown sandbox id —
+	// the old replay-anywhere flaw — is refused.
+	if _, ok := s.registry.get(sandboxID); !ok {
+		return connectError("unauthenticated", "envd access token is not valid for this sandbox")
+	}
+	return nil
 }
 
 // sandboxIDKey is the context key for the authenticated E2b-Sandbox-Id.

@@ -17,13 +17,15 @@ import (
 	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
 )
 
-// envdHeaders builds the header set the SDK sends (token minted for exactly
-// this sandbox).
+// envdHeaders builds the header set the SDK sends. The token is minted
+// through the server's real issuance path (mintEnvdAccess), so the
+// issuance record the gate checks exists — exactly what a client gets back
+// from create/connect.
 func envdHeaders(t *testing.T, s *Server, sandboxID string) map[string]string {
 	t.Helper()
 	return map[string]string{
 		"E2b-Sandbox-Id": sandboxID,
-		"X-Access-Token": mintEnvdToken(s.signingSecret, sandboxID),
+		"X-Access-Token": s.mintEnvdAccess(sandboxID, ""),
 	}
 }
 
@@ -95,6 +97,164 @@ func TestEnvdAuth(t *testing.T) {
 		t.Fatalf("want 200, got %d: %s", resp2.StatusCode, readBody(t, resp2))
 	}
 	resp2.Body.Close()
+}
+
+// envdPost issues one envd request with the given headers and returns the
+// status code.
+func envdPost(t *testing.T, ts *httptest.Server, sandboxID, token string, extra map[string]string) int {
+	t.Helper()
+	req, _ := http.NewRequest("POST", ts.URL+"/e2b/envd/process.Process/List", bytes.NewReader([]byte("{}")))
+	req.Header.Set("E2b-Sandbox-Id", sandboxID)
+	req.Header.Set("X-Access-Token", token)
+	for k, v := range extra {
+		req.Header.Set(k, v)
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestEnvdAuthTokenBoundToLiveSandbox is the core of issue #2: the token the
+// server mints is gated by a server-side issuance record, so a token for one
+// sandbox cannot be replayed against another sandbox id, and a token whose
+// sandbox is destroyed stops working.
+func TestEnvdAuthTokenBoundToLiveSandbox(t *testing.T) {
+	gw := newFakeGateway()
+	s, ts := testServer(t, gw)
+	idA := createSandboxID(t, ts)
+	idB := createSandboxID(t, ts)
+	tokenA := s.mintEnvdAccess(idA, "")
+
+	// Cross-sandbox-id replay: A's token with B's id header → 401.
+	if got := envdPost(t, ts, idB, tokenA, nil); got != 401 {
+		t.Fatalf("cross-sandbox replay: want 401, got %d", got)
+	}
+	// The honest pairing still passes.
+	if got := envdPost(t, ts, idA, tokenA, nil); got != 200 {
+		t.Fatalf("own token: want 200, got %d", got)
+	}
+
+	// Destroy A: the issuance record dies with the session, so the token
+	// stops working even though the HMAC still matches.
+	if _, err := gw.DestroySession(context.Background(), &pb.DestroySessionRequest{SessionId: idA}); err != nil {
+		t.Fatal(err)
+	}
+	s.registry.del(idA)
+	if got := envdPost(t, ts, idA, tokenA, nil); got != 401 {
+		t.Fatalf("token after destroy: want 401, got %d", got)
+	}
+}
+
+// TestEnvdAuthTokenExpiry pins the TTL half: a token whose issuance record
+// has expired is refused, including on replay (the record, not the request,
+// decides).
+func TestEnvdAuthTokenExpiry(t *testing.T) {
+	gw := newFakeGateway()
+	s, ts := testServer(t, gw)
+	id := createSandboxID(t, ts)
+	token := s.mintEnvdAccess(id, "")
+
+	if got := envdPost(t, ts, id, token, nil); got != 200 {
+		t.Fatalf("fresh token: want 200, got %d", got)
+	}
+
+	// Time-travel the record past its TTL (no real waiting).
+	rec, ok := s.registry.envdToken(id)
+	if !ok {
+		t.Fatal("issuance record missing after mint")
+	}
+	rec.ExpiresAt = time.Now().Add(-time.Second)
+	s.registry.putEnvdToken(id, rec)
+
+	if got := envdPost(t, ts, id, token, nil); got != 401 {
+		t.Fatalf("expired token: want 401, got %d", got)
+	}
+	// Replay-after-expiry: still refused.
+	if got := envdPost(t, ts, id, token, nil); got != 401 {
+		t.Fatalf("replay after expiry: want 401, got %d", got)
+	}
+
+	// A fresh mint (what connect/resume/keepAlive does) re-arms the record
+	// and the same token value works again.
+	s.mintEnvdAccess(id, "")
+	if got := envdPost(t, ts, id, token, nil); got != 200 {
+		t.Fatalf("token after re-mint: want 200, got %d", got)
+	}
+}
+
+// TestEnvdAuthTokenCallerBinding enforces the issuance caller when the
+// request identifies itself with a valid API key: a token minted for tenant-a
+// is refused when presented under tenant-b's key.
+func TestEnvdAuthTokenCallerBinding(t *testing.T) {
+	gw := newFakeGateway()
+	s, ts := testServer(t, gw)
+	id := createSandboxID(t, ts)
+	token := s.mintEnvdAccess(id, "tenant-a")
+
+	s.ReplaceAPIKeysWithTenants([]string{"key-a", "key-b"}, map[string]string{
+		"key-a": "tenant-a",
+		"key-b": "tenant-b",
+	})
+
+	// The issuing caller (or an unbound key) passes.
+	if got := envdPost(t, ts, id, token, map[string]string{"X-API-Key": "e2b_key-a"}); got != 200 {
+		t.Fatalf("issuing caller: want 200, got %d", got)
+	}
+	// A different tenant's key → 401.
+	if got := envdPost(t, ts, id, token, map[string]string{"X-API-Key": "e2b_key-b"}); got != 401 {
+		t.Fatalf("wrong caller: want 401, got %d", got)
+	}
+	// No presented identity: mint-time binding still held the token, the
+	// gate cannot compare — allowed (documented limit of envd auth, which
+	// authenticates with the token alone).
+	if got := envdPost(t, ts, id, token, nil); got != 200 {
+		t.Fatalf("anonymous envd call: want 200, got %d", got)
+	}
+}
+
+// TestEnvdAuthLegacyV1DualVerify pins the compatibility window: a legacy v1
+// token still works while it names a live session, is refused for an unknown
+// sandbox id (the old replay-anywhere flaw), and is refused outright once the
+// grace window closes.
+func TestEnvdAuthLegacyV1DualVerify(t *testing.T) {
+	gw := newFakeGateway()
+	s, ts := testServer(t, gw)
+	id := createSandboxID(t, ts)
+	legacy := mintEnvdToken(s.signingSecret, id)
+
+	// Live session: v1 accepted during the window.
+	if got := envdPost(t, ts, id, legacy, nil); got != 200 {
+		t.Fatalf("legacy v1 on live session: want 200, got %d", got)
+	}
+
+	// Same token, unknown sandbox id: refused — the stateless
+	// "works for any sandbox id" replay is closed.
+	if got := envdPost(t, ts, "no-such-sandbox", legacy, nil); got != 401 {
+		t.Fatalf("legacy v1 on unknown sandbox: want 401, got %d", got)
+	}
+
+	// After the grace window v1 is refused even for a live session.
+	prev := envdV1GraceEnd
+	envdV1GraceEnd = time.Now().Add(-time.Minute)
+	defer func() { envdV1GraceEnd = prev }()
+	if got := envdPost(t, ts, id, legacy, nil); got != 401 {
+		t.Fatalf("legacy v1 after grace: want 401, got %d", got)
+	}
+}
+
+// TestEnvdAuthUnknownSandboxNoRecord refuses a structurally valid v2 token
+// (correct HMAC for some sandbox) when no issuance record exists — a token is
+// never self-sufficient.
+func TestEnvdAuthUnknownSandboxNoRecord(t *testing.T) {
+	gw := newFakeGateway()
+	s, ts := testServer(t, gw)
+	token := envdTokenV2Value(s.signingSecret, "never-created")
+	if got := envdPost(t, ts, "never-created", token, nil); got != 401 {
+		t.Fatalf("v2 token without issuance record: want 401, got %d", got)
+	}
 }
 
 func TestEnvdProcessListEmpty(t *testing.T) {
