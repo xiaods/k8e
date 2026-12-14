@@ -582,6 +582,13 @@ func (o *Orchestrator) applyTemplate(ctx context.Context, req *pb.CreateSessionR
 		p.allowedHosts = tpl.AllowedHosts
 	}
 	p.env = mergeTemplateEnv(tpl.Env, req.Env)
+	// The merged map (template env baked in under the caller's overrides)
+	// must pass the same session env rules as a caller-only env: the template
+	// env was validated at template-create time, but the union can still
+	// exceed the key-count/size limits or introduce a reserved key.
+	if err := validateSessionEnv(p.env); err != nil {
+		return status.Errorf(codes.InvalidArgument, "template env: %v", err)
+	}
 	return nil
 }
 
