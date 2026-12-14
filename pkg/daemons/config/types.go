@@ -242,6 +242,11 @@ type SandboxConfig struct {
 	DefaultMemory  string
 	GRPCPort       int
 	Namespace      string
+	// AllowedRuntimes is the runtime-class allowlist templates may pin and
+	// sessions may use (KIP-31: the gateway resolver and the build controller
+	// validate against it). Empty means the built-in default set
+	// (gvisor, kata, firecracker).
+	AllowedRuntimes []string
 	// LayerStoreDir, when set, enables the server-side content-addressed
 	// snapshot layer registry (KIP-16 M2 / issue #511).
 	LayerStoreDir string

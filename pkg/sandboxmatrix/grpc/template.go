@@ -126,7 +126,7 @@ func (o *Orchestrator) resolveTemplate(ctx context.Context, ref, explicitTag, te
 	if !found {
 		return nil, status.Errorf(codes.NotFound, "template '%s' not found", ref)
 	}
-	return templateFromUnstructured(obj, ref, tag)
+	return o.templateFromUnstructured(obj, ref, tag)
 }
 
 // lookupSandboxTemplate finds the SandboxTemplate a reference names: by
@@ -184,16 +184,19 @@ func templateAliasOf(obj *unstructured.Unstructured) string {
 // parameters a session inherits from it. A template with an unknown runtime
 // class or an env that fails the session env rules fails closed here rather
 // than producing a pod that can never schedule (KIP-31 §8).
-func templateFromUnstructured(obj *unstructured.Unstructured, ref, tag string) (*resolvedTemplate, error) {
+func (o *Orchestrator) templateFromUnstructured(obj *unstructured.Unstructured, ref, tag string) (*resolvedTemplate, error) {
 	res := &resolvedTemplate{
 		Name: obj.GetName(),
 		Ref:  ref,
 		Tag:  tag,
 	}
 	if rc, _, _ := unstructured.NestedString(obj.Object, "spec", "runtimeClass"); rc != "" {
-		if _, known := knownRuntimeClasses[rc]; !known {
+		// The configured allowlist decides (KIP-31): a template pinning a
+		// runtime the operator excluded is refused here rather than producing
+		// a pod that can never schedule.
+		if !o.runtimeClassAllowed(rc) {
 			return nil, status.Errorf(codes.InvalidArgument,
-				"template '%s': unknown runtime class %q (want gvisor, kata or firecracker)", ref, rc)
+				"template '%s': runtime class %q is not allowed (allowed: %s)", ref, rc, o.allowedRuntimesString())
 		}
 		res.RuntimeClass = rc
 	}

@@ -58,6 +58,10 @@ type BuildController struct {
 	artifactsDir string
 	logf         func(string, ...any)
 
+	// allowedRuntimes is the configured runtime-class allowlist (KIP-31);
+	// nil means the built-in knownRuntimeClasses default set.
+	allowedRuntimes map[string]struct{}
+
 	// stepTimeout bounds one step's exec (E2B's build limits bound the whole
 	// build at 1 h; per-step 10 min keeps a hung install from eating it).
 	stepTimeout time.Duration
@@ -85,6 +89,24 @@ func NewBuildController(dyn dynamic.Interface, exec SessionExecutor, namespace, 
 		readyTimeout: 20 * time.Second,
 		pollInterval: 5 * time.Second,
 		now:          time.Now,
+	}
+}
+
+// SetAllowedRuntimes configures the runtime-class allowlist the build
+// controller validates a template's pinned runtime against (KIP-31). Empty
+// keeps the built-in default set.
+func (c *BuildController) SetAllowedRuntimes(list []string) {
+	if len(list) == 0 {
+		return
+	}
+	set := make(map[string]struct{}, len(list))
+	for _, rc := range list {
+		if rc = strings.TrimSpace(rc); rc != "" {
+			set[rc] = struct{}{}
+		}
+	}
+	if len(set) > 0 {
+		c.allowedRuntimes = set
 	}
 }
 
@@ -492,8 +514,8 @@ func (c *BuildController) createBuildSession(ctx context.Context, build *sandbox
 		TenantId:  templateTenantOf(tpl),
 	}
 	if rc, _, _ := unstructured.NestedString(tpl.Object, "spec", "runtimeClass"); rc != "" {
-		if _, known := knownRuntimeClasses[rc]; !known {
-			return "", fmt.Errorf("template %q: unknown runtime class %q (want gvisor, kata or firecracker)", build.Spec.TemplateRef, rc)
+		if !c.runtimeClassAllowed(rc) {
+			return "", fmt.Errorf("template %q: runtime class %q is not allowed (allowed: %s)", build.Spec.TemplateRef, rc, c.allowedRuntimesString())
 		}
 		req.RuntimeClass = rc
 	}
@@ -911,4 +933,29 @@ func indentLogLines(out string) []string {
 		lines = lines[len(lines)-20:]
 	}
 	return lines
+}
+
+// runtimeClassAllowed reports whether a template's pinned runtime class is
+// usable: the configured allowlist when set, the built-in default set
+// otherwise.
+func (c *BuildController) runtimeClassAllowed(rc string) bool {
+	if len(c.allowedRuntimes) > 0 {
+		_, ok := c.allowedRuntimes[rc]
+		return ok
+	}
+	_, ok := knownRuntimeClasses[rc]
+	return ok
+}
+
+// allowedRuntimesString renders the effective allowlist for error messages.
+func (c *BuildController) allowedRuntimesString() string {
+	if len(c.allowedRuntimes) > 0 {
+		names := make([]string, 0, len(c.allowedRuntimes))
+		for rc := range c.allowedRuntimes {
+			names = append(names, rc)
+		}
+		sort.Strings(names)
+		return strings.Join(names, ", ")
+	}
+	return "gvisor, kata, firecracker"
 }

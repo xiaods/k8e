@@ -78,6 +78,7 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 		ExposeBaseURL:     cfg.ExposeBaseURL,
 		AdvertiseIP:       cfg.AdvertiseIP,
 		DefaultImage:      cfg.DefaultImage,
+		AllowedRuntimes:   cfg.AllowedRuntimes,
 		// Loopback peers with no client certificate are trusted only while
 		// LocalAuth is on (default). --sandbox-disable-local-auth turns the
 		// exemption off so every peer — loopback included — must present a
@@ -205,6 +206,7 @@ func runBuildController(ctx context.Context, dyn dynamic.Interface, gw sandboxgr
 		return
 	}
 	c := sandboxgrpc.NewBuildController(dyn, gw, cfg.Namespace, sandboxv1.ResolveTemplateArtifactsDir(""))
+	c.SetAllowedRuntimes(cfg.AllowedRuntimes)
 	c.Run(ctx)
 }
 

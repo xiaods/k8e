@@ -8,16 +8,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-
-	"github.com/sirupsen/logrus"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/sirupsen/logrus"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
@@ -171,6 +171,9 @@ type Orchestrator struct {
 	// (threaded from SandboxConfig.DefaultImage), and a resolved template
 	// image (M0) overrides it per session.
 	defaultImage string
+	// allowedRuntimes is the configured runtime-class allowlist (KIP-31);
+	// nil/empty means the built-in knownRuntimeClasses default set.
+	allowedRuntimes map[string]struct{}
 }
 
 func NewOrchestrator(k8s kubernetes.Interface, dyn dynamic.Interface, namespace string) *Orchestrator {
@@ -201,6 +204,58 @@ func (o *Orchestrator) SetDefaultImage(image string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.defaultImage = image
+}
+
+// SetAllowedRuntimes configures the runtime-class allowlist templates may
+// pin and sessions may use (KIP-31: the gateway resolver and the build
+// controller validate against it). Empty or unset keeps the built-in default
+// set (gvisor, kata, firecracker) — without this a template could pin a
+// runtime the operator excluded.
+func (o *Orchestrator) SetAllowedRuntimes(list []string) {
+	if len(list) == 0 {
+		return
+	}
+	set := make(map[string]struct{}, len(list))
+	for _, rc := range list {
+		if rc = strings.TrimSpace(rc); rc != "" {
+			set[rc] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.allowedRuntimes = set
+}
+
+// runtimeClassAllowed reports whether a template's pinned runtime class is
+// usable: the configured allowlist when set, the built-in default set
+// otherwise.
+func (o *Orchestrator) runtimeClassAllowed(rc string) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.allowedRuntimes) > 0 {
+		_, ok := o.allowedRuntimes[rc]
+		return ok
+	}
+	_, ok := knownRuntimeClasses[rc]
+	return ok
+}
+
+// allowedRuntimesString renders the effective allowlist for error messages.
+func (o *Orchestrator) allowedRuntimesString() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if len(o.allowedRuntimes) > 0 {
+		names := make([]string, 0, len(o.allowedRuntimes))
+		for rc := range o.allowedRuntimes {
+			names = append(names, rc)
+		}
+		sort.Strings(names)
+		return strings.Join(names, ", ")
+	}
+	return "gvisor, kata, firecracker"
 }
 
 // defaultWarmPodHealthCheck reports whether a warm pod's sandboxd is actually

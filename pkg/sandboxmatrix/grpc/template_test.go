@@ -344,3 +344,32 @@ func TestCreateSession_RecordsResolvedTemplateRef(t *testing.T) {
 		t.Fatalf("alias session recorded templateRef %q, want empty", aliasSess.Spec.TemplateRef)
 	}
 }
+
+// TestCreateSession_TemplateRuntimeAllowlist pins the configured runtime
+// allowlist (KIP-31): a template pinning an excluded runtime is refused even
+// though it is in the built-in default set, and the configured set decides.
+func TestCreateSession_TemplateRuntimeAllowlist(t *testing.T) {
+	o := newTemplateTestOrchestrator()
+	seedTemplate(t, o, "kata-tpl", nil, nil, map[string]interface{}{"runtimeClass": "kata"})
+
+	// Without a configured allowlist the built-in default set applies: kata
+	// is allowed.
+	if _, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{
+		SessionId: "allow-default", Template: "kata-tpl",
+	}); err != nil {
+		t.Fatalf(msgCreate, err)
+	}
+
+	// The operator excludes kata: the template is refused with the effective
+	// allowlist named.
+	o.SetAllowedRuntimes([]string{"gvisor"})
+	_, err := o.CreateSession(context.Background(), &pb.CreateSessionRequest{
+		SessionId: "deny-excluded", Template: "kata-tpl",
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("want InvalidArgument for an excluded runtime, got %v", err)
+	}
+	if !strings.Contains(status.Convert(err).Message(), "not allowed") {
+		t.Fatalf("error should name the allowlist: %q", status.Convert(err).Message())
+	}
+}

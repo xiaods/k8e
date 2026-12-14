@@ -239,12 +239,13 @@ func run(app *cli.Context, cfg *cmds.Server, leaderControllers server.CustomCont
 	serverConfig.ControlConfig.EncryptSecrets = cfg.EncryptSecrets
 	serverConfig.ControlConfig.DisableSandboxMatrix = cfg.DisableSandboxMatrix
 	serverConfig.ControlConfig.SandboxConfig = config.SandboxConfig{
-		DefaultRuntime: cfg.SandboxDefaultRuntime,
-		DefaultImage:   cfg.SandboxDefaultImage,
-		DefaultCPU:     cfg.SandboxDefaultCPU,
-		DefaultMemory:  cfg.SandboxDefaultMemory,
-		GRPCPort:       cfg.SandboxGRPCPort,
-		Namespace:      cfg.SandboxNamespace,
+		DefaultRuntime:  cfg.SandboxDefaultRuntime,
+		DefaultImage:    cfg.SandboxDefaultImage,
+		DefaultCPU:      cfg.SandboxDefaultCPU,
+		DefaultMemory:   cfg.SandboxDefaultMemory,
+		GRPCPort:        cfg.SandboxGRPCPort,
+		Namespace:       cfg.SandboxNamespace,
+		AllowedRuntimes: cfg.SandboxRuntimes,
 		// Server-side snapshot layer registry lives under the data dir.
 		LayerStoreDir:               filepath.Join(cfg.DataDir, "server", "sandbox-layers"),
 		CiliumDNSProxyEnabled:       cfg.CiliumDNSProxyEnabled,

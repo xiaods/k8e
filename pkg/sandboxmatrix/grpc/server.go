@@ -165,6 +165,10 @@ type ServerConfig struct {
 	// warm-pool path, which already honored this setting; a resolved template
 	// image overrides it (M0).
 	DefaultImage string
+	// AllowedRuntimes is the runtime-class allowlist templates may pin
+	// (KIP-31). Empty means the built-in default set (gvisor, kata,
+	// firecracker).
+	AllowedRuntimes []string
 }
 
 // Server implements the SandboxService gRPC interface.
@@ -266,6 +270,7 @@ func NewServer(cfg ServerConfig) *Server {
 	if cfg.DefaultImage != "" {
 		s.orch.SetDefaultImage(cfg.DefaultImage)
 	}
+	s.orch.SetAllowedRuntimes(cfg.AllowedRuntimes)
 	if cfg.FQDNEnabled {
 		s.orch.SetFQDNEGressEnabled(true)
 	}
