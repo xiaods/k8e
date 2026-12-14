@@ -995,3 +995,106 @@ func TestTemplateChanged(t *testing.T) {
 		}
 	}
 }
+
+// TestControlCreateReplacementValidatesTemplateFirst pins the
+// create-then-destroy ordering of the KIP-31 replacement addendum: a typo'd
+// replacement templateID 404s and the live sandbox under that name survives —
+// the original is only destroyed after the replacement was created.
+func TestControlCreateReplacementValidatesTemplateFirst(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	_, ts := testServer(t, gw)
+
+	r1 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+
+	bad := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "ghost-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if bad.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown replacement template should 404, got %d: %s", bad.StatusCode, readBody(t, bad))
+	}
+	if len(gw.created) != 1 {
+		t.Fatalf("a failed replacement must not create, got %d creates", len(gw.created))
+	}
+	if len(gw.destroyed) != 0 {
+		t.Fatalf("a failed replacement must not destroy, got %d destroys", len(gw.destroyed))
+	}
+
+	// The original sandbox is still live under its name and reacquires.
+	again := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if again.StatusCode != 201 {
+		t.Fatalf("reacquire after failed replacement: %d %s", again.StatusCode, readBody(t, again))
+	}
+	var second map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, again)), &second)
+	if first["sandboxID"] != second["sandboxID"] {
+		t.Fatalf("original sandbox must survive a failed replacement: %v vs %v", first["sandboxID"], second["sandboxID"])
+	}
+}
+
+// TestControlCreateReplacementFreshID pins the other half of the
+// create-then-destroy replacement: the replacement is a NEW sandbox (fresh
+// sandbox ID, E2B semantics) and the metadata.name index points at it, so the
+// next create under the same name reacquires the replacement.
+func TestControlCreateReplacementFreshID(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	gw.templates["other-template"] = true
+	_, ts := testServer(t, gw)
+
+	r1 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+
+	r2 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "other-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r2.StatusCode != 201 {
+		t.Fatalf("replacement create: %d %s", r2.StatusCode, readBody(t, r2))
+	}
+	var replaced map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r2)), &replaced)
+	if replaced["sandboxID"] == first["sandboxID"] {
+		t.Fatalf("a replaced sandbox must get a fresh ID, got %v again", replaced["sandboxID"])
+	}
+	if len(gw.created) != 2 || len(gw.destroyed) != 1 {
+		t.Fatalf("creates=%d destroys=%d, want 2/1", len(gw.created), len(gw.destroyed))
+	}
+
+	// The name index points at the replacement: the next create under the
+	// same name reacquires it.
+	r3 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "other-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r3.StatusCode != 201 {
+		t.Fatalf("reacquire replacement: %d %s", r3.StatusCode, readBody(t, r3))
+	}
+	var third map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r3)), &third)
+	if third["sandboxID"] != replaced["sandboxID"] {
+		t.Fatalf("name index must point at the replacement: %v vs %v", third["sandboxID"], replaced["sandboxID"])
+	}
+	if len(gw.created) != 2 {
+		t.Fatalf("reacquire must not create again, got %d creates", len(gw.created))
+	}
+}
