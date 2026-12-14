@@ -20,7 +20,7 @@ package v1
 import (
 	http "net/http"
 
-	k8ecattleiov1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
+	k8eshv1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
 	scheme "github.com/xiaods/k8e/pkg/generated/clientset/versioned/scheme"
 	rest "k8s.io/client-go/rest"
 )
@@ -85,7 +85,7 @@ func New(c rest.Interface) *K8eV1Client {
 }
 
 func setConfigDefaults(config *rest.Config) {
-	gv := k8ecattleiov1.SchemeGroupVersion
+	gv := k8eshv1.SchemeGroupVersion
 	config.GroupVersion = &gv
 	config.APIPath = "/apis"
 	config.NegotiatedSerializer = rest.CodecFactoryForGeneratedClient(scheme.Scheme, scheme.Codecs).WithoutConversion()
