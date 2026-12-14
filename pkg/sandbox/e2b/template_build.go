@@ -691,9 +691,15 @@ func filesFromRequest(refs []templateFileRef) []sandboxv1.TemplateFile {
 	return out
 }
 
+// dns1123NamePattern is the K8s object-name shape: start and end
+// alphanumeric, hyphens in the middle.
+var dns1123NamePattern = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
+
 // normalizeTemplateName validates and normalizes an E2B template name
 // (trimmed, lowercased, ^[a-z0-9-_]+$ per §1.3; `_` → `-` for the K8s
-// object name, the original spelling rides the alias annotation).
+// object name, the original spelling rides the alias annotation). The
+// normalized result must ALSO be a valid K8s object name — "example-"
+// passes the E2B pattern but the apiserver rejects a trailing hyphen.
 func normalizeTemplateName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -702,7 +708,11 @@ func normalizeTemplateName(name string) (string, error) {
 	if !e2bNamePattern.MatchString(name) {
 		return "", fmt.Errorf("template name %q must match ^[a-z0-9-_]+$ (1-128 characters)", name)
 	}
-	return strings.ReplaceAll(strings.ToLower(name), "_", "-"), nil
+	normalized := strings.ReplaceAll(strings.ToLower(name), "_", "-")
+	if !dns1123NamePattern.MatchString(normalized) {
+		return "", fmt.Errorf("template name %q normalizes to %q, which is not a valid Kubernetes object name (must start and end with a letter or digit)", name, normalized)
+	}
+	return normalized, nil
 }
 
 func aliasList(m map[string]string, exclude string) string {

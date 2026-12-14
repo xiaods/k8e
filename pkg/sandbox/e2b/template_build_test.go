@@ -477,6 +477,9 @@ func TestNormalizeTemplateName(t *testing.T) {
 		{"has.dot", "", true},
 		{"has/slash", "", true},
 		{strings.Repeat("x", 129), "", true},
+		{"-leading", "", true},
+		{"trailing-", "", true},
+		{"double--hyphen", "double--hyphen", false},
 	}
 	for _, tc := range tests {
 		got, err := normalizeTemplateName(tc.in)

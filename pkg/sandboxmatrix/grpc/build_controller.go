@@ -381,16 +381,16 @@ func (c *BuildController) stageFile(ctx context.Context, sessionID, hash string)
 	if err != nil {
 		return fmt.Errorf("staged file %s: %w (was the payload uploaded against its signed link?)", hash, err)
 	}
-	if err := c.writeSessionFile(ctx, sessionID, c.stagePath(hash), data); err != nil {
+	if err := c.writeSessionFile(ctx, sessionID, stagePathFor(hash), data); err != nil {
 		return fmt.Errorf("push staged file %s: %w", hash, err)
 	}
 	return nil
 }
 
-// stagePath is where the staged payload lands inside the build sandbox.
+// stagePathFor is where the staged payload lands inside the build sandbox.
 // Under /workspace: the pod is ReadOnlyRootFilesystem with only /workspace
 // writable, so a /tmp staging path would be refused outright.
-func (c *BuildController) stagePath(hash string) string {
+func stagePathFor(hash string) string {
 	return "/workspace/.build/" + hash + ".tgz"
 }
 
@@ -767,6 +767,13 @@ type buildAction struct {
 	stageHash string
 }
 
+// shellQuote quotes one operand for sh -c: single quotes with the quote
+// itself escaped, so a dest like "/work'space" or "$(rm -rf)" stays a
+// literal path.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // translateStep compiles one step against the current build state and
 // returns the updated state. COPY/RUN exec; ENV/WORKDIR/USER mutate the
 // state later steps (and the template record) inherit — the E2B build-time
@@ -777,7 +784,8 @@ func translateStep(step sandboxv1.TemplateStep, env map[string]string, workdir s
 	case "COPY":
 		dest := strings.TrimSpace(step.Args[1])
 		action.stageHash = step.FilesHash
-		action.command = fmt.Sprintf("mkdir -p '%s' && tar -xzf '/tmp/%s.tgz' -C '%s'", dest, step.FilesHash, dest)
+		staged := shellQuote(stagePathFor(step.FilesHash))
+		action.command = fmt.Sprintf("mkdir -p %s && tar -xzf %s -C %s", shellQuote(dest), staged, shellQuote(dest))
 	case "RUN":
 		action.command = step.Args[0]
 	case "ENV":
@@ -795,7 +803,7 @@ func translateStep(step sandboxv1.TemplateStep, env map[string]string, workdir s
 			dir = strings.TrimSuffix(workdir, "/") + "/" + dir
 		}
 		action.workdir = dir
-		action.command = fmt.Sprintf("mkdir -p '%s'", dir)
+		action.command = fmt.Sprintf("mkdir -p %s", shellQuote(dir))
 	case "USER":
 		// Recorded (the template's default exec user from M3 on); the exec
 		// path has no per-call user, so M1 runs as the session user and

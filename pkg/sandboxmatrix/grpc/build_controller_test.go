@@ -231,7 +231,12 @@ func TestTranslateStep(t *testing.T) {
 		{
 			"COPY stages the payload and untars at dest",
 			sandboxv1.TemplateStep{Type: "COPY", Args: []string{"req.txt", "/workspace/req.txt"}, FilesHash: "abc123"},
-			"mkdir -p '/workspace/req.txt' && tar -xzf '/tmp/abc123.tgz' -C '/workspace/req.txt'", "abc123", false,
+			"mkdir -p '/workspace/req.txt' && tar -xzf '/workspace/.build/abc123.tgz' -C '/workspace/req.txt'", "abc123", false,
+		},
+		{
+			"COPY quotes shell metacharacters in the destination",
+			sandboxv1.TemplateStep{Type: "COPY", Args: []string{"a", "/workspace/it's"}, FilesHash: strings.Repeat("a", 64)},
+			"mkdir -p '/workspace/it'\\''s' && tar -xzf '/workspace/.build/" + strings.Repeat("a", 64) + ".tgz' -C '/workspace/it'\\''s'", strings.Repeat("a", 64), false,
 		},
 		{
 			"ENV mutates state only",
