@@ -298,9 +298,9 @@ gRPC surface gets templates for free — §6.2):
 | `base` (or empty) | the default template | the cluster's default image + default runtime class |
 | `gvisor` / `kata` / `firecracker` | **legacy** (KIP-18) runtime-class aliases | still accepted — a runtime class, unchanged behaviour |
 | `my-template` | a template named `my-template` | `SandboxTemplate` named `my-template` in the sandbox namespace, tenant-scoped |
-| `my-template:v1` | a tagged template | the template whose `status.tags` contains `v1` (or `spec.tags`) |
-| `my-template:<buildID>` | a pinned build | the `SandboxTemplateBuild` with that ID, resolved to the template + workspace digest it produced |
-| `project/my-template` | a project-scoped template | the template whose `sandbox.k8e.io/project` label matches; the default project is the caller's tenant |
+| `my-template:v1` | a tagged template | the template whose `status.tags` contains `v1` (or `spec.tags`) — **tag matching only; the `:<buildID>` pinned-build form below is unimplemented** |
+| `my-template:<buildID>` | a pinned build | **unimplemented (divergence)** — the resolver treats the suffix as a tag and matches it against the template's tags; a build ID that is not also a tag 404s rather than resolving to the build's template + workspace digest |
+| `project/my-template` | a project-scoped template | **unimplemented (divergence, see D6)** — the resolver does not read a `sandbox.k8e.io/project` label; templates are tenant-scoped only, and a `project/name` reference 404s unless a template of that literal normalized name exists |
 | unknown | — | `404 {code, message: "template 'x' not found"}` — unchanged from KIP-18 |
 
 **Name normalization.** E2B names allow `_` and are lowercased; K8s object
