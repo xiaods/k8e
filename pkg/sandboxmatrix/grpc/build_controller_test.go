@@ -46,8 +46,11 @@ type fakeExecutor struct {
 	destroyed  []string
 	execCalls  []execCall
 	writeCalls []writeCall
-	// execResults, indexed by call order, override the default exit 0.
-	execResults []int
+	// execResults overrides the exit code per command (exact match), popped
+	// per call; a command without an entry exits 0. Keyed by command — not
+	// a flat queue — so a background start command cannot consume a ready
+	// poll's failure and mask the ordering the tests pin.
+	execResults map[string][]int
 	execErr     error
 	createErr   error
 }
@@ -66,9 +69,9 @@ func (f *fakeExecutor) Exec(_ context.Context, req *pb.ExecRequest) (*pb.ExecRes
 	}
 	f.execCalls = append(f.execCalls, execCall{Command: req.Command, Workdir: req.Workdir, Background: req.Background, Env: req.Env})
 	exit := int32(0)
-	if len(f.execResults) > 0 {
-		exit = int32(f.execResults[0])
-		f.execResults = f.execResults[1:]
+	if results, ok := f.execResults[req.Command]; ok && len(results) > 0 {
+		exit = int32(results[0])
+		f.execResults[req.Command] = results[1:]
 	}
 	return &pb.ExecResponse{SessionId: req.SessionId, ExitCode: exit}, nil
 }
@@ -409,7 +412,7 @@ func TestBuildControllerRunsPendingBuild(t *testing.T) {
 }
 
 func TestBuildControllerStepFailure(t *testing.T) {
-	exec := &fakeExecutor{execResults: []int{1}}
+	exec := &fakeExecutor{execResults: map[string][]int{"pip install requests": {1}}}
 	c, _ := newBuildTestController(t, exec)
 	seedBuild(t, c, "bld-fail", "my-template", []sandboxv1.TemplateStep{
 		{Type: "RUN", Args: []string{"pip install requests"}},
@@ -584,9 +587,13 @@ func TestBuildControllerMissingStagedFile(t *testing.T) {
 
 func TestBuildControllerStartCommandGate(t *testing.T) {
 	// startCmd runs in the background; readyCmd is polled until exit 0.
-	// Result queue: the RUN step exits 0, the first ready poll fails, the
-	// second passes.
-	exec := &fakeExecutor{execResults: []int{0, 1, 0}}
+	// Per-command results: the RUN step exits 0, the first ready poll fails
+	// and the second passes — the background start cannot consume a poll's
+	// result because the queue is keyed by command.
+	exec := &fakeExecutor{execResults: map[string][]int{
+		"pip install flask":       {0},
+		"curl -fs localhost:5000": {1, 0},
+	}}
 	c, _ := newBuildTestController(t, exec)
 	seedBuild(t, c, "bld-start", "my-template", []sandboxv1.TemplateStep{
 		{Type: "RUN", Args: []string{"pip install flask"}},
@@ -605,27 +612,32 @@ func TestBuildControllerStartCommandGate(t *testing.T) {
 	if build.Status.Phase != sandboxv1.BuildPhaseReady {
 		t.Fatalf("phase: got %q, want Ready (error: %s)", build.Status.Phase, build.Status.Error)
 	}
-	var background, ready bool
+	var background bool
+	polls := 0
 	for _, call := range exec.execCalls {
 		if call.Command == "python app.py" && call.Background {
 			background = true
 		}
 		if call.Command == "curl -fs localhost:5000" {
-			ready = true
+			polls++
 		}
 	}
 	if !background {
 		t.Fatal("startCmd must run in the background")
 	}
-	if !ready {
-		t.Fatal("readyCmd must be polled")
+	if polls < 2 {
+		t.Fatalf("readyCmd must be polled until it passes: %d polls", polls)
 	}
 }
 
 func TestBuildControllerStartCommandTimeout(t *testing.T) {
 	// The ready gate never passes → the build fails with the honest reason.
-	// Result queue: the RUN step exits 0, every ready poll exits 1.
-	exec := &fakeExecutor{execResults: []int{0, 1, 1, 1, 1}}
+	// Per-command results: the RUN step exits 0, every ready poll exits 1
+	// (enough entries for the bounded gate, whatever the timing).
+	exec := &fakeExecutor{execResults: map[string][]int{
+		"pip install flask": {0},
+		"false":             {1, 1, 1, 1, 1, 1, 1, 1},
+	}}
 	c, _ := newBuildTestController(t, exec)
 	c.now = time.Now
 	c.readyTimeout = 50 * time.Millisecond
