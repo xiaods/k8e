@@ -13,6 +13,7 @@ package sandboxcli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -109,6 +110,13 @@ func checkE2bURLSecurity(u *url.URL, insecure bool) error {
 // do performs one control-plane request, decoding a 2xx body into out (when
 // non-nil) and surfacing the {code, message} error dialect as an error.
 func (c *e2bControlClient) do(method, path string, body any, out any) (int, error) {
+	return c.doCtx(context.Background(), method, path, body, out)
+}
+
+// doCtx is do with a caller-supplied context: the overall build deadline
+// rides each request's context, so one slow status call cannot block for the
+// client's full 60s timeout after the build wait has already expired.
+func (c *e2bControlClient) doCtx(ctx context.Context, method, path string, body any, out any) (int, error) {
 	var reader io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -117,7 +125,7 @@ func (c *e2bControlClient) do(method, path string, body any, out any) (int, erro
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, c.baseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
 		return 0, err
 	}
@@ -447,20 +455,26 @@ type templateBuildStatus struct {
 }
 
 // waitForTemplateBuild polls the build status until it leaves
-// waiting/building or the timeout passes.
+// waiting/building or the timeout passes. Each poll's request context
+// carries the remaining deadline, so a slow call is cut at the deadline
+// rather than at the client's full per-request timeout.
 func waitForTemplateBuild(c *e2bControlClient, templateID, buildID string, timeout time.Duration) (*templateBuildStatus, error) {
 	deadline := time.Now().Add(timeout)
 	path := "/templates/" + templateID + "/builds/" + buildID + "/status"
 	for {
 		var st templateBuildStatus
-		if _, err := c.do(http.MethodGet, path, nil, &st); err != nil {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, fmt.Errorf("build %s still polling after %s", buildID, timeout)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), remaining)
+		_, err := c.doCtx(ctx, http.MethodGet, path, nil, &st)
+		cancel()
+		if err != nil {
 			return nil, err
 		}
 		if st.Status != "waiting" && st.Status != "building" {
 			return &st, nil
-		}
-		if time.Now().After(deadline) {
-			return &st, fmt.Errorf("build %s still %s after %s", buildID, st.Status, timeout)
 		}
 		time.Sleep(templateBuildPollInterval)
 	}
