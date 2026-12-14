@@ -21,6 +21,8 @@ import (
 
 	sandboxv1 "github.com/xiaods/k8e/pkg/sandboxmatrix/api/v1alpha1"
 	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // buildGVR is the SandboxTemplateBuild CRD the controller reconciles.
@@ -194,10 +196,11 @@ func (c *BuildController) execute(ctx context.Context, build *sandboxv1.SandboxT
 	// The build session is destroyed when the build ends — success or
 	// failure (KIP-31 §8).
 	defer c.destroyBuildSession(sessionID)
-	if err := c.runSteps(ctx, build, sessionID); err != nil {
+	state, err := c.runSteps(ctx, build, sessionID)
+	if err != nil {
 		return err
 	}
-	return c.runStartCommand(ctx, build, sessionID)
+	return c.runStartCommand(ctx, build, sessionID, state)
 }
 
 // validateBuildSpec fails a build closed before any session exists: every
@@ -261,27 +264,41 @@ func (c *BuildController) destroyBuildSession(sessionID string) {
 	}
 }
 
-// runSteps executes the translated steps in order. ENV/WORKDIR/USER mutate
-// the environment later steps run in (E2B build-time semantics).
-func (c *BuildController) runSteps(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string) error {
-	env := map[string]string{}
-	workdir := "/workspace"
-	for i, step := range build.Spec.Steps {
-		action, err := translateStep(step, env, workdir)
-		if err != nil {
-			return fmt.Errorf("step %d: %w", i, err)
-		}
-		env, workdir = action.env, action.workdir
-		c.appendLogs(ctx, build, []string{fmt.Sprintf("step %d/%d %s: %s", i+1, len(build.Spec.Steps), step.Type, stepArgsLine(step))})
-		if err := c.runAction(ctx, build, sessionID, action); err != nil {
-			return fmt.Errorf("step %d (%s %s): %w", i+1, step.Type, stepArgsLine(step), err)
-		}
-	}
-	return nil
+// buildState is the environment later build commands run in: the ENV steps
+// accumulated and the WORKDIR the step list ends at.
+type buildState struct {
+	env     map[string]string
+	workdir string
 }
 
-// runAction performs one translated step: stage the payload (COPY), then exec.
-func (c *BuildController) runAction(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string, action buildAction) error {
+// runSteps executes the translated steps in order and returns the final
+// state: the start/ready commands run from the same env and workdir the
+// build ended in (an ENV step's variable reaches the start command).
+func (c *BuildController) runSteps(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string) (buildState, error) {
+	state := buildState{env: map[string]string{}, workdir: "/workspace"}
+	for i, step := range build.Spec.Steps {
+		action, err := translateStep(step, state.env, state.workdir)
+		if err != nil {
+			return state, fmt.Errorf("step %d: %w", i, err)
+		}
+		state.env, state.workdir = action.env, action.workdir
+		c.appendLogs(ctx, build, []string{fmt.Sprintf("step %d/%d %s: %s", i+1, len(build.Spec.Steps), step.Type, stepArgsLine(step))})
+		if err := c.runAction(ctx, build, sessionID, action, i == 0); err != nil {
+			return state, fmt.Errorf("step %d (%s %s): %w", i+1, step.Type, stepArgsLine(step), err)
+		}
+	}
+	return state, nil
+}
+
+// firstStepRetries bounds the cold-path retry: the first exec after a
+// fresh CreateSession can race the pod's sandboxd coming up (the pod IP is
+// known before the daemon listens), which surfaces as Unavailable. Only
+// that class is retried — a genuine step failure stays terminal.
+const firstStepRetries = 5
+
+// runAction performs one translated step: stage the payload (COPY), then
+// exec. The build's first action carries the bounded cold-path retry.
+func (c *BuildController) runAction(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string, action buildAction, first bool) error {
 	if action.stageHash != "" {
 		if err := c.stageFile(ctx, sessionID, action.stageHash); err != nil {
 			return err
@@ -290,7 +307,27 @@ func (c *BuildController) runAction(ctx context.Context, build *sandboxv1.Sandbo
 	if action.command == "" {
 		return nil
 	}
-	return c.execStep(ctx, build, sessionID, action)
+	if !first {
+		return c.execStep(ctx, build, sessionID, action)
+	}
+	var err error
+	for attempt := 0; attempt <= firstStepRetries; attempt++ {
+		if err = c.execStep(ctx, build, sessionID, action); !isUnavailable(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * time.Second):
+		}
+	}
+	return err
+}
+
+// isUnavailable reports whether the error is the gateway's Unavailable —
+// the sandboxd-not-up-yet class, not a step failure.
+func isUnavailable(err error) bool {
+	return err != nil && status.Code(err) == codes.Unavailable
 }
 
 // execStep runs one command in the build session and fails the build on a
@@ -380,7 +417,7 @@ func (c *BuildController) writeSessionFile(ctx context.Context, sessionID, path 
 // gate timeout. K8E cannot capture the running process (D1) — the start
 // command is re-run per session from M3 on; here it validates that the
 // built workspace actually serves.
-func (c *BuildController) runStartCommand(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string) error {
+func (c *BuildController) runStartCommand(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, sessionID string, state buildState) error {
 	if build.Spec.StartCmd == "" {
 		return nil
 	}
@@ -389,7 +426,8 @@ func (c *BuildController) runStartCommand(ctx context.Context, build *sandboxv1.
 		SessionId:  sessionID,
 		Command:    build.Spec.StartCmd,
 		Timeout:    int32(c.stepTimeout.Seconds()),
-		Workdir:    "/workspace",
+		Workdir:    state.workdir,
+		Env:        state.env,
 		Background: true,
 	}); err != nil {
 		return fmt.Errorf("start command: %w", err)
@@ -407,7 +445,8 @@ func (c *BuildController) runStartCommand(ctx context.Context, build *sandboxv1.
 			SessionId: sessionID,
 			Command:   build.Spec.ReadyCmd,
 			Timeout:   5,
-			Workdir:   "/workspace",
+			Workdir:   state.workdir,
+			Env:       state.env,
 		})
 		if err == nil && resp.ExitCode == 0 {
 			return nil
@@ -423,20 +462,31 @@ func (c *BuildController) runStartCommand(ctx context.Context, build *sandboxv1.
 	}
 }
 
-// createBuildSession creates the build sandbox: the template's runtime class
-// and env, the build's resource limits, session ID = build ID (both are
-// DNS-1123-safe generated names; the session CRD and the build CRD are
-// different kinds, so the names do not collide).
+// createBuildSession creates the build sandbox: the template's runtime
+// class, env and egress allowlist, the build's resource limits, session ID
+// = build ID (both are DNS-1123-safe generated names; the session CRD and
+// the build CRD are different kinds, so the names do not collide). An
+// unknown runtime class fails closed here rather than producing a pod that
+// can never schedule (the same rule the gateway resolver applies).
 func (c *BuildController) createBuildSession(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, tpl *unstructured.Unstructured) (string, error) {
 	req := &pb.CreateSessionRequest{
 		SessionId: build.Name,
 		TenantId:  templateTenantOf(tpl),
 	}
 	if rc, _, _ := unstructured.NestedString(tpl.Object, "spec", "runtimeClass"); rc != "" {
+		if _, known := knownRuntimeClasses[rc]; !known {
+			return "", fmt.Errorf("template %q: unknown runtime class %q (want gvisor, kata or firecracker)", build.Spec.TemplateRef, rc)
+		}
 		req.RuntimeClass = rc
 	}
 	if env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env"); len(env) > 0 {
 		req.Env = env
+	}
+	if hosts, _, _ := unstructured.NestedStringSlice(tpl.Object, "spec", "allowedHosts"); len(hosts) > 0 {
+		// Forward the allowlist: a build session without it gets the
+		// blanket default, which defeats FQDN egress enforcement for
+		// builds that install dependencies.
+		req.AllowedHosts = hosts
 	}
 	resp, err := c.exec.CreateSession(ctx, req)
 	if err != nil {
