@@ -229,6 +229,15 @@ spec:
               allowedHosts:
                 type: array
                 items: {type: string}
+              # KIP-31: the template's cpu/memory limits in the pod-spec
+              # string shape ("500m" / "512Mi"). Without it the apiserver
+              # prunes the field on write and every session created from the
+              # template falls back to the matrix defaults.
+              resourceLimits:
+                type: object
+                properties:
+                  cpu: {type: string}
+                  memory: {type: string}
               env:
                 type: object
                 additionalProperties: {type: string}
