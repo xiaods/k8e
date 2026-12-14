@@ -8,11 +8,14 @@ import (
 	"testing"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	dynfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	sandboxv1 "github.com/xiaods/k8e/pkg/sandboxmatrix/api/v1alpha1"
 	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
@@ -83,6 +86,19 @@ func (f *fakeExecutor) DestroySession(_ context.Context, req *pb.DestroySessionR
 // build/template GVRs registered) and a fake executor.
 func newBuildTestController(t *testing.T, exec SessionExecutor) (*BuildController, *dynfake.FakeDynamicClient) {
 	t.Helper()
+	return newBuildTestControllerWithDyn(t, exec, newBuildTestDyn(t))
+}
+
+func newBuildTestControllerWithDyn(t *testing.T, exec SessionExecutor, dyn dynamic.Interface) (*BuildController, *dynfake.FakeDynamicClient) {
+	t.Helper()
+	c := NewBuildController(dyn, exec, sandboxNS, t.TempDir())
+	c.pollInterval = time.Hour // scan() is invoked directly in tests
+	c.now = func() time.Time { return time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC) }
+	return c, dyn.(*dynfake.FakeDynamicClient)
+}
+
+func newBuildTestDyn(t *testing.T) *dynfake.FakeDynamicClient {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, gvk := range []schema.GroupVersionKind{
 		{Group: testGroupK8e, Version: "v1alpha1", Kind: "SandboxTemplate"},
@@ -100,11 +116,53 @@ func newBuildTestController(t *testing.T, exec SessionExecutor) (*BuildControlle
 		{Group: testGroupK8e, Version: "v1alpha1", Resource: "sandboxtemplates"}:      "SandboxTemplateList",
 		{Group: testGroupK8e, Version: "v1alpha1", Resource: "sandboxtemplatebuilds"}: "SandboxTemplateBuildList",
 	}
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
-	c := NewBuildController(dyn, exec, sandboxNS, t.TempDir())
-	c.pollInterval = time.Hour // scan() is invoked directly in tests
-	c.now = func() time.Time { return time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC) }
-	return c, dyn
+	return dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
+}
+
+// newStrictBuildDyn models the CRD status-subresource semantics the dynamic
+// fake does not implement: PrepareForCreate deletes .status and a
+// main-resource Update replaces the incoming status with the stored one —
+// only /status writes it. Without this, a wrong Update→UpdateStatus pairing
+// passes the fake and fails on a live apiserver (the Round 2 review's
+// residual blocker).
+func newStrictBuildDyn(t *testing.T) *dynfake.FakeDynamicClient {
+	t.Helper()
+	dyn := newBuildTestDyn(t)
+	dropStatus := func(obj *unstructured.Unstructured) {
+		delete(obj.Object, "status")
+	}
+	for _, resource := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
+		res := resource
+		dyn.PrependReactor("create", res, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			dropStatus(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured))
+			return false, nil, nil
+		})
+		dyn.PrependReactor("update", res, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "" {
+				return false, nil, nil // /status writes are accepted as-is
+			}
+			obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+			// Read the stored object through the tracker directly: the fake's
+			// Invokes holds its lock while reactors run, so a nested client
+			// call would deadlock.
+			stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					dropStatus(obj)
+					return false, nil, nil
+				}
+				return true, nil, err
+			}
+			storedU := stored.(*unstructured.Unstructured)
+			if st, ok := storedU.Object["status"]; ok {
+				obj.Object["status"] = runtime.DeepCopyJSONValue(st)
+			} else {
+				delete(obj.Object, "status")
+			}
+			return false, nil, nil
+		})
+	}
+	return dyn
 }
 
 // seedBuild plants a Pending build (and its template) in the fake.
@@ -128,7 +186,14 @@ func seedBuild(t *testing.T, c *BuildController, name, templateRef string, steps
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.dyn.Resource(buildGVR).Namespace(sandboxNS).Create(context.Background(), u, metav1.CreateOptions{}); err != nil {
+	created, err := c.dyn.Resource(buildGVR).Namespace(sandboxNS).Create(context.Background(), u, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The initial status goes through /status, like the real CreateBuild
+	// (PrepareForCreate deletes it on the main resource).
+	created.Object["status"] = u.Object["status"]
+	if _, err := c.dyn.Resource(buildGVR).Namespace(sandboxNS).UpdateStatus(context.Background(), created, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	return b
@@ -654,4 +719,39 @@ func TestOutputTail(t *testing.T) {
 
 func writeFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
+}
+
+// TestBuildControllerSubresourceSemantics runs a build end-to-end against a
+// dynamic fake that models the CRD status-subresource semantics (create and
+// main-resource Update drop the incoming status; only /status writes it).
+// This is the regression test for the Round 2 review's residual blocker: a
+// wrong Update→UpdateStatus pairing passes the plain fake — which accepts
+// status on every write — and silently never executes a build on a live
+// apiserver.
+func TestBuildControllerSubresourceSemantics(t *testing.T) {
+	exec := &fakeExecutor{}
+	dyn := newStrictBuildDyn(t)
+	c, _ := newBuildTestControllerWithDyn(t, exec, dyn)
+	seedBuild(t, c, "bld-strict", "my-template", []sandboxv1.TemplateStep{
+		{Type: "RUN", Args: []string{"pip install requests"}},
+	})
+
+	c.scan(context.Background())
+
+	build := getBuild(t, c, "bld-strict")
+	if build.Status.Phase != sandboxv1.BuildPhaseReady {
+		t.Fatalf("phase: got %q, want Ready (error: %s)", build.Status.Phase, build.Status.Error)
+	}
+	if build.Status.SessionID != "bld-strict" {
+		t.Fatalf("session not recorded: %+v", build.Status)
+	}
+	// The template's status went through /status too.
+	tpl, err := dyn.Resource(templateGVR).Namespace(sandboxNS).Get(context.Background(), "my-template", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase, _, _ := unstructured.NestedString(tpl.Object, "status", "phase")
+	if phase != "Ready" {
+		t.Fatalf("template phase: got %q, want Ready", phase)
+	}
 }

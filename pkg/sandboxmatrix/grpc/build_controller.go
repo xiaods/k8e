@@ -496,6 +496,9 @@ func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1
 		c.logf("template %s update: %v", build.Spec.TemplateRef, err)
 		return
 	}
+	// The Update response carries the OLD status — copy the intended status
+	// fields onto it before UpdateStatus.
+	updated.Object["status"] = tpl.Object["status"]
 	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
 		c.logf("template %s status: %v", build.Spec.TemplateRef, err)
 	}
@@ -539,6 +542,12 @@ func (c *BuildController) updateBuild(ctx context.Context, build *sandboxv1.Sand
 	if err != nil {
 		return err
 	}
+	// The Update response carries the OLD status (the apiserver's strategy
+	// replaces the incoming status with the stored one on a main-resource
+	// Update) — copy the intended status onto it before UpdateStatus,
+	// otherwise the old status is written back and the build never leaves
+	// its previous phase.
+	updated.Object["status"] = u.Object["status"]
 	final, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	if err != nil {
 		return err

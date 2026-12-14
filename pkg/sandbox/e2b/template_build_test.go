@@ -8,7 +8,13 @@ import (
 	"strings"
 	"testing"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	sandboxv1 "github.com/xiaods/k8e/pkg/sandboxmatrix/api/v1alpha1"
 )
@@ -472,4 +478,111 @@ func metav1NamedLabeled(name string, labels map[string]string) metav1.ObjectMeta
 	o := metav1Named(name)
 	o.Labels = labels
 	return o
+}
+
+// newStrictBuildDyn models the CRD status-subresource semantics the dynamic
+// fake does not implement: PrepareForCreate deletes .status and a
+// main-resource Update replaces the incoming status with the stored one —
+// only /status writes it. The store-level regression test for the Round 2
+// review's residual blocker (a wrong Update→UpdateStatus pairing passes the
+// plain fake and silently drops every status write on a live apiserver).
+func newStrictBuildDyn(t *testing.T) *dynfake.FakeDynamicClient {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	for _, gvk := range []schema.GroupVersionKind{
+		{Group: "k8e.sh", Version: "v1alpha1", Kind: "SandboxTemplate"},
+		{Group: "k8e.sh", Version: "v1alpha1", Kind: "SandboxTemplateBuild"},
+	} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.Unstructured{})
+	}
+	for _, gvk := range []schema.GroupVersionKind{
+		{Group: "k8e.sh", Version: "v1alpha1", Kind: "SandboxTemplateList"},
+		{Group: "k8e.sh", Version: "v1alpha1", Kind: "SandboxTemplateBuildList"},
+	} {
+		scheme.AddKnownTypeWithName(gvk, &unstructured.UnstructuredList{})
+	}
+	listKinds := map[schema.GroupVersionResource]string{
+		{Group: "k8e.sh", Version: "v1alpha1", Resource: "sandboxtemplates"}:      "SandboxTemplateList",
+		{Group: "k8e.sh", Version: "v1alpha1", Resource: "sandboxtemplatebuilds"}: "SandboxTemplateBuildList",
+	}
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
+	for _, res := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
+		resource := res
+		dyn.PrependReactor("create", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			delete(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).Object, "status")
+			return false, nil, nil
+		})
+		dyn.PrependReactor("update", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() != "" {
+				return false, nil, nil // /status writes are accepted as-is
+			}
+			obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+			// Through the tracker directly: Invokes holds the fake's lock
+			// while reactors run, so a nested client call would deadlock.
+			stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
+			if err != nil {
+				if apierrors.IsNotFound(err) {
+					delete(obj.Object, "status")
+					return false, nil, nil
+				}
+				return true, nil, err
+			}
+			if st, ok := stored.(*unstructured.Unstructured).Object["status"]; ok {
+				obj.Object["status"] = runtime.DeepCopyJSONValue(st)
+			} else {
+				delete(obj.Object, "status")
+			}
+			return false, nil, nil
+		})
+	}
+	return dyn
+}
+
+// TestCRDBuildStoreSubresourceSemantics pins the store's write pattern
+// against the real subresource semantics: the created build's Pending
+// survives (written through /status) and UpdateBuild's status transition
+// lands (the intended status is copied onto the Update response).
+func TestCRDBuildStoreSubresourceSemantics(t *testing.T) {
+	store := NewBuildStore(newStrictBuildDyn(t), "sandbox-matrix")
+	ctx := context.Background()
+	build := &sandboxv1.SandboxTemplateBuild{
+		ObjectMeta: metav1.ObjectMeta{Name: "bld-store", Namespace: "sandbox-matrix"},
+		Spec:       sandboxv1.SandboxTemplateBuildSpec{TemplateRef: "my-template"},
+		Status:     sandboxv1.SandboxTemplateBuildStatus{Phase: sandboxv1.BuildPhasePending, BuildID: "bld-store"},
+	}
+	if err := store.CreateBuild(ctx, build); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.GetBuild(ctx, "bld-store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != sandboxv1.BuildPhasePending {
+		t.Fatalf("created phase: got %q, want Pending (PrepareForCreate drops the status)", got.Status.Phase)
+	}
+
+	got.Status.Phase = sandboxv1.BuildPhaseBuilding
+	if err := store.UpdateBuild(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetBuild(ctx, "bld-store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != sandboxv1.BuildPhaseBuilding {
+		t.Fatalf("updated phase: got %q, want Building", got.Status.Phase)
+	}
+
+	got.Status.Phase = sandboxv1.BuildPhaseReady
+	got.Status.Error = ""
+	if err := store.UpdateBuild(ctx, got); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.GetBuild(ctx, "bld-store")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status.Phase != sandboxv1.BuildPhaseReady {
+		t.Fatalf("ready phase: got %q, want Ready", got.Status.Phase)
+	}
 }

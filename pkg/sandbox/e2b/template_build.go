@@ -220,7 +220,16 @@ func (s *crdBuildStore) CreateBuild(ctx context.Context, b *sandboxv1.SandboxTem
 		return err
 	}
 	u.SetAnnotations(map[string]string{sandboxv1.TemplateLogsAnnotation: "[]"})
-	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
+	created, err := s.dyn.Resource(buildGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
+	if err != nil {
+		return err
+	}
+	// The status subresource: PrepareForCreate deletes .status, so the
+	// initial Pending phase must be written through /status on the created
+	// object (fresh RV) — a create-with-status is dropped and the build
+	// would never match the controller's Pending filter.
+	created.Object["status"] = u.Object["status"]
+	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
 	return err
 }
 
@@ -238,13 +247,17 @@ func (s *crdBuildStore) UpdateBuild(ctx context.Context, b *sandboxv1.SandboxTem
 		return err
 	}
 	// The status subresource is enabled: spec and metadata ride Update,
-	// status rides UpdateStatus — a main-resource Update drops .status when
-	// the subresource is enabled. UpdateStatus carries the RV the Update
-	// returned so the pair does not conflict.
+	// status rides UpdateStatus. The Update response carries the OLD status
+	// (the apiserver's strategy replaces the incoming status with the stored
+	// one on a main-resource Update), so the intended status is copied onto
+	// the response before UpdateStatus — otherwise the old status is written
+	// back and the build never leaves its previous phase. The response also
+	// carries the fresh RV, so the pair does not conflict.
 	updated, err := s.dyn.Resource(buildGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
 	if err != nil {
 		return err
 	}
+	updated.Object["status"] = u.Object["status"]
 	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
@@ -299,8 +312,15 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
-		// Create writes the initial status even with the subresource enabled.
-		_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
+		// PrepareForCreate deletes .status when the subresource is enabled,
+		// so the initial phase is written through /status on the created
+		// object.
+		created, err := s.dyn.Resource(templateGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
+		if err != nil {
+			return err
+		}
+		created.Object["status"] = u.Object["status"]
+		_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
 		return err
 	}
 	// Merge onto the existing object so labels/annotations the apiserver
@@ -309,11 +329,13 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 	u.SetLabels(mergeStringMaps(existing.GetLabels(), u.GetLabels()))
 	u.SetResourceVersion(existing.GetResourceVersion())
 	// Status subresource: Update (spec/metadata) then UpdateStatus with the
-	// RV the Update returned.
+	// intended status copied onto the Update response (which carries the
+	// old status) and the fresh RV.
 	updated, err := s.dyn.Resource(templateGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
 	if err != nil {
 		return err
 	}
+	updated.Object["status"] = u.Object["status"]
 	_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
