@@ -97,6 +97,12 @@ spec:
                 type: array
                 items: {type: string}
               runtimeClass: {type: string}
+              # KIP-31: the resolved SandboxTemplate the session was created
+              # from (CRD object name). Without it the apiserver prunes the
+              # field on write: GetSession reports no template and the
+              # replacement comparison sees '' vs the reference, turning
+              # every idempotent re-create into destroy-and-replace.
+              templateRef: {type: string}
               parentSessionID: {type: string}
               depth: {type: integer, minimum: 0}
               env:
