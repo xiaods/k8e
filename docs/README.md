@@ -24,7 +24,7 @@ Last audited: **2026-12-13**, against the in-tree sandbox matrix, gRPC proto,
 |-----|-------|--------|
 | [KIP-1](kip-1-native-etcd-storage-client.md) | Native etcd storage client (replace kine) | Implemented |
 | [KIP-2](kip-2-upgrade-dependencies-to-kubernetes-1.35.md) | Kubernetes 1.35 dependency upgrade | Implemented — baseline superseded by [KIP-26](kip-26-upgrade-dependencies-to-kubernetes-1.37.md) |
-| [KIP-26](kip-26-upgrade-dependencies-to-kubernetes-1.37.md) | Kubernetes 1.37 dependency upgrade | Implemented (tree now tracks **v1.37.0-k3s1**) |
+| [KIP-26](kip-26-upgrade-dependencies-to-kubernetes-1.37.md) | Kubernetes 1.37 dependency upgrade | Implemented (tree now tracks **v1.37.1-k3s1**) |
 | [KIP-6](kip-6-embedded-etcd-design.md) | Embedded etcd as sole datastore | Implemented — [KIP-29](kip-29-rqlite-etcd-compat-backend.md) proposes replacing the embedded etcd datastore with rqlite + an etcd v3 compatibility layer |
 | [KIP-7](kip-7-embedded-etcd-fuse.md) | Fuse official `embed.StartEtcd` (`pkg/embedw`) | Implemented |
 | [KIP-27](kip-27-bundled-cert-manager.md) | Default cert-manager v1.21.2 bundle and airgap images | Implemented |
@@ -87,7 +87,7 @@ Agent-facing repo conventions live under [`docs/agents/`](agents/). Those files 
   SKILL.md already called it KIP-24; the filename now matches.
 - **KIP-25** was the unnumbered `sandbox-warm-pool.md` operator how-to. Default install now stages `manifests/sandbox-matrix/default-warm-pool.yaml` (`size: 1`).
 - **KIP-26** advances the dependency baseline set by KIP-2 from Kubernetes `v1.35.5-k3s1`
-  to `v1.37.0-k3s1`.
+  to `v1.37.1-k3s1`.
 - **KIP-28** closes the remote-trust gap left by KIP-22 (correct SAN, untrusted issuer) and
   by KIP-27 (cert-manager present, but only wired to the `:443` listener). The next free
   integer is **KIP-29**.

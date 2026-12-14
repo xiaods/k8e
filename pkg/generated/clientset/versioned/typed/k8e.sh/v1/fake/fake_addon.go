@@ -19,7 +19,7 @@ package fake
 
 import (
 	v1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
-	k8ecattleiov1 "github.com/xiaods/k8e/pkg/generated/clientset/versioned/typed/k8e.sh/v1"
+	k8eshv1 "github.com/xiaods/k8e/pkg/generated/clientset/versioned/typed/k8e.sh/v1"
 	gentype "k8s.io/client-go/gentype"
 )
 
@@ -29,7 +29,7 @@ type fakeAddons struct {
 	Fake *FakeK8eV1
 }
 
-func newFakeAddons(fake *FakeK8eV1, namespace string) k8ecattleiov1.AddonInterface {
+func newFakeAddons(fake *FakeK8eV1, namespace string) k8eshv1.AddonInterface {
 	return &fakeAddons{
 		gentype.NewFakeClientWithList[*v1.Addon, *v1.AddonList](
 			fake.Fake,

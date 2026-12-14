@@ -5,7 +5,7 @@
 | @xiaods | 2026-09-22 | Proposed — M0 (design + rqlite capability evidence) and M1 (etcd v3 compatibility layer) complete; Zig port and K8E integration open |
 
 **Created**: 2026-09-21
-**Relates to**: epic [#592](https://github.com/xiaods/k8e/issues/592) (replace embedded etcd with rqlite + a compatibility layer), [KIP-6](kip-6-embedded-etcd-design.md) (embedded etcd as sole backend — revisited here), [KIP-1](kip-1-native-etcd-storage-client.md) (native clientv3 storage client), [KIP-7](kip-7-embedded-etcd-fuse.md) (official `embed` package), [KIP-26](kip-26-upgrade-dependencies-to-kubernetes-1.37.md) (Kubernetes `v1.37.0-k3s1` / etcd `v3.7.1-k3s1`)
+**Relates to**: epic [#592](https://github.com/xiaods/k8e/issues/592) (replace embedded etcd with rqlite + a compatibility layer), [KIP-6](kip-6-embedded-etcd-design.md) (embedded etcd as sole backend — revisited here), [KIP-1](kip-1-native-etcd-storage-client.md) (native clientv3 storage client), [KIP-7](kip-7-embedded-etcd-fuse.md) (official `embed` package), [KIP-26](kip-26-upgrade-dependencies-to-kubernetes-1.37.md) (Kubernetes `v1.37.1-k3s1` / etcd `v3.7.1-k3s1`)
 **M0 evidence**: `make test-rqlite-m0` (`hack/rqlite-m0/run.sh`) → `tests/rqlitecompat/` (11 evidence tests + 1 helper process, against a real `rqlited`)
 **M1 evidence**: `make test-rqlite-m1` (`hack/rqlite-m1/run.sh`) → `pkg/rqlitecompat` (the layer) exercised by `tests/rqlitecompat/` differentially against this repository's embedded etcd, plus three-node, layer-restart, TLS/mTLS, `RangeStream` and wire-limit checks, on the same pinned `rqlited`
 

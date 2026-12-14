@@ -19,7 +19,7 @@ package fake
 
 import (
 	v1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
-	k8ecattleiov1 "github.com/xiaods/k8e/pkg/generated/clientset/versioned/typed/k8e.sh/v1"
+	k8eshv1 "github.com/xiaods/k8e/pkg/generated/clientset/versioned/typed/k8e.sh/v1"
 	gentype "k8s.io/client-go/gentype"
 )
 
@@ -29,7 +29,7 @@ type fakeETCDSnapshotFiles struct {
 	Fake *FakeK8eV1
 }
 
-func newFakeETCDSnapshotFiles(fake *FakeK8eV1) k8ecattleiov1.ETCDSnapshotFileInterface {
+func newFakeETCDSnapshotFiles(fake *FakeK8eV1) k8eshv1.ETCDSnapshotFileInterface {
 	return &fakeETCDSnapshotFiles{
 		gentype.NewFakeClientWithList[*v1.ETCDSnapshotFile, *v1.ETCDSnapshotFileList](
 			fake.Fake,

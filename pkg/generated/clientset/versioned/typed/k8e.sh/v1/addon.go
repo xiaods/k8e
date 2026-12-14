@@ -20,7 +20,7 @@ package v1
 import (
 	context "context"
 
-	k8ecattleiov1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
+	k8eshv1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
 	scheme "github.com/xiaods/k8e/pkg/generated/clientset/versioned/scheme"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	types "k8s.io/apimachinery/pkg/types"
@@ -36,32 +36,32 @@ type AddonsGetter interface {
 
 // AddonInterface has methods to work with Addon resources.
 type AddonInterface interface {
-	Create(ctx context.Context, addon *k8ecattleiov1.Addon, opts metav1.CreateOptions) (*k8ecattleiov1.Addon, error)
-	Update(ctx context.Context, addon *k8ecattleiov1.Addon, opts metav1.UpdateOptions) (*k8ecattleiov1.Addon, error)
+	Create(ctx context.Context, addon *k8eshv1.Addon, opts metav1.CreateOptions) (*k8eshv1.Addon, error)
+	Update(ctx context.Context, addon *k8eshv1.Addon, opts metav1.UpdateOptions) (*k8eshv1.Addon, error)
 	Delete(ctx context.Context, name string, opts metav1.DeleteOptions) error
 	DeleteCollection(ctx context.Context, opts metav1.DeleteOptions, listOpts metav1.ListOptions) error
-	Get(ctx context.Context, name string, opts metav1.GetOptions) (*k8ecattleiov1.Addon, error)
-	List(ctx context.Context, opts metav1.ListOptions) (*k8ecattleiov1.AddonList, error)
+	Get(ctx context.Context, name string, opts metav1.GetOptions) (*k8eshv1.Addon, error)
+	List(ctx context.Context, opts metav1.ListOptions) (*k8eshv1.AddonList, error)
 	Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error)
-	Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts metav1.PatchOptions, subresources ...string) (result *k8ecattleiov1.Addon, err error)
+	Patch(ctx context.Context, name string, pt types.PatchType, data []byte, opts metav1.PatchOptions, subresources ...string) (result *k8eshv1.Addon, err error)
 	AddonExpansion
 }
 
 // addons implements AddonInterface
 type addons struct {
-	*gentype.ClientWithList[*k8ecattleiov1.Addon, *k8ecattleiov1.AddonList]
+	*gentype.ClientWithList[*k8eshv1.Addon, *k8eshv1.AddonList]
 }
 
 // newAddons returns a Addons
 func newAddons(c *K8eV1Client, namespace string) *addons {
 	return &addons{
-		gentype.NewClientWithList[*k8ecattleiov1.Addon, *k8ecattleiov1.AddonList](
+		gentype.NewClientWithList[*k8eshv1.Addon, *k8eshv1.AddonList](
 			"addons",
 			c.RESTClient(),
 			scheme.ParameterCodec,
 			namespace,
-			func() *k8ecattleiov1.Addon { return &k8ecattleiov1.Addon{} },
-			func() *k8ecattleiov1.AddonList { return &k8ecattleiov1.AddonList{} },
+			func() *k8eshv1.Addon { return &k8eshv1.Addon{} },
+			func() *k8eshv1.AddonList { return &k8eshv1.AddonList{} },
 		),
 	}
 }

@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-09-11 | Implemented — tree tracks **v1.37.0-k3s1** (supersedes the [KIP-2](kip-2-upgrade-dependencies-to-kubernetes-1.35.md) baseline of **v1.35.5-k3s1**) |
+| @xiaods | 2026-12-14 | Implemented — tree tracks **v1.37.1-k3s1** (supersedes the [KIP-2](kip-2-upgrade-dependencies-to-kubernetes-1.35.md) baseline of **v1.35.5-k3s1**) |
 
 ## Summary
 
@@ -287,7 +287,7 @@ image tags and CNI plugin pin were later aligned to k3s `release-1.37`
 - **`k8s.io/controller-manager` / `k8s.io/mount-utils` appear as `v0.35.1 // indirect`**: this is
   exactly what `go mod tidy` computes, and upstream k3s `release-1.37` carries the same stale
   indirect versions (`v0.35.1` / `v0.35.0`). Both modules are overridden by `replace` to
-  `v1.37.0-k3s1`, so the effective version is correct.
+  `v1.37.1-k3s1`, so the effective version is correct.
 
 ## Verification
 
