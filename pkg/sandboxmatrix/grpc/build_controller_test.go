@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"os"
 	"strings"
@@ -533,8 +534,14 @@ func TestBuildControllerCopyStagesFile(t *testing.T) {
 	if build.Status.Phase != sandboxv1.BuildPhaseReady {
 		t.Fatalf("phase: got %q, want Ready (error: %s)", build.Status.Phase, build.Status.Error)
 	}
-	if len(exec.writeCalls) != 1 || exec.writeCalls[0].Path != "/tmp/"+strings.Repeat("a", 64)+".tgz" {
+	// The payload is base64-encoded (sandboxd decodes write payloads) and
+	// staged under /workspace (the pod is ReadOnlyRootFilesystem with only
+	// /workspace writable).
+	if len(exec.writeCalls) != 1 || exec.writeCalls[0].Path != "/workspace/.build/"+strings.Repeat("a", 64)+".tgz" {
 		t.Fatalf("write calls: %+v", exec.writeCalls)
+	}
+	if exec.writeCalls[0].Content != base64.StdEncoding.EncodeToString([]byte("payload")) {
+		t.Fatalf("content not base64: %q", exec.writeCalls[0].Content)
 	}
 	if len(exec.execCalls) != 1 || !strings.Contains(exec.execCalls[0].Command, "tar -xzf") {
 		t.Fatalf("exec calls: %+v", exec.execCalls)

@@ -3,6 +3,7 @@ package grpc
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -314,24 +315,62 @@ func (c *BuildController) execStep(ctx context.Context, build *sandboxv1.Sandbox
 	return nil
 }
 
-// stageFile pushes one staged COPY payload into the build session and
-// unpacks it at the step's destination. The payload is the tar the SDK
-// uploaded against the signed link, stored content-addressed. One base64
-// write keeps it binary-safe; template payloads are small (the 512 MiB
-// per-file cap is the ceiling, not the norm).
+// stageFile pushes one staged COPY payload into the build session. The
+// payload is the tar the SDK uploaded against the signed link, stored
+// content-addressed. sandboxd base64-DECODES write payloads sent with
+// Encoding "base64" (files.zig), so the bytes are encoded here — sending
+// the raw tar would be rejected as invalid base64 and every COPY step
+// would die.
 func (c *BuildController) stageFile(ctx context.Context, sessionID, hash string) error {
 	data, err := os.ReadFile(filepath.Join(c.artifactsDir, hash)) // hash is sha256-hex validated upstream
 	if err != nil {
 		return fmt.Errorf("staged file %s: %w (was the payload uploaded against its signed link?)", hash, err)
 	}
-	if _, err := c.exec.WriteFile(ctx, &pb.WriteFileRequest{
-		SessionId: sessionID,
-		Path:      "/tmp/" + hash + ".tgz",
-		Content:   string(data),
-		Mode:      "w",
-		Encoding:  "base64",
-	}); err != nil {
+	if err := c.writeSessionFile(ctx, sessionID, c.stagePath(hash), data); err != nil {
 		return fmt.Errorf("push staged file %s: %w", hash, err)
+	}
+	return nil
+}
+
+// stagePath is where the staged payload lands inside the build sandbox.
+// Under /workspace: the pod is ReadOnlyRootFilesystem with only /workspace
+// writable, so a /tmp staging path would be refused outright.
+func (c *BuildController) stagePath(hash string) string {
+	return "/workspace/.build/" + hash + ".tgz"
+}
+
+// writeSessionFile writes one binary file into the session via the
+// file-write path, following the snapshot uploader's chunked pattern: each
+// chunk is base64-encoded separately and the offset is in decoded bytes.
+// The chunk stays under the gateway's request body cap once base64-expanded
+// (4/3). The write result is checked — a silent partial write would corrupt
+// the COPY payload.
+func (c *BuildController) writeSessionFile(ctx context.Context, sessionID, path string, data []byte) error {
+	const chunk = 48 << 20 // ~64 MiB encoded, under the gateway body cap
+	for offset := 0; offset < len(data) || offset == 0; {
+		end := offset + chunk
+		if end > len(data) {
+			end = len(data)
+		}
+		mode := ""
+		if offset == 0 {
+			mode = "w"
+		}
+		resp, err := c.exec.WriteFile(ctx, &pb.WriteFileRequest{
+			SessionId: sessionID,
+			Path:      path,
+			Content:   base64.StdEncoding.EncodeToString(data[offset:end]),
+			Mode:      mode,
+			Offset:    int64(offset),
+			Encoding:  "base64",
+		})
+		if err != nil {
+			return err
+		}
+		if !resp.GetOk() {
+			return fmt.Errorf("sandboxd refused the write (%d bytes at offset %d)", end-offset, offset)
+		}
+		offset = end
 	}
 	return nil
 }
@@ -470,7 +509,11 @@ func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1
 	}
 	env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env")
 	if merged := effectiveEnv(env, build.Spec.Steps); merged != nil {
-		_ = unstructured.SetNestedField(tpl.Object, merged, "spec", "env")
+		// SetNestedStringMap, not SetNestedField: the field is a
+		// map[string]string, which SetNestedField's JSON deep-copy cannot
+		// carry (it panics on the non-JSON value, killing the leader's
+		// build goroutine).
+		_ = unstructured.SetNestedStringMap(tpl.Object, merged, "spec", "env")
 	}
 	if wd := finalWorkdir(build.Spec.Steps, "/workspace"); wd != "/workspace" {
 		_ = unstructured.SetNestedField(tpl.Object, wd, "spec", "workdir")
