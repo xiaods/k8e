@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-10-20 | Implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped; honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation) and the replacement addendum below records the one semantic the KIP body did not cover |
+| @xiaods | 2026-10-20 | Partially implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped. Still open: M2 golden-workspace export + seeding, M3 per-session start/ready gating, the build TTL reaper, the build concurrency gate, the tags APIs and an e2e template-build gate. Honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation); the replacement addendum below records the one semantic the KIP body did not cover |
 
 ## Summary
 
