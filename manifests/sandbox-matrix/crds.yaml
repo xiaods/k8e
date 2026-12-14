@@ -223,6 +223,44 @@ spec:
               allowedHosts:
                 type: array
                 items: {type: string}
+              env:
+                type: object
+                additionalProperties: {type: string}
+              workdir: {type: string}
+              user: {type: string}
+              startCmd: {type: string}
+              readyCmd: {type: string}
+              parent: {type: string}
+              tags:
+                type: array
+                items: {type: string}
+              steps:
+                type: array
+                items:
+                  type: object
+                  required: [type]
+                  properties:
+                    type: {type: string}
+                    args:
+                      type: array
+                      items: {type: string}
+                    filesHash: {type: string}
+                    force: {type: boolean}
+          status:
+            type: object
+            properties:
+              phase: {type: string}
+              workspace:
+                type: object
+                properties:
+                  artifactPVC: {type: string}
+                  digest: {type: string}
+                  sizeBytes: {type: integer}
+                  builtFrom: {type: string}
+              lastBuild: {type: string}
+              builtAt: {type: string, format: date-time}
+    subresources:
+      status: {}
     additionalPrinterColumns:
     - name: Runtime
       type: string
@@ -230,3 +268,88 @@ spec:
     - name: Image
       type: string
       jsonPath: .spec.image
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxtemplatebuilds.k8e.sh
+spec:
+  group: k8e.sh
+  names:
+    kind: SandboxTemplateBuild
+    listKind: SandboxTemplateBuildList
+    plural: sandboxtemplatebuilds
+    singular: sandboxtemplatebuild
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            required: [templateRef]
+            properties:
+              templateRef: {type: string}
+              fromImage: {type: string}
+              fromTemplate: {type: string}
+              steps:
+                type: array
+                items:
+                  type: object
+                  required: [type]
+                  properties:
+                    type: {type: string}
+                    args:
+                      type: array
+                      items: {type: string}
+                    filesHash: {type: string}
+                    force: {type: boolean}
+              startCmd: {type: string}
+              readyCmd: {type: string}
+              force: {type: boolean}
+              cpuCount: {type: integer, format: int32}
+              memoryMB: {type: integer, format: int32}
+              minFreeDiskMb: {type: integer, format: int32}
+              tags:
+                type: array
+                items: {type: string}
+              files:
+                type: array
+                items:
+                  type: object
+                  required: [hash]
+                  properties:
+                    hash: {type: string}
+                    source: {type: string}
+                    sizeBytes: {type: integer}
+                    staged: {type: boolean}
+          status:
+            type: object
+            properties:
+              phase: {type: string}
+              buildID: {type: string}
+              sessionID: {type: string}
+              digest: {type: string}
+              error: {type: string}
+              startedAt: {type: string, format: date-time}
+              endedAt: {type: string, format: date-time}
+              logLines: {type: integer}
+    subresources:
+      status: {}
+    additionalPrinterColumns:
+    - name: Template
+      type: string
+      jsonPath: .spec.templateRef
+    - name: Phase
+      type: string
+      jsonPath: .status.phase
+    - name: Error
+      type: string
+      jsonPath: .status.error

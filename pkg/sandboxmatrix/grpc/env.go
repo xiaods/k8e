@@ -280,6 +280,7 @@ func sessionToProtoView(s *sandboxv1.SandboxSession, bgRuns int32) *pb.GetSessio
 		TenantId:       s.Spec.TenantID,
 		BackgroundRuns: bgRuns,
 		AllowedHosts:   s.Spec.AllowedHosts,
+		Template:       s.Spec.TemplateRef,
 	}
 	if s.Status.ExpiresAt != nil {
 		view.ExpiresAt = s.Status.ExpiresAt.Unix()

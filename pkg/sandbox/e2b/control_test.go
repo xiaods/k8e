@@ -917,3 +917,188 @@ func TestEnvdAutoResumePaused(t *testing.T) {
 		t.Fatal("registry should no longer mark paused after auto-resume")
 	}
 }
+
+// TestControlCreateTemplateReplacement tables the KIP-31 replacement
+// addendum: the same metadata.name with the same template (compared
+// normalized, alias spelling and tag-insensitive) is the idempotent
+// reacquire; a different template destroys the old sandbox and recreates
+// under the new one.
+func TestControlCreateTemplateReplacement(t *testing.T) {
+	cases := []struct {
+		name         string
+		first        string
+		second       string
+		wantReplaces bool
+	}{
+		{"same template is idempotent", "my-template", "my-template", false},
+		{"alias spelling is the same template", "my-template", "my_template", false},
+		{"tag does not change the template", "my-template", "my-template:v1", false},
+		{"different template replaces", "my-template", "other-template", true},
+		{"adding a template replaces", "", "my-template", true},
+		{"dropping a template replaces", "my-template", "", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gw := newFakeGateway()
+			gw.templates["my-template"] = true
+			gw.templates["other-template"] = true
+			_, ts := testServer(t, gw)
+
+			first := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
+			if tc.first != "" {
+				first["templateID"] = tc.first
+			}
+			r1 := controlReq(t, ts, "POST", "/sandboxes", first)
+			if r1.StatusCode != 201 {
+				t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+			}
+
+			second := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
+			if tc.second != "" {
+				second["templateID"] = tc.second
+			}
+			r2 := controlReq(t, ts, "POST", "/sandboxes", second)
+			if r2.StatusCode != 201 {
+				t.Fatalf("second create: %d %s", r2.StatusCode, readBody(t, r2))
+			}
+
+			wantCreates, wantDestroys := 1, 0
+			if tc.wantReplaces {
+				wantCreates, wantDestroys = 2, 1
+			}
+			if len(gw.created) != wantCreates {
+				t.Fatalf("CreateSession calls = %d, want %d", len(gw.created), wantCreates)
+			}
+			if len(gw.destroyed) != wantDestroys {
+				t.Fatalf("DestroySession calls = %d, want %d", len(gw.destroyed), wantDestroys)
+			}
+			if tc.wantReplaces && gw.created[1].GetTemplate() != tc.second {
+				t.Fatalf("replacement create template = %q, want %q", gw.created[1].GetTemplate(), tc.second)
+			}
+		})
+	}
+}
+
+// TestTemplateChanged unit-tables the comparison itself.
+func TestTemplateChanged(t *testing.T) {
+	cases := []struct {
+		current, requested string
+		want               bool
+	}{
+		{"my-template", "my-template", false},
+		{"my-template", "my_template", false},
+		{"my-template", "my-template:v2", false},
+		{"my-template", "other-template", true},
+		{"my-template", "", true},
+		{"", "my-template", true},
+		{"", "", false},
+	}
+	for _, tc := range cases {
+		if got := templateChanged(tc.current, tc.requested); got != tc.want {
+			t.Fatalf("templateChanged(%q, %q) = %v, want %v", tc.current, tc.requested, got, tc.want)
+		}
+	}
+}
+
+// TestControlCreateReplacementValidatesTemplateFirst pins the
+// create-then-destroy ordering of the KIP-31 replacement addendum: a typo'd
+// replacement templateID 404s and the live sandbox under that name survives —
+// the original is only destroyed after the replacement was created.
+func TestControlCreateReplacementValidatesTemplateFirst(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	_, ts := testServer(t, gw)
+
+	r1 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+
+	bad := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "ghost-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if bad.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown replacement template should 404, got %d: %s", bad.StatusCode, readBody(t, bad))
+	}
+	if len(gw.created) != 1 {
+		t.Fatalf("a failed replacement must not create, got %d creates", len(gw.created))
+	}
+	if len(gw.destroyed) != 0 {
+		t.Fatalf("a failed replacement must not destroy, got %d destroys", len(gw.destroyed))
+	}
+
+	// The original sandbox is still live under its name and reacquires.
+	again := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if again.StatusCode != 201 {
+		t.Fatalf("reacquire after failed replacement: %d %s", again.StatusCode, readBody(t, again))
+	}
+	var second map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, again)), &second)
+	if first["sandboxID"] != second["sandboxID"] {
+		t.Fatalf("original sandbox must survive a failed replacement: %v vs %v", first["sandboxID"], second["sandboxID"])
+	}
+}
+
+// TestControlCreateReplacementFreshID pins the other half of the
+// create-then-destroy replacement: the replacement is a NEW sandbox (fresh
+// sandbox ID, E2B semantics) and the metadata.name index points at it, so the
+// next create under the same name reacquires the replacement.
+func TestControlCreateReplacementFreshID(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	gw.templates["other-template"] = true
+	_, ts := testServer(t, gw)
+
+	r1 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+
+	r2 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "other-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r2.StatusCode != 201 {
+		t.Fatalf("replacement create: %d %s", r2.StatusCode, readBody(t, r2))
+	}
+	var replaced map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r2)), &replaced)
+	if replaced["sandboxID"] == first["sandboxID"] {
+		t.Fatalf("a replaced sandbox must get a fresh ID, got %v again", replaced["sandboxID"])
+	}
+	if len(gw.created) != 2 || len(gw.destroyed) != 1 {
+		t.Fatalf("creates=%d destroys=%d, want 2/1", len(gw.created), len(gw.destroyed))
+	}
+
+	// The name index points at the replacement: the next create under the
+	// same name reacquires it.
+	r3 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "other-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r3.StatusCode != 201 {
+		t.Fatalf("reacquire replacement: %d %s", r3.StatusCode, readBody(t, r3))
+	}
+	var third map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r3)), &third)
+	if third["sandboxID"] != replaced["sandboxID"] {
+		t.Fatalf("name index must point at the replacement: %v vs %v", third["sandboxID"], replaced["sandboxID"])
+	}
+	if len(gw.created) != 2 {
+		t.Fatalf("reacquire must not create again, got %d creates", len(gw.created))
+	}
+}

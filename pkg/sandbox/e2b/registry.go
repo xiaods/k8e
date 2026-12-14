@@ -22,6 +22,10 @@ type registryEntry struct {
 	metadata     map[string]string
 	runtimeName  string
 	pausedByUser bool
+	// templateRef is the KIP-31 template reference the sandbox was created
+	// from ("my-template:v1"), reported back in the views' templateID field.
+	// Empty for runtime-class sandboxes.
+	templateRef string
 }
 
 // sandboxRegistry is the in-memory E2B bookkeeping. In-memory is honest and

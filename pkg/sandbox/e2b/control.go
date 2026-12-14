@@ -66,11 +66,74 @@ func resolveRuntimeClass(runtimes map[string]struct{}, templateID string) (runti
 	return "", true
 }
 
+// createPlan is the pending create handleCreate resolved before touching the
+// session that may already live under the same metadata.name: the gateway
+// request, the view inputs and the deadline bookkeeping. Both the plain
+// create and a template replacement (KIP-31 §4a addendum) finish through the
+// same create-and-bookkeep path.
+type createPlan struct {
+	req          *pb.CreateSessionRequest
+	runtimeClass string
+	templateRef  string
+	onDeadline   string
+	metadata     map[string]string
+	deadlineAt   time.Time // zero = never times out
+}
+
+// finishCreate creates the session under sessionID and answers 201 with the
+// create view. Returns false when the gateway create failed — the error is
+// already written. Used by the plain create path; the replacement path calls
+// the two halves separately (create before the old sandbox is destroyed,
+// bookkeeping after its registry entry is gone).
+func (s *Server) finishCreate(w http.ResponseWriter, r *http.Request, plan *createPlan, sessionID string) bool {
+	if !s.createSessionOnly(w, r, plan, sessionID) {
+		return false
+	}
+	s.bookkeepCreate(w, r, plan, sessionID)
+	return true
+}
+
+// createSessionOnly performs the gateway create (which is where the template
+// reference resolves — a bad one fails here, before anything is destroyed).
+func (s *Server) createSessionOnly(w http.ResponseWriter, r *http.Request, plan *createPlan, sessionID string) bool {
+	plan.req.SessionId = sessionID
+	if _, err := s.gw.CreateSession(r.Context(), plan.req); err != nil {
+		s.writeControlError(w, gwErrorToE2B(err, "create sandbox failed"))
+		return false
+	}
+	return true
+}
+
+// bookkeepCreate records the created session's E2B bookkeeping (the
+// metadata.name index included) and writes the 201 create view.
+func (s *Server) bookkeepCreate(w http.ResponseWriter, r *http.Request, plan *createPlan, sessionID string) {
+	entry := &registryEntry{
+		sandboxID:   sessionID,
+		onDeadline:  plan.onDeadline,
+		createdAt:   time.Now(),
+		metadata:    plan.metadata,
+		runtimeName: plan.runtimeClass,
+		templateRef: plan.templateRef,
+	}
+	if !plan.deadlineAt.IsZero() {
+		entry.deadlineAt = plan.deadlineAt
+	}
+	s.registry.put(entry)
+	sess := &pb.GetSessionResponse{SessionId: sessionID, RuntimeClass: plan.runtimeClass}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
+}
+
 // reacquireByKey serves the Dormice idempotent-create extension: a live
 // sandbox under the same metadata.name key is reused (deadline extended like
 // a connect). A protocol-dead one is destroyed so the caller builds fresh
-// under the same key. Returns true when the response was fully written.
-func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key string, timeoutSeconds int) bool {
+// under the same key. A live sandbox whose resolved template differs from
+// the one the caller now asks for is replaced (KIP-31 replacement addendum):
+// created fresh under a new sandbox ID FIRST — so a bad template 404s with
+// the original sandbox intact — and the old one destroyed only after the
+// create succeeded. Returns true when the response was fully written.
+func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key, templateRef string, timeoutSeconds int, plan *createPlan) bool {
 	if key == "" {
 		return false
 	}
@@ -87,6 +150,24 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key stri
 			return true
 		}
 		if sessionState(sess.Phase) == stateRunning {
+			// Template change = replace; same template = idempotent reacquire.
+			if templateChanged(sess.GetTemplate(), templateRef) {
+				// Create-then-destroy: the replacement is created under a
+				// fresh sandbox ID before the live one is touched (a replaced
+				// sandbox is a new sandbox, E2B semantics). The gateway create
+				// is where the template resolves, so a bad template 404s here
+				// with the original sandbox intact. The registry del precedes
+				// the new bookkeeping: del frees the name index the put then
+				// re-points at the fresh ID.
+				freshID := "e2b-" + randomID()
+				if !s.createSessionOnly(w, r, plan, freshID) {
+					return true // create failed; the original sandbox is untouched
+				}
+				_, _ = s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: id})
+				s.registry.del(id)
+				s.bookkeepCreate(w, r, plan, freshID)
+				return true
+			}
 			s.registry.extendDeadline(id, timeoutSeconds)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusCreated)
@@ -99,6 +180,16 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key stri
 	_, _ = s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: id})
 	s.registry.del(id)
 	return false
+}
+
+// templateChanged reports whether a live session's resolved template differs
+// from the one the caller now asks for (KIP-31 replacement addendum). Both
+// sides are normalized like the gateway resolver (trim, lowercase, `_` →
+// `-`, tag stripped): "my_template" and "my-template:v1" name the same
+// template as "my-template". A tag-only change is not detected — the session
+// records the resolved template name, not the tag.
+func templateChanged(current, requested string) bool {
+	return normalizeTemplateID(current) != normalizeTemplateID(requested)
 }
 
 // handleCreate implements POST /e2b/api/sandboxes.
@@ -116,60 +207,54 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 	meta := sanitizeMetadata(body.Metadata)
 	requestedKey := meta["name"]
 
-	// templateID resolution: a known runtime class wins; 'base' and absence
-	// mean the default runtime; anything else is 404 — the SDK default is the
-	// literal string 'base'.
-	runtimeClass, ok := resolveRuntimeClass(s.runtimes, body.TemplateID)
-	if !ok {
-		s.writeControlError(w, apiError(404, "template '"+body.TemplateID+"' not found"))
-		return
-	}
-
-	// The Dormice extension: metadata.name makes create idempotent — same
-	// key, same sandbox (an acquire in E2B clothes).
-	if s.reacquireByKey(w, r, requestedKey, timeoutSeconds) {
-		return
+	// templateID resolution: a reserved runtime-class alias ('gvisor' /
+	// 'kata' / 'firecracker', or 'base' / empty = the default) resolves here
+	// exactly as before. Anything else is a template reference: KIP-31 M0
+	// forwards it unchanged and the gateway resolves it against the
+	// SandboxTemplate CRD — unknown names still 404 with the same dialect,
+	// from the gateway's NotFound.
+	runtimeClass, isAlias := resolveRuntimeClass(s.runtimes, body.TemplateID)
+	templateRef := ""
+	if !isAlias {
+		templateRef = body.TemplateID
 	}
 
 	sessionID := requestedKey
 	if sessionID == "" {
 		sessionID = "e2b-" + randomID()
 	}
-	resp, err := s.gw.CreateSession(r.Context(), &pb.CreateSessionRequest{
-		SessionId:    sessionID,
-		TenantId:     tenantFromContext(r.Context()),
-		RuntimeClass: runtimeClass,
-		Env:          normalizeEnvVars(body.EnvVars),
-	})
-	if err != nil {
-		s.writeControlError(w, gwErrorToE2B(err, "create sandbox failed"))
-		return
+	createReq := &pb.CreateSessionRequest{
+		SessionId: sessionID,
+		TenantId:  tenantFromContext(r.Context()),
+		Env:       normalizeEnvVars(body.EnvVars),
 	}
-
+	if isAlias {
+		createReq.RuntimeClass = runtimeClass
+	} else {
+		createReq.Template = templateRef
+	}
 	onDeadline := "kill"
 	if body.AutoPause {
 		onDeadline = "pause"
 	}
-	entry := &registryEntry{
-		sandboxID:   sessionID,
-		onDeadline:  onDeadline,
-		createdAt:   time.Now(),
-		metadata:    meta,
-		runtimeName: runtimeClass,
+	plan := &createPlan{
+		req:          createReq,
+		runtimeClass: runtimeClass,
+		templateRef:  templateRef,
+		onDeadline:   onDeadline,
+		metadata:     meta,
 	}
 	if !neverTimeout {
-		entry.deadlineAt = time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
+		plan.deadlineAt = time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
 	}
-	s.registry.put(entry)
 
-	sess := &pb.GetSessionResponse{
-		SessionId:    sessionID,
-		RuntimeClass: runtimeClass,
+	// The Dormice extension: metadata.name makes create idempotent — same
+	// key, same sandbox (an acquire in E2B clothes) — unless the template
+	// changed, which replaces the sandbox (KIP-31 replacement addendum).
+	if s.reacquireByKey(w, r, requestedKey, templateRef, timeoutSeconds, plan) {
+		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(s.sessionView(r, sess))
-	_ = resp
+	s.finishCreate(w, r, plan, sessionID)
 }
 
 // handleConnect implements POST /e2b/api/sandboxes/:id/connect.

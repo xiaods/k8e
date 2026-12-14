@@ -165,6 +165,12 @@ type Orchestrator struct {
 	// fqdnEgressEnabled enables Cilium toFQDNs egress rules for sessions with
 	// allowedHosts (requires the Cilium DNS proxy; see KIP-16 M10 / #510).
 	fqdnEgressEnabled bool
+
+	// defaultImage is the image cold-started session pods run. KIP-31 P0
+	// unifies it with the warm-pool path: both honor --sandbox-default-image
+	// (threaded from SandboxConfig.DefaultImage), and a resolved template
+	// image (M0) overrides it per session.
+	defaultImage string
 }
 
 func NewOrchestrator(k8s kubernetes.Interface, dyn dynamic.Interface, namespace string) *Orchestrator {
@@ -180,7 +186,21 @@ func NewOrchestrator(k8s kubernetes.Interface, dyn dynamic.Interface, namespace 
 		exposed:            make(map[string][]*ExposedEntry),
 		warmPodHealthCheck: defaultWarmPodHealthCheck,
 		maxBackgroundRuns:  defaultMaxBackgroundRuns,
+		defaultImage:       sandboxImage,
 	}
+}
+
+// SetDefaultImage overrides the image cold-started session pods run
+// (--sandbox-default-image). The warm pool reads the same setting through
+// SandboxConfig.DefaultImage, so both pod paths resolve images the same way
+// (KIP-31 P0).
+func (o *Orchestrator) SetDefaultImage(image string) {
+	if image == "" {
+		return
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.defaultImage = image
 }
 
 // defaultWarmPodHealthCheck reports whether a warm pod's sandboxd is actually
@@ -493,6 +513,78 @@ func (o *Orchestrator) getMatrixConfig(ctx context.Context) (allowedHosts []stri
 	return raw, ttl, cpu, memory
 }
 
+// resolveCreateTenant resolves the tenant a session create runs under: the
+// request's tenant, the shared default when empty, and the caller's bound
+// tenant when the API key carries one. An explicit tenant that differs from
+// the bound one is rejected rather than silently rewritten, so the caller
+// notices the mismatch instead of filing the session under a tenant it
+// cannot see; an omitted tenant defaults to the bound one.
+func resolveCreateTenant(ctx context.Context, req *pb.CreateSessionRequest) (string, error) {
+	tenantID := req.TenantId
+	if tenantID == "" {
+		tenantID = defaultTenantID
+	}
+	if bound, ok := callerTenantFromContext(ctx); ok {
+		if req.TenantId != "" && req.TenantId != bound {
+			return "", status.Errorf(codes.PermissionDenied,
+				"API key is bound to tenant %q; requested tenant %q", bound, req.TenantId)
+		}
+		tenantID = bound
+	}
+	return tenantID, nil
+}
+
+// sessionParams carries the effective create parameters
+// createSessionWithTTL assembles from the request, the SandboxMatrix
+// defaults and — KIP-31 M0 — a resolved template. One struct so the template
+// application can be extracted behind the complexity gate without a
+// seven-value return.
+type sessionParams struct {
+	runtimeClass string
+	image        string
+	cpu          string
+	memory       string
+	allowedHosts []string
+	env          map[string]string
+	templateName string
+}
+
+// applyTemplate resolves the request's template reference and pins the
+// template's overrides onto the params (KIP-31 M0): runtime class, image,
+// resource limits, the egress allowlist fallback (an explicit request
+// allowlist wins) and the baked env (caller env wins per key). A
+// runtime-class alias or an absent reference pins nothing.
+func (o *Orchestrator) applyTemplate(ctx context.Context, req *pb.CreateSessionRequest, tenantID string, p *sessionParams) error {
+	if req.GetTemplate() == "" && req.GetTemplateTag() == "" {
+		return nil
+	}
+	tpl, err := o.resolveTemplate(ctx, req.GetTemplate(), req.GetTemplateTag(), tenantID)
+	if err != nil {
+		return err
+	}
+	if tpl == nil {
+		return nil
+	}
+	p.templateName = tpl.Name
+	if tpl.RuntimeClass != "" {
+		p.runtimeClass = tpl.RuntimeClass
+	}
+	if tpl.Image != "" {
+		p.image = tpl.Image
+	}
+	if tpl.CPU != "" {
+		p.cpu = tpl.CPU
+	}
+	if tpl.Memory != "" {
+		p.memory = tpl.Memory
+	}
+	if len(tpl.AllowedHosts) > 0 && len(p.allowedHosts) == 0 {
+		p.allowedHosts = tpl.AllowedHosts
+	}
+	p.env = mergeTemplateEnv(tpl.Env, req.Env)
+	return nil
+}
+
 func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateSessionRequest, ttl int, matrixDefaultHosts []string, matrixCPU, matrixMemory string) (*sandboxv1.SandboxSession, error) {
 	if err := validateSessionEnv(req.Env); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "env: %v", err)
@@ -505,13 +597,18 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	if runtimeClass == "" {
 		runtimeClass = "gvisor"
 	}
+	// KIP-31 P0: cold-started pods run the configured default image (the same
+	// one the warm pool boots); a resolved template image overrides it (M0).
+	image := o.defaultImage
+	if image == "" {
+		image = sandboxImage
+	}
 
 	now := time.Now()
-	// Use request allowed_hosts; fall back to SandboxMatrix.spec.defaultAllowedHosts.
+	// Request allowed_hosts; the template's allowlist and the
+	// SandboxMatrix.spec.defaultAllowedHosts fill in that order (most
+	// specific first) below, once the template is resolved.
 	allowedHosts := req.AllowedHosts
-	if len(allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
-		allowedHosts = matrixDefaultHosts
-	}
 	if err := validateSecretRefs(req.SecretRefs); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "secret_refs: %v", err)
 	}
@@ -521,20 +618,29 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// (allowed hosts, sub-agent boundaries, listing) is tenant-based; storage
 	// no longer is: every session is PVC-backed now, because a warm claim
 	// carries its own pre-provisioned workspace claim.
-	tenantID := req.TenantId
-	if tenantID == "" {
-		tenantID = defaultTenantID
+	tenantID, terr := resolveCreateTenant(ctx, req)
+	if terr != nil {
+		return nil, terr
 	}
-	// A tenant-bound caller can only create sessions in its own tenant. An
-	// explicit, different tenant is rejected (rather than silently rewritten)
-	// so the caller notices the mismatch instead of filing the session under a
-	// tenant it cannot see. An omitted tenant defaults to the bound one.
-	if bound, ok := callerTenantFromContext(ctx); ok {
-		if req.TenantId != "" && req.TenantId != bound {
-			return nil, status.Errorf(codes.PermissionDenied,
-				"API key is bound to tenant %q; requested tenant %q", bound, req.TenantId)
-		}
-		tenantID = bound
+
+	// KIP-31 M0: resolve the template reference server-side, in the gateway,
+	// so the e2b layer and the native gRPC surface resolve identically (the
+	// SandboxTemplate CRD is the single source of truth). A resolved template
+	// pins the image, runtime class and resources, bakes its env into the
+	// session (caller env wins per key) and fills the egress allowlist.
+	params := &sessionParams{
+		runtimeClass: runtimeClass,
+		image:        image,
+		cpu:          matrixCPU,
+		memory:       matrixMemory,
+		allowedHosts: allowedHosts,
+		env:          req.Env,
+	}
+	if err := o.applyTemplate(ctx, req, tenantID, params); err != nil {
+		return nil, err
+	}
+	if len(params.allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
+		params.allowedHosts = matrixDefaultHosts
 	}
 
 	session := &sandboxv1.SandboxSession{
@@ -542,11 +648,12 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 		ObjectMeta: metav1.ObjectMeta{Name: sessionID, Namespace: o.namespace},
 		Spec: sandboxv1.SandboxSessionSpec{
 			TenantID:     tenantID,
-			AllowedHosts: allowedHosts,
-			RuntimeClass: runtimeClass,
+			AllowedHosts: params.allowedHosts,
+			RuntimeClass: params.runtimeClass,
 			Depth:        0,
-			Env:          req.Env,
+			Env:          params.env,
 			SecretRefs:   pbSecretRefsToAPI(req.SecretRefs),
+			TemplateRef:  params.templateName,
 		},
 	}
 	// Use the CREATED object (with its assigned resourceVersion) for the
@@ -568,7 +675,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// dedicated session PVC attached. A running pod's volumes are fixed at boot,
 	// so persistency cannot be added after the fact — the pool exists to make it
 	// cheap.
-	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, matrixCPU, matrixMemory)
+	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, params.runtimeClass, "" /* claim-or-provision */, params.cpu, params.memory, params.image)
 	if err != nil {
 		// A failed claim leaves two objects behind: the session CRD created
 		// above, and (on the cold path) the workspace PVC that
@@ -1288,7 +1395,7 @@ func (o *Orchestrator) updateSessionStatus(ctx context.Context, session *sandbox
 	}
 }
 
-func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeClass, pvcName, cpu, memory string) (*corev1.Pod, string, error) {
+func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeClass, pvcName, cpu, memory, image string) (*corev1.Pod, string, error) {
 	start := time.Now()
 	// A caller that already owns a PVC (resume) must cold-start with it
 	// attached: warm pods boot with their own pre-provisioned claim and a
@@ -1360,7 +1467,7 @@ func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeC
 			},
 			Annotations: GvisorAnnotations(runtimeClass),
 		},
-		Spec: sandboxPodSpec(runtimeClass, pvcName, cpu, memory),
+		Spec: sandboxPodSpec(runtimeClass, pvcName, cpu, memory, image),
 	}
 	created, cerr := o.k8s.CoreV1().Pods(o.namespace).Create(ctx, pod, metav1.CreateOptions{})
 	if cerr == nil {
@@ -1369,8 +1476,11 @@ func (o *Orchestrator) claimOrCreatePod(ctx context.Context, sessionID, runtimeC
 	return created, pvcName, cerr
 }
 
-func sandboxPodSpec(runtimeClass, pvcName, cpu, memory string) corev1.PodSpec {
-	return SandboxPodSpec(runtimeClass, pvcName, cpu, memory, sandboxImage)
+func sandboxPodSpec(runtimeClass, pvcName, cpu, memory, image string) corev1.PodSpec {
+	if image == "" {
+		image = sandboxImage
+	}
+	return SandboxPodSpec(runtimeClass, pvcName, cpu, memory, image)
 }
 
 // SandboxPodSpec builds a PodSpec for a sandbox session. Exported for use by the controller.
@@ -1557,7 +1667,7 @@ func (o *Orchestrator) ResumeSession(ctx context.Context, sessionID string) (*co
 	// filesystem survives, in-memory state does not).
 	matrixCPU, matrixMemory := o.matrixResourceDefaults(ctx)
 	pod, _, perr := o.claimOrCreatePod(ctx, sessionID, session.Spec.RuntimeClass,
-		session.Status.WorkspacePVC, matrixCPU, matrixMemory)
+		session.Status.WorkspacePVC, matrixCPU, matrixMemory, o.defaultImage)
 	if perr != nil {
 		return nil, status.Errorf(codes.Internal, "resume: create pod: %v", perr)
 	}

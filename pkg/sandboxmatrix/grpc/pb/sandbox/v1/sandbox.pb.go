@@ -153,8 +153,14 @@ type CreateSessionRequest struct {
 	RuntimeClass string                 `protobuf:"bytes,4,opt,name=runtime_class,json=runtimeClass,proto3" json:"runtime_class,omitempty"`
 	// Non-sensitive environment variables persisted on the SandboxSession and
 	// applied at exec time so warm-pool pods stay reusable (KIP-12 Part B / #483).
-	Env           map[string]string `protobuf:"bytes,5,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	SecretRefs    []*SecretRef      `protobuf:"bytes,6,rep,name=secret_refs,json=secretRefs,proto3" json:"secret_refs,omitempty"`
+	Env        map[string]string `protobuf:"bytes,5,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	SecretRefs []*SecretRef      `protobuf:"bytes,6,rep,name=secret_refs,json=secretRefs,proto3" json:"secret_refs,omitempty"`
+	// KIP-31 M0: the template reference ("my-template", "my-template:v1" when
+	// template_tag is empty) resolved server-side by the gateway against the
+	// SandboxTemplate CRD. Reserved runtime-class aliases (gvisor / kata /
+	// firecracker / base) stay on runtime_class.
+	Template      string `protobuf:"bytes,7,opt,name=template,proto3" json:"template,omitempty"`
+	TemplateTag   string `protobuf:"bytes,8,opt,name=template_tag,json=templateTag,proto3" json:"template_tag,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -229,6 +235,20 @@ func (x *CreateSessionRequest) GetSecretRefs() []*SecretRef {
 		return x.SecretRefs
 	}
 	return nil
+}
+
+func (x *CreateSessionRequest) GetTemplate() string {
+	if x != nil {
+		return x.Template
+	}
+	return ""
+}
+
+func (x *CreateSessionRequest) GetTemplateTag() string {
+	if x != nil {
+		return x.TemplateTag
+	}
+	return ""
 }
 
 type CreateSessionResponse struct {
@@ -339,8 +359,13 @@ type GetSessionResponse struct {
 	SecretEnvVars  []string               `protobuf:"bytes,8,rep,name=secret_env_vars,json=secretEnvVars,proto3" json:"secret_env_vars,omitempty"`   // env_var names from secret_refs only
 	BackgroundRuns int32                  `protobuf:"varint,9,opt,name=background_runs,json=backgroundRuns,proto3" json:"background_runs,omitempty"` // active entries known to gateway registry
 	AllowedHosts   []string               `protobuf:"bytes,10,rep,name=allowed_hosts,json=allowedHosts,proto3" json:"allowed_hosts,omitempty"`       // current egress allowlist (KIP-24)
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// KIP-31: the resolved template reference the session was created from
+	// (the SandboxTemplate CRD object name; empty for runtime-class aliases
+	// and template-less sessions). Reporting only — resolution happened at
+	// create time.
+	Template      string `protobuf:"bytes,11,opt,name=template,proto3" json:"template,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *GetSessionResponse) Reset() {
@@ -441,6 +466,13 @@ func (x *GetSessionResponse) GetAllowedHosts() []string {
 		return x.AllowedHosts
 	}
 	return nil
+}
+
+func (x *GetSessionResponse) GetTemplate() string {
+	if x != nil {
+		return x.Template
+	}
+	return ""
 }
 
 type ListSessionsRequest struct {
@@ -4134,7 +4166,7 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\vsecret_name\x18\x01 \x01(\tR\n" +
 	"secretName\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x17\n" +
-	"\aenv_var\x18\x03 \x01(\tR\x06envVar\"\xc9\x02\n" +
+	"\aenv_var\x18\x03 \x01(\tR\x06envVar\"\x88\x03\n" +
 	"\x14CreateSessionRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x1b\n" +
@@ -4143,7 +4175,9 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\rruntime_class\x18\x04 \x01(\tR\fruntimeClass\x12;\n" +
 	"\x03env\x18\x05 \x03(\v2).sandbox.v1.CreateSessionRequest.EnvEntryR\x03env\x126\n" +
 	"\vsecret_refs\x18\x06 \x03(\v2\x15.sandbox.v1.SecretRefR\n" +
-	"secretRefs\x1a6\n" +
+	"secretRefs\x12\x1a\n" +
+	"\btemplate\x18\a \x01(\tR\btemplate\x12!\n" +
+	"\ftemplate_tag\x18\b \x01(\tR\vtemplateTag\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"M\n" +
@@ -4153,7 +4187,7 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\x06pod_ip\x18\x02 \x01(\tR\x05podIp\"2\n" +
 	"\x11GetSessionRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"\xd2\x02\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\"\xee\x02\n" +
 	"\x12GetSessionResponse\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x14\n" +
@@ -4167,7 +4201,8 @@ const file_proto_sandbox_v1_sandbox_proto_rawDesc = "" +
 	"\x0fsecret_env_vars\x18\b \x03(\tR\rsecretEnvVars\x12'\n" +
 	"\x0fbackground_runs\x18\t \x01(\x05R\x0ebackgroundRuns\x12#\n" +
 	"\rallowed_hosts\x18\n" +
-	" \x03(\tR\fallowedHosts\"+\n" +
+	" \x03(\tR\fallowedHosts\x12\x1a\n" +
+	"\btemplate\x18\v \x01(\tR\btemplate\"+\n" +
 	"\x13ListSessionsRequest\x12\x14\n" +
 	"\x05phase\x18\x01 \x01(\tR\x05phase\"R\n" +
 	"\x14ListSessionsResponse\x12:\n" +
