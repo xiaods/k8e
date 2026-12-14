@@ -184,6 +184,11 @@ func (s *memBuildStore) BuildLogs(_ context.Context, buildID string, offset int)
 func (s *memBuildStore) CreateOrUpdateTemplate(_ context.Context, tpl *sandboxv1.SandboxTemplate) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if existing, ok := s.tpl[tpl.Name]; ok {
+		if existingOwner, newOwner := tenantLabelOf(existing.Labels), tenantLabelOf(tpl.Labels); existingOwner != newOwner {
+			return fmt.Errorf("template %q is owned by tenant %q; caller is tenant %q", tpl.Name, existingOwner, newOwner)
+		}
+	}
 	s.tpl[tpl.Name] = tpl.DeepCopy()
 	return nil
 }
@@ -323,6 +328,14 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 		_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
 		return err
 	}
+	// Tenant ownership: an existing template belongs to its tenant label,
+	// and a caller from another tenant must not be able to overwrite it by
+	// rebuilding under the same normalized name. An unlabelled template
+	// belongs to the default tenant; an unbound caller is the default
+	// tenant (the legacy shared-credential behaviour).
+	if existingOwner, newOwner := templateTenantOf(existing), tenantLabelOf(tpl.GetLabels()); existingOwner != newOwner {
+		return fmt.Errorf("template %q is owned by tenant %q; caller is tenant %q", tpl.Name, existingOwner, newOwner)
+	}
 	// Merge onto the existing object so labels/annotations the apiserver
 	// manages (or other writers set) survive.
 	u.SetAnnotations(mergeStringMaps(existing.GetAnnotations(), u.GetAnnotations()))
@@ -338,6 +351,19 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 	updated.Object["status"] = u.Object["status"]
 	_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
+}
+
+// tenantLabelOf reads the tenant a label map scopes to; an unlabelled
+// record belongs to the default tenant (mirrors the registry's
+// templateTenantOf for typed objects).
+func tenantLabelOf(labels map[string]string) string {
+	if labels == nil {
+		return "default"
+	}
+	if t := strings.TrimSpace(labels[sandboxv1.TemplateTenantLabel]); t != "" {
+		return t
+	}
+	return "default"
 }
 
 // mergeStringMaps merges overrides over existing; existing keys not named
