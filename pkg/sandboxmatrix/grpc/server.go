@@ -521,6 +521,14 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	}
 	session, err := s.orch.CreateSession(ctx, req)
 	if err != nil {
+		// The orchestrator classifies its failures (NotFound for an unknown
+		// template, InvalidArgument, PermissionDenied, ...). Pass those
+		// through — the e2b layer maps them onto the wire dialect the SDK
+		// expects (a resolver NotFound must surface as HTTP 404, not 500) —
+		// and wrap only unclassified errors as Internal.
+		if status.Code(err) != codes.Unknown {
+			return nil, err
+		}
 		return nil, status.Errorf(codes.Internal, "create session: %v", err)
 	}
 	return &pb.CreateSessionResponse{SessionId: session.Name, PodIp: session.Status.PodIP}, nil

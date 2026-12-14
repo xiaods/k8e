@@ -1005,6 +1005,9 @@ func assertReplacementCounts(t *testing.T, gw *fakeGateway, templateID string, r
 
 // TestTemplateChanged unit-tables the comparison itself.
 func TestTemplateChanged(t *testing.T) {
+	// A nil registry exercises the textual fallback (trim, lowercase,
+	// `_` → `-`, tag stripped).
+	s := &Server{}
 	cases := []struct {
 		current, requested string
 		want               bool
@@ -1018,7 +1021,7 @@ func TestTemplateChanged(t *testing.T) {
 		{"", "", false},
 	}
 	for _, tc := range cases {
-		if got := templateChanged(tc.current, tc.requested); got != tc.want {
+		if got := s.templateChanged(nil, tc.current, tc.requested); got != tc.want {
 			t.Fatalf("templateChanged(%q, %q) = %v, want %v", tc.current, tc.requested, got, tc.want)
 		}
 	}
@@ -1124,5 +1127,53 @@ func TestControlCreateReplacementFreshID(t *testing.T) {
 	}
 	if len(gw.created) != 2 {
 		t.Fatalf("reacquire must not create again, got %d creates", len(gw.created))
+	}
+}
+
+// TestControlCreateTemplateReplacementAliasReacquire pins the alias-aware
+// replacement comparison: a session created through an e2b-alias spelling
+// that does not normalize to the CRD name it points at ("my_tpl" → the
+// template CRD "my-template") reacquires — not destroys — when the same
+// alias spelling comes back. Without canonicalizing both sides through the
+// registry, the recorded CRD name and the raw alias reference compare
+// unequal and every idempotent re-create becomes a replacement.
+func TestControlCreateTemplateReplacementAliasReacquire(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templateAliases = map[string]string{"my_tpl": "my-template"}
+	reg := &fakeTemplateRegistry{byAlias: map[string]TemplateInfo{
+		// The real registry matches the CRD name and the alias annotation
+		// alike, and the registry view carries the alias spelling: both
+		// spellings resolve to the same template.
+		"my_tpl":      {Name: "my_tpl"},
+		"my-template": {Name: "my_tpl"},
+	}}
+	s, ts := testServer(t, gw)
+	s.templates = reg
+
+	body := map[string]any{
+		"templateID": "my_tpl",
+		"metadata":   map[string]string{"name": "agent-alias"},
+	}
+	r1 := controlReq(t, ts, "POST", "/sandboxes", body)
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+	if first["sandboxID"] != "agent-alias" {
+		t.Fatalf("first sandboxID = %v, want agent-alias", first["sandboxID"])
+	}
+
+	r2 := controlReq(t, ts, "POST", "/sandboxes", body)
+	if r2.StatusCode != 201 {
+		t.Fatalf("reacquire: %d %s", r2.StatusCode, readBody(t, r2))
+	}
+	var second map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r2)), &second)
+	if second["sandboxID"] != first["sandboxID"] {
+		t.Fatalf("alias reacquire must reuse the sandbox: %v vs %v", first["sandboxID"], second["sandboxID"])
+	}
+	if len(gw.created) != 1 || len(gw.destroyed) != 0 {
+		t.Fatalf("alias reacquire must not replace: creates=%d destroys=%d", len(gw.created), len(gw.destroyed))
 	}
 }

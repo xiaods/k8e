@@ -151,7 +151,7 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key, tem
 		}
 		if sessionState(sess.Phase) == stateRunning {
 			// Template change = replace; same template = idempotent reacquire.
-			if templateChanged(sess.GetTemplate(), templateRef) {
+			if s.templateChanged(r, sess.GetTemplate(), templateRef) {
 				// Create-then-destroy: the replacement is created under a
 				// fresh sandbox ID before the live one is touched (a replaced
 				// sandbox is a new sandbox, E2B semantics). The gateway create
@@ -184,12 +184,30 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key, tem
 
 // templateChanged reports whether a live session's resolved template differs
 // from the one the caller now asks for (KIP-31 replacement addendum). Both
-// sides are normalized like the gateway resolver (trim, lowercase, `_` →
-// `-`, tag stripped): "my_template" and "my-template:v1" name the same
-// template as "my-template". A tag-only change is not detected — the session
-// records the resolved template name, not the tag.
-func templateChanged(current, requested string) bool {
-	return normalizeTemplateID(current) != normalizeTemplateID(requested)
+// sides are canonicalized through the registry's alias-aware resolution
+// before comparing: the session records the resolved CRD name, while a
+// reference may name the template through an e2b-alias spelling that does
+// not normalize to that name ("my_tpl" → the template CRD "my-template"),
+// where a purely textual comparison would destroy instead of reacquire. A
+// reference the registry cannot resolve — or a nil registry — falls back to
+// the textual normalization (trim, lowercase, `_` → `-`, tag stripped). A
+// tag-only change is not detected — the session records the resolved template
+// name, not the tag.
+func (s *Server) templateChanged(r *http.Request, current, requested string) bool {
+	return s.canonicalTemplateID(r, current) != s.canonicalTemplateID(r, requested)
+}
+
+// canonicalTemplateID resolves one side of the replacement comparison to the
+// template the reference names, in its registry spelling. The tag is stripped
+// first — a tagged reference names the same template as the bare name.
+func (s *Server) canonicalTemplateID(r *http.Request, ref string) string {
+	name, _, _ := strings.Cut(strings.TrimSpace(ref), ":")
+	if s.templates != nil && name != "" {
+		if info, ok, err := s.templates.TemplateByAlias(r.Context(), name, tenantFromContext(r.Context())); err == nil && ok {
+			return normalizeTemplateID(info.Name)
+		}
+	}
+	return normalizeTemplateID(name)
 }
 
 // handleCreate implements POST /e2b/api/sandboxes.

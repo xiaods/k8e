@@ -35,6 +35,11 @@ type fakeGateway struct {
 	// unaffected.
 	templates map[string]bool
 
+	// templateAliases maps alias spellings to the CRD name the gateway
+	// resolver records on the session (KIP-31 §3): an e2b-alias need not
+	// normalize to the CRD name it points at.
+	templateAliases map[string]string
+
 	// createErr, when set, is returned by CreateSession (capacity tests).
 	createErr error
 	// destroyErr, when set, is returned by DestroySession (conflict tests).
@@ -80,9 +85,13 @@ func (f *fakeGateway) CreateSession(ctx context.Context, req *pb.CreateSessionRe
 		return nil, f.createErr
 	}
 	// KIP-31 M0: the gateway resolves the template reference. An unknown one
-	// is NotFound in the shared dialect ("template 'x' not found").
-	if req.GetTemplate() != "" {
-		if _, known := f.templates[req.GetTemplate()]; !known {
+	// is NotFound in the shared dialect ("template 'x' not found"). An alias
+	// spelling resolves to the CRD name the session records.
+	resolvedTemplate := req.GetTemplate()
+	if resolvedTemplate != "" {
+		if crdName, aliased := f.templateAliases[resolvedTemplate]; aliased {
+			resolvedTemplate = crdName
+		} else if _, known := f.templates[resolvedTemplate]; !known {
 			return nil, status.Errorf(codes.NotFound, "template '%s' not found", req.GetTemplate())
 		}
 	}
@@ -96,7 +105,7 @@ func (f *fakeGateway) CreateSession(ctx context.Context, req *pb.CreateSessionRe
 		RuntimeClass: req.RuntimeClass,
 		PodIp:        "10.0.0.1",
 		TenantId:     req.TenantId,
-		Template:     req.GetTemplate(),
+		Template:     resolvedTemplate,
 	}
 	f.created = append(f.created, req)
 	return &pb.CreateSessionResponse{SessionId: id}, nil
