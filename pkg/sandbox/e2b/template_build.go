@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -428,8 +431,23 @@ type artifactStore struct {
 }
 
 func newArtifactStore(dir string) (*artifactStore, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("template artifact dir: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return nil, fmt.Errorf("template artifact dir: %w", err)
+	}
+	// The staging dir holds build payloads every tenant's build sandbox
+	// will read; a world- or group-writable directory lets any local user
+	// swap a payload under a content address (the PUT verifies the hash,
+	// but a swap after verification poisons the build). Only the server's
+	// own owner may write it.
+	if info.Mode().Perm()&(0o022) != 0 {
+		return nil, fmt.Errorf("template artifact dir %s is group- or world-writable (%s); tighten its permissions", dir, info.Mode().Perm())
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Getuid()) {
+		return nil, fmt.Errorf("template artifact dir %s is not owned by the server user", dir)
 	}
 	return &artifactStore{dir: dir}, nil
 }
@@ -447,15 +465,35 @@ func (a *artifactStore) has(hash string) bool {
 }
 
 // put stores the payload under its hash, verifying the content address.
-func (a *artifactStore) put(hash string, data []byte) error {
+// The payload streams from r to a temp file through the SHA-256 hasher —
+// a 512 MiB upload never sits whole in memory — and is published by
+// atomic rename, so a crash never leaves a half-written file at the
+// content address and the hash is judged on the bytes that landed.
+func (a *artifactStore) put(hash string, r io.Reader) error {
 	if !templateFileHashPattern.MatchString(hash) {
 		return fmt.Errorf("file hash %q is not a sha256 hex string", hash)
 	}
-	sum := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(sum[:]), hash) {
-		return fmt.Errorf("content hash mismatch: got sha256 %s, want %s", hex.EncodeToString(sum[:]), hash)
+	tmp, err := os.CreateTemp(a.dir, ".upload-*")
+	if err != nil {
+		return err
 	}
-	return os.WriteFile(a.path(hash), data, 0o644)
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after the successful rename
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, hasher), r); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), hash) {
+		return fmt.Errorf("content hash mismatch: got sha256 %s, want %s", hex.EncodeToString(hasher.Sum(nil)), hash)
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, a.path(hash))
 }
 
 // --- wire shapes ------------------------------------------------------------
@@ -797,14 +835,52 @@ func (s *Server) templateUploadLink(r *http.Request, templateID, hash string) (s
 	expInt, _ := strconv.ParseInt(exp, 10, 64)
 	material := signatureMaterial{path: path, operation: "write", username: "template", expirationUnix: &expInt}
 	sig := fileSignature(mintEnvdToken(s.signingSecret, templateID), material)
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if fp := r.Header.Get("X-Forwarded-Proto"); fp != "" {
-		scheme = fp
-	}
+	// The upload URL is a capability sent over the wire: a remote caller
+	// must get an https origin (the signature in the query would leak over
+	// a plaintext hop). Plain http is only minted for loopback hosts, where
+	// the hop never leaves the machine.
+	scheme := uploadScheme(r.Host, r.TLS != nil, r.Header.Get("X-Forwarded-Proto"))
 	return scheme + "://" + r.Host + path + "?signature=" + url.QueryEscape(sig) + "&signature_expiration=" + exp + "&username=template", nil
+}
+
+// uploadScheme picks the origin scheme for a minted upload URL: https when
+// the request arrived over TLS or a proxy says it was forwarded as https;
+// http only for loopback hosts (or an explicit http X-Forwarded-Proto from
+// a trusted local proxy).
+func uploadScheme(host string, isTLS bool, forwardedProto string) string {
+	if isTLS {
+		return "https"
+	}
+	if forwardedProto != "" {
+		if forwardedProto == "https" {
+			return "https"
+		}
+		if isLoopbackHost(host) {
+			return "http"
+		}
+		// A non-https forward from a non-loopback proxy stays https: the
+		// signature must not traverse a plaintext hop we do not control.
+		return "https"
+	}
+	if isLoopbackHost(host) {
+		return "http"
+	}
+	return "https"
+}
+
+// isLoopbackHost reports whether the request Host is a loopback address or
+// the localhost name.
+func isLoopbackHost(host string) bool {
+	h := host
+	if i := strings.LastIndex(h, ":"); i > strings.LastIndex(h, "]") {
+		h = h[:i] // strip the port, keep IPv6 brackets intact
+	}
+	h = strings.Trim(h, "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // handleTemplateFilePut receives the SDK's gzipped tar PUT. Auth is the URL
@@ -834,16 +910,16 @@ func (s *Server) handleTemplateFilePut(w http.ResponseWriter, r *http.Request) {
 		jsonWriter(w, http.StatusUnauthorized, errorBody(e))
 		return
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxTemplateFileBytes))
-	if err != nil {
-		s.writeControlError(w, apiError(http.StatusBadRequest, "read upload: "+err.Error()))
-		return
-	}
-	if err := s.artifacts.put(hash, data); err != nil {
+	if err := s.artifacts.put(hash, http.MaxBytesReader(w, r.Body, maxTemplateFileBytes)); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			s.writeControlError(w, apiError(http.StatusRequestEntityTooLarge, fmt.Sprintf("upload exceeds the %d-byte cap", maxTemplateFileBytes)))
+			return
+		}
 		s.writeControlError(w, apiError(http.StatusBadRequest, "stage upload: "+err.Error()))
 		return
 	}
-	s.logf("staged template file %s (%d bytes) for template %s", hash, len(data), templateID)
+	s.logf("staged template file %s for template %s", hash, templateID)
 	jsonWriter(w, http.StatusOK, map[string]any{})
 }
 
