@@ -718,6 +718,13 @@ the 404 into a working path for hand-authored templates.
 
 ## 12. Risks / open questions
 
+- **No e2e exercises a template build end-to-end**: the build path (create →
+  upload → trigger → status → Ready) is covered by unit tests against the
+  dynamic fake, which does not model the apiserver's status-subresource
+  semantics — a write-pattern bug passed every unit test and would only
+  surface on a live cluster. This is the second time the fake-vs-real gap
+  let a CRD-write bug through; an e2e (or an envtest-backed) build run is a
+  required follow-up before M2.
 - **Artifact volume access mode** (D7): RWO pins template sessions to one
   node. A RWX default (or a per-runtime-class artifact volume) is a deployment
   decision; the KIP surfaces the constraint rather than hiding it.
