@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,9 +38,10 @@ const templateBuildPollInterval = 2 * time.Second
 // e2bControlClient is the minimal HTTP client for the e2b control-plane
 // surface the template commands drive.
 type e2bControlClient struct {
-	baseURL string
-	apiKey  string
-	http    *http.Client
+	baseURL  string
+	apiKey   string
+	insecure bool
+	http     *http.Client
 }
 
 // templateAPIKey resolves the control-plane credential: the global
@@ -58,17 +60,50 @@ func templateAPIKey(ctx *cli.Context) string {
 }
 
 // newE2bControlClient builds the client from the --url flag (env
-// K8E_SANDBOX_E2B_URL) and the resolved API key.
-func newE2bControlClient(ctx *cli.Context) *e2bControlClient {
-	url := strings.TrimSpace(ctx.String("url"))
-	if url == "" {
-		url = defaultE2bURL
+// K8E_SANDBOX_E2B_URL) and the resolved API key. A plaintext (http://) URL
+// is rejected unless the host is loopback or insecure mode is explicit —
+// the Bearer API key must not cross a network in the clear. The same rule
+// guards redirects and the server-provided upload URLs.
+func newE2bControlClient(ctx *cli.Context) (*e2bControlClient, error) {
+	rawURL := strings.TrimSpace(ctx.String("url"))
+	if rawURL == "" {
+		rawURL = defaultE2bURL
+	}
+	insecure := ctx.Bool("insecure") || strings.TrimSpace(os.Getenv(insecureEnv)) != ""
+	u, err := url.Parse(strings.TrimRight(rawURL, "/"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid --url %q: %w", rawURL, err)
+	}
+	if err := checkE2bURLSecurity(u, insecure); err != nil {
+		return nil, err
 	}
 	return &e2bControlClient{
-		baseURL: strings.TrimRight(url, "/"),
-		apiKey:  templateAPIKey(ctx),
-		http:    &http.Client{Timeout: 60 * time.Second},
+		baseURL:  strings.TrimRight(rawURL, "/"),
+		apiKey:   templateAPIKey(ctx),
+		insecure: insecure,
+		http: &http.Client{
+			Timeout: 60 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return checkE2bURLSecurity(req.URL, insecure)
+			},
+		},
+	}, nil
+}
+
+// insecureEnv opts into plaintext http:// against non-loopback hosts.
+const insecureEnv = "K8E_SANDBOX_E2B_INSECURE"
+
+// checkE2bURLSecurity rejects plaintext http URLs that are neither loopback
+// nor explicitly allowed: the control plane carries the Bearer API key.
+func checkE2bURLSecurity(u *url.URL, insecure bool) error {
+	if u.Scheme != "http" || insecure {
+		return nil
 	}
+	host := u.Hostname()
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" {
+		return nil
+	}
+	return fmt.Errorf("refusing plaintext http://%s: the API key would cross the network in the clear; use https or set --insecure / %s", u.Host, insecureEnv)
 }
 
 // do performs one control-plane request, decoding a 2xx body into out (when
@@ -190,13 +225,25 @@ func templateURLFlag() cli.StringFlag {
 	}
 }
 
+// templateInsecureFlag opts into plaintext http against non-loopback hosts.
+func templateInsecureFlag() cli.BoolFlag {
+	return cli.BoolFlag{
+		Name:   "insecure",
+		Usage:  "Allow plaintext http against non-loopback hosts (the API key crosses the network in the clear; env " + insecureEnv + ")",
+		EnvVar: insecureEnv,
+	}
+}
+
 func templateListCommand() cli.Command {
 	return cli.Command{
 		Name:  "list",
 		Usage: "List templates visible to your tenant",
-		Flags: []cli.Flag{templateURLFlag()},
+		Flags: []cli.Flag{templateURLFlag(), templateInsecureFlag()},
 		Action: func(ctx *cli.Context) error {
-			c := newE2bControlClient(ctx)
+			c, err := newE2bControlClient(ctx)
+			if err != nil {
+				return printErrorExit(err.Error(), 1)
+			}
 			var templates []templateInfo
 			if _, err := c.do(http.MethodGet, "/v2/templates", nil, &templates); err != nil {
 				return printErrorExit("list templates: "+err.Error(), 1)
@@ -215,13 +262,16 @@ func templateShowCommand() cli.Command {
 		Name:      "show",
 		Usage:     "Show a template (by E2B name or alias)",
 		ArgsUsage: "<template-name>",
-		Flags:     []cli.Flag{templateURLFlag()},
+		Flags:     []cli.Flag{templateURLFlag(), templateInsecureFlag()},
 		Action: func(ctx *cli.Context) error {
 			name := ctx.Args().First()
 			if name == "" {
 				return printErrorExit("template name required", 1)
 			}
-			c := newE2bControlClient(ctx)
+			c, err := newE2bControlClient(ctx)
+			if err != nil {
+				return printErrorExit(err.Error(), 1)
+			}
 			var info templateInfo
 			status, err := c.do(http.MethodGet, "/templates/aliases/"+name, nil, &info)
 			if err != nil {
@@ -244,13 +294,16 @@ func templateRmCommand() cli.Command {
 		Name:      "rm",
 		Usage:     "Delete a template (build records are kept)",
 		ArgsUsage: "<template-name>",
-		Flags:     []cli.Flag{templateURLFlag()},
+		Flags:     []cli.Flag{templateURLFlag(), templateInsecureFlag()},
 		Action: func(ctx *cli.Context) error {
 			name := ctx.Args().First()
 			if name == "" {
 				return printErrorExit("template name required", 1)
 			}
-			c := newE2bControlClient(ctx)
+			c, err := newE2bControlClient(ctx)
+			if err != nil {
+				return printErrorExit(err.Error(), 1)
+			}
 			if _, err := c.do(http.MethodDelete, "/v2/templates/"+name, nil, nil); err != nil {
 				return printErrorExit(fmt.Sprintf("rm template %q: %s", name, err.Error()), 1)
 			}
@@ -267,6 +320,7 @@ func templateBuildCommand() cli.Command {
 		ArgsUsage: "<template-file>",
 		Flags: []cli.Flag{
 			templateURLFlag(),
+			templateInsecureFlag(),
 			cli.StringFlag{Name: "name", Usage: "Template name for Dockerfile-ish files (JSON files carry their own name)"},
 			cli.IntFlag{Name: "timeout", Value: 300, Usage: "Build wait timeout in seconds"},
 		},
@@ -293,7 +347,10 @@ func templateBuildAction(ctx *cli.Context) error {
 		return printErrorExit("template name required: --name, or a JSON template with a name field", 1)
 	}
 
-	c := newE2bControlClient(ctx)
+	c, err := newE2bControlClient(ctx)
+	if err != nil {
+		return printErrorExit(err.Error(), 1)
+	}
 	var created struct {
 		TemplateID string `json:"templateID"`
 		BuildID    string `json:"buildID"`
@@ -349,6 +406,14 @@ func uploadTemplateFiles(c *e2bControlClient, templateID, dir string, files []te
 		}
 		if link.URL == "" {
 			return fmt.Errorf("upload link for %s: empty URL", f.Source)
+		}
+		// The upload URL is server-provided: apply the same plaintext rule as
+		// the base URL (the PUT carries the template payload, and a redirect
+		// could otherwise bounce it off-host in the clear).
+		if u, perr := url.Parse(link.URL); perr != nil {
+			return fmt.Errorf("upload link for %s: %v", f.Source, perr)
+		} else if err := checkE2bURLSecurity(u, c.insecure); err != nil {
+			return fmt.Errorf("upload link for %s: %v", f.Source, err)
 		}
 		data, err := os.ReadFile(filepath.Join(dir, f.Source))
 		if err != nil {
