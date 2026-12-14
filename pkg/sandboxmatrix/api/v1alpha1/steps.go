@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 )
@@ -87,8 +88,10 @@ func IsSystemLevelStep(step TemplateStep) bool {
 	}
 }
 
-// isWorkspacePath reports whether an absolute destination is inside
-// /workspace (the only writable surface of a sandbox pod).
+// isWorkspacePath reports whether a destination is inside /workspace (the
+// only writable surface of a sandbox pod). The path is cleaned first, so
+// "/workspace/../etc" resolves to "/etc" and is refused — a prefix check
+// alone would let traversal escape.
 func isWorkspacePath(p string) bool {
 	p = strings.TrimSpace(p)
 	if p == "" {
@@ -97,6 +100,7 @@ func isWorkspacePath(p string) bool {
 	if !strings.HasPrefix(p, "/") {
 		return true // relative destinations resolve against the workdir
 	}
+	p = path.Clean(p)
 	if p == "/workspace" {
 		return true
 	}

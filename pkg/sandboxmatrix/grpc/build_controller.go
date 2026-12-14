@@ -158,7 +158,14 @@ func (c *BuildController) runOne(ctx context.Context, build *sandboxv1.SandboxTe
 	now := metav1.NewTime(c.now())
 	build.Status.Phase = sandboxv1.BuildPhaseReady
 	build.Status.EndedAt = &now
-	build.Annotations = setAnnotation(build.Annotations, sandboxv1.TemplateBuildCacheAnnotation, buildCacheKey(build))
+	// The template is loaded once for the cache key (its runtime class is
+	// part of what the build produced) and the finalization.
+	tpl, err := c.loadTemplate(ctx, build.Spec.TemplateRef)
+	if err != nil {
+		c.logf("build %s template load: %v", build.Name, err)
+		return
+	}
+	build.Annotations = setAnnotation(build.Annotations, sandboxv1.TemplateBuildCacheAnnotation, buildCacheKey(build, templateRuntimeClass(tpl)))
 	if err := c.updateBuild(ctx, build); err != nil {
 		c.logf("build %s status: %v", build.Name, err)
 	}
@@ -167,7 +174,7 @@ func (c *BuildController) runOne(ctx context.Context, build *sandboxv1.SandboxTe
 	// from a template whose spec was never finalized. Finalization is
 	// retried (it is an apiserver write, not a build step): only when it
 	// lands does the build get the Ready status and the finished log line.
-	if err := c.finalizeTemplate(ctx, build); err != nil {
+	if err := c.finalizeTemplate(ctx, tpl, build); err != nil {
 		c.logf("build %s template finalization: %v", build.Name, err)
 		return
 	}
@@ -521,11 +528,15 @@ func (c *BuildController) loadTemplate(ctx context.Context, name string) (*unstr
 // cacheHit returns the build ID of a finished build with the same cache key
 // (KIP-31 §5.3: the whole step list is the cache granularity).
 func (c *BuildController) cacheHit(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) (string, error) {
+	tpl, err := c.loadTemplate(ctx, build.Spec.TemplateRef)
+	if err != nil {
+		return "", err
+	}
 	list, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return "", err
 	}
-	key := buildCacheKey(build)
+	key := buildCacheKey(build, templateRuntimeClass(tpl))
 	var hits []string
 	for i := range list.Items {
 		other, err := sandboxv1.SandboxTemplateBuildFromUnstructured(&list.Items[i])
@@ -547,12 +558,22 @@ func (c *BuildController) cacheHit(ctx context.Context, build *sandboxv1.Sandbox
 }
 
 // buildCacheKey is the per-build cache key (§5.3, coarser than E2B's
-// per-layer cache): a digest over the template, the base references and the
-// full step list. force/skipCache bypasses the lookup.
-func buildCacheKey(build *sandboxv1.SandboxTemplateBuild) string {
+// per-layer cache): a digest over the template, the base references, the
+// effective env the steps produce (an ENV step changes what the build
+// installs) and the full step list. force/skipCache bypasses the lookup.
+func buildCacheKey(build *sandboxv1.SandboxTemplateBuild, runtimeClass string) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "tpl=%s\nfrom=%s|%s\nstart=%s\nready=%s\n",
-		build.Spec.TemplateRef, build.Spec.FromImage, build.Spec.FromTemplate, build.Spec.StartCmd, build.Spec.ReadyCmd)
+	fmt.Fprintf(h, "tpl=%s\nfrom=%s|%s\nrc=%s\nstart=%s\nready=%s\n",
+		build.Spec.TemplateRef, build.Spec.FromImage, build.Spec.FromTemplate, runtimeClass, build.Spec.StartCmd, build.Spec.ReadyCmd)
+	env := effectiveEnv(nil, build.Spec.Steps)
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(h, "env=%s=%s\n", k, env[k])
+	}
 	for _, s := range build.Spec.Steps {
 		fmt.Fprintf(h, "step=%s|%s|%s|%v\n", s.Type, strings.Join(s.Args, "\x00"), s.FilesHash, s.Force)
 	}
@@ -563,11 +584,11 @@ func buildCacheKey(build *sandboxv1.SandboxTemplateBuild) string {
 // spec (env/workdir/user/steps/commands) the build produced (§5.2's
 // "recorded in the template" column) and the Ready status. Retried — an
 // apiserver write can conflict with a concurrent status poller's read.
-func (c *BuildController) finalizeTemplate(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
+func (c *BuildController) finalizeTemplate(ctx context.Context, tpl *unstructured.Unstructured, build *sandboxv1.SandboxTemplateBuild) error {
 	const attempts = 3
 	var err error
 	for attempt := 0; attempt < attempts; attempt++ {
-		if err = c.setTemplateReady(ctx, build); err == nil {
+		if err = c.setTemplateReady(ctx, tpl, build); err == nil {
 			return nil
 		}
 		select {
@@ -579,11 +600,7 @@ func (c *BuildController) finalizeTemplate(ctx context.Context, build *sandboxv1
 	return err
 }
 
-func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
-	tpl, err := c.loadTemplate(ctx, build.Spec.TemplateRef)
-	if err != nil {
-		return err
-	}
+func (c *BuildController) setTemplateReady(ctx context.Context, tpl *unstructured.Unstructured, build *sandboxv1.SandboxTemplateBuild) error {
 	env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env")
 	if merged := effectiveEnv(env, build.Spec.Steps); merged != nil {
 		// SetNestedStringMap, not SetNestedField: the field is a
@@ -721,6 +738,12 @@ func mergeAnnotations(base, overlay map[string]string) map[string]string {
 		merged[k] = v
 	}
 	return merged
+}
+
+// templateRuntimeClass reads the runtime a template pins ("" = default).
+func templateRuntimeClass(tpl *unstructured.Unstructured) string {
+	rc, _, _ := unstructured.NestedString(tpl.Object, "spec", "runtimeClass")
+	return rc
 }
 
 func setAnnotation(ann map[string]string, key, value string) map[string]string {

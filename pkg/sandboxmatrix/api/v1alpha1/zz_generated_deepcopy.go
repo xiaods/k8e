@@ -271,7 +271,7 @@ func (in *SandboxTemplateStatus) DeepCopyInto(out *SandboxTemplateStatus) {
 		out.Workspace = in.Workspace.DeepCopy()
 	}
 	if in.BuiltAt != nil {
-		*out.BuiltAt = *in.BuiltAt
+		out.BuiltAt = &metav1.Time{Time: in.BuiltAt.Time}
 	}
 }
 func (in *SandboxTemplateStatus) DeepCopy() *SandboxTemplateStatus {
@@ -340,10 +340,10 @@ func (in *SandboxTemplateBuildSpec) DeepCopy() *SandboxTemplateBuildSpec {
 func (in *SandboxTemplateBuildStatus) DeepCopyInto(out *SandboxTemplateBuildStatus) {
 	*out = *in
 	if in.StartedAt != nil {
-		*out.StartedAt = *in.StartedAt
+		out.StartedAt = &metav1.Time{Time: in.StartedAt.Time}
 	}
 	if in.EndedAt != nil {
-		*out.EndedAt = *in.EndedAt
+		out.EndedAt = &metav1.Time{Time: in.EndedAt.Time}
 	}
 }
 func (in *SandboxTemplateBuildStatus) DeepCopy() *SandboxTemplateBuildStatus {

@@ -1,9 +1,11 @@
 package v1alpha1
 
 import (
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"reflect"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 // TestSandboxTemplateDeepCopyRoundTrip guards the hand-extended deepcopy
@@ -37,8 +39,12 @@ func TestSandboxTemplateDeepCopyRoundTrip(t *testing.T) {
 	cp.Spec.Tags[0] = "mutated"
 	cp.Spec.Steps[0].Args[0] = "mutated"
 	cp.Status.Workspace.Digest = "mutated"
+	cp.Status.BuiltAt.Time = cp.Status.BuiltAt.Add(time.Hour)
 	if tpl.Spec.Env["A"] != "1" || tpl.Spec.Tags[0] != "v1" || tpl.Spec.Steps[0].Args[0] != "pip install x" || tpl.Status.Workspace.Digest != "sha256:abc" {
 		t.Fatal("deepcopy is not deep: mutation leaked into the original")
+	}
+	if tpl.Status.BuiltAt.Time.Equal(cp.Status.BuiltAt.Time) {
+		t.Fatal("BuiltAt is aliased: the copy shares the original's timestamp")
 	}
 }
 
@@ -76,6 +82,12 @@ func TestSandboxTemplateBuildDeepCopyRoundTrip(t *testing.T) {
 	cp.Spec.Steps[0].Args[0] = "mutated"
 	cp.Spec.Tags[0] = "mutated"
 	cp.Spec.Files[0].Hash = "mutated"
+	// The timestamps are fresh allocations: mutating the copy's pointee must
+	// not reach the original (the self-copy variant aliases them).
+	cp.Status.StartedAt.Time = cp.Status.StartedAt.Add(time.Hour)
+	if b.Status.StartedAt.Time.Equal(cp.Status.StartedAt.Time) {
+		t.Fatal("StartedAt is aliased: the copy shares the original's timestamp")
+	}
 	cp.Status.StartedAt = nil
 	if b.Spec.Steps[0].Args[0] != "a" || b.Spec.Tags[0] != "v1" || b.Spec.Files[0].Hash != "abc" || b.Status.StartedAt == nil {
 		t.Fatal("deepcopy is not deep: mutation leaked into the original")

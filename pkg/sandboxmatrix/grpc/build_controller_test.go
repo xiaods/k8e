@@ -343,11 +343,22 @@ func TestBuildCacheKeyStable(t *testing.T) {
 	b3 := &sandboxv1.SandboxTemplateBuild{Spec: sandboxv1.SandboxTemplateBuildSpec{
 		TemplateRef: "tpl", Steps: []sandboxv1.TemplateStep{{Type: "RUN", Args: []string{"b"}}},
 	}}
-	if buildCacheKey(b1) != buildCacheKey(b2) {
+	if buildCacheKey(b1, "gvisor") != buildCacheKey(b2, "gvisor") {
 		t.Fatal("identical step lists must produce the same key")
 	}
-	if buildCacheKey(b1) == buildCacheKey(b3) {
+	if buildCacheKey(b1, "gvisor") == buildCacheKey(b3, "gvisor") {
 		t.Fatal("different step lists must produce different keys")
+	}
+	// The runtime class and the effective env are part of what the build
+	// produced: a change in either invalidates the cached result.
+	if buildCacheKey(b1, "gvisor") == buildCacheKey(b1, "kata") {
+		t.Fatal("different runtime classes must produce different keys")
+	}
+	bEnv := &sandboxv1.SandboxTemplateBuild{Spec: sandboxv1.SandboxTemplateBuildSpec{
+		TemplateRef: "tpl", Steps: []sandboxv1.TemplateStep{{Type: "RUN", Args: []string{"a"}}, {Type: "ENV", Args: []string{"A", "1"}}},
+	}}
+	if buildCacheKey(b1, "gvisor") == buildCacheKey(bEnv, "gvisor") {
+		t.Fatal("a differing effective env must produce a different key")
 	}
 }
 
