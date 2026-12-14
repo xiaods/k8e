@@ -81,6 +81,10 @@ type e2bState struct {
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	RuntimeName  string            `json:"runtimeName,omitempty"`
 	PausedByUser bool              `json:"pausedByUser,omitempty"`
+	// TemplateRef is the KIP-31 template reference the sandbox was created
+	// from; without persisting it the views fall back to the runtime-class
+	// inverse ("base") after a restart.
+	TemplateRef string `json:"templateRef,omitempty"`
 }
 
 func (s *crdStateStore) entry(e *e2bState) *registryEntry {
@@ -92,6 +96,7 @@ func (s *crdStateStore) entry(e *e2bState) *registryEntry {
 		metadata:     e.Metadata,
 		runtimeName:  e.RuntimeName,
 		pausedByUser: e.PausedByUser,
+		templateRef:  e.TemplateRef,
 	}
 }
 
@@ -101,6 +106,7 @@ func (s *crdStateStore) state(ent *registryEntry) *e2bState {
 		Metadata:     ent.metadata,
 		RuntimeName:  ent.runtimeName,
 		PausedByUser: ent.pausedByUser,
+		TemplateRef:  ent.templateRef,
 	}
 	if !ent.deadlineAt.IsZero() {
 		st.DeadlineAt = ent.deadlineAt.Format(time.RFC3339)
