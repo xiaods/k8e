@@ -119,13 +119,17 @@ type memBuildStore struct {
 	mu     sync.Mutex
 	builds map[string]*sandboxv1.SandboxTemplateBuild
 	logs   map[string][]string
-	tpl    map[string]*sandboxv1.SandboxTemplate
+	// bases is the absolute log offset of logs[buildID][0] — the cursor
+	// translation the status endpoint's logsOffset needs across rotation.
+	bases map[string]int
+	tpl   map[string]*sandboxv1.SandboxTemplate
 }
 
 func newMemBuildStore() *memBuildStore {
 	return &memBuildStore{
 		builds: map[string]*sandboxv1.SandboxTemplateBuild{},
 		logs:   map[string][]string{},
+		bases:  map[string]int{},
 		tpl:    map[string]*sandboxv1.SandboxTemplate{},
 	}
 }
@@ -167,21 +171,29 @@ func (s *memBuildStore) AppendBuildLogs(_ context.Context, buildID string, lines
 	if _, ok := s.builds[buildID]; !ok {
 		return apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplatebuilds"}, buildID)
 	}
-	s.logs[buildID] = sandboxv1.AppendTemplateLogLines(s.logs[buildID], lines)
+	s.bases[buildID], s.logs[buildID] = sandboxv1.AppendTemplateLogTail(s.bases[buildID], s.logs[buildID], lines)
 	return nil
 }
 
 func (s *memBuildStore) BuildLogs(_ context.Context, buildID string, offset int) ([]string, int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	all := s.logs[buildID]
-	if offset < 0 {
-		offset = 0
+	all, base := s.logs[buildID], s.bases[buildID]
+	from := translateLogOffset(offset, base, len(all))
+	return append([]string{}, all[from:]...), base + len(all), nil
+}
+
+// translateLogOffset maps an absolute logsOffset cursor onto the retained
+// tail: lines rotated away are gone, so a cursor below the base serves from
+// the tail's start.
+func translateLogOffset(offset, base, tailLen int) int {
+	if offset < base {
+		offset = base
 	}
-	if offset > len(all) {
-		offset = len(all)
+	if offset > base+tailLen {
+		offset = base + tailLen
 	}
-	return append([]string{}, all[offset:]...), len(all), nil
+	return offset - base
 }
 
 func (s *memBuildStore) GetTemplate(_ context.Context, name string) (*sandboxv1.SandboxTemplate, error) {
@@ -237,7 +249,7 @@ func (s *crdBuildStore) CreateBuild(ctx context.Context, b *sandboxv1.SandboxTem
 	if err != nil {
 		return err
 	}
-	u.SetAnnotations(map[string]string{sandboxv1.TemplateLogsAnnotation: "[]"})
+	u.SetAnnotations(map[string]string{sandboxv1.TemplateLogsAnnotation: sandboxv1.EncodeTemplateLogs(0, nil)})
 	created, err := s.dyn.Resource(buildGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
 	if err != nil {
 		return err
@@ -285,13 +297,13 @@ func (s *crdBuildStore) AppendBuildLogs(ctx context.Context, buildID string, lin
 	if err != nil {
 		return err
 	}
-	existing := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
-	merged := sandboxv1.AppendTemplateLogLines(existing, lines)
+	base, existing := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
+	base, merged := sandboxv1.AppendTemplateLogTail(base, existing, lines)
 	ann := u.GetAnnotations()
 	if ann == nil {
 		ann = map[string]string{}
 	}
-	ann[sandboxv1.TemplateLogsAnnotation] = sandboxv1.EncodeTemplateLogs(merged)
+	ann[sandboxv1.TemplateLogsAnnotation] = sandboxv1.EncodeTemplateLogs(base, merged)
 	u.SetAnnotations(ann)
 	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
 	return err
@@ -302,14 +314,9 @@ func (s *crdBuildStore) BuildLogs(ctx context.Context, buildID string, offset in
 	if err != nil {
 		return nil, 0, err
 	}
-	all := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
-	if offset < 0 {
-		offset = 0
-	}
-	if offset > len(all) {
-		offset = len(all)
-	}
-	return append([]string{}, all[offset:]...), len(all), nil
+	base, all := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
+	from := translateLogOffset(offset, base, len(all))
+	return append([]string{}, all[from:]...), base + len(all), nil
 }
 
 func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandboxv1.SandboxTemplate) error {

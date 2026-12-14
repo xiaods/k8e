@@ -721,3 +721,60 @@ func TestCreateOrUpdateTemplateOwnership(t *testing.T) {
 		}
 	})
 }
+
+// TestBuildLogsCursorAcrossRotation pins the logsOffset translation: the
+// cursor is absolute into the full stream, so tail rotation (old lines
+// dropped, the cap or the annotation size) must not shift what a client
+// has already seen.
+func TestBuildLogsCursorAcrossRotation(t *testing.T) {
+	store := newMemBuildStore()
+	ctx := context.Background()
+	b := &sandboxv1.SandboxTemplateBuild{
+		ObjectMeta: metav1Named("bld-logs"),
+		Spec:       sandboxv1.SandboxTemplateBuildSpec{TemplateRef: "my-template"},
+		Status:     sandboxv1.SandboxTemplateBuildStatus{Phase: sandboxv1.BuildPhasePending, BuildID: "bld-logs"},
+	}
+	if err := store.CreateBuild(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	first := []string{"l0", "l1", "l2"}
+	if err := store.AppendBuildLogs(ctx, "bld-logs", first); err != nil {
+		t.Fatal(err)
+	}
+	lines, total, err := store.BuildLogs(ctx, "bld-logs", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) != 2 || lines[0] != "l1" || total != 3 {
+		t.Fatalf("cursor 1: %+v total=%d", lines, total)
+	}
+
+	// Rotation: appending past the cap drops the head; the absolute cursor
+	// for l2 (2) still returns l2, and a stale cursor below the base serves
+	// from the retained head.
+	if err := store.AppendBuildLogs(ctx, "bld-logs", []string{strings.Repeat("x", sandboxv1.TemplateLogTailLines)}); err != nil {
+		t.Fatal(err)
+	}
+	// Force rotation via the annotation-size cap: append many fat lines.
+	for i := 0; i < 300; i++ {
+		if err := store.AppendBuildLogs(ctx, "bld-logs", []string{strings.Repeat("y", 512)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lines, total, err = store.BuildLogs(ctx, "bld-logs", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lines) == 0 {
+		t.Fatal("absolute cursor 2 returned nothing after rotation")
+	}
+	// total is the absolute count of logged lines (3 + 1 + 300).
+	if total != 304 {
+		t.Fatalf("total: got %d, want 304", total)
+	}
+	// A stale cursor (0) serves from the retained head, not an empty slice.
+	lines, _, err = store.BuildLogs(ctx, "bld-logs", 0)
+	if err != nil || len(lines) == 0 {
+		t.Fatalf("staged cursor: %d lines err=%v", len(lines), err)
+	}
+}

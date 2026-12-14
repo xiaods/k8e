@@ -700,13 +700,13 @@ func (c *BuildController) appendLogs(ctx context.Context, build *sandboxv1.Sandb
 	if err != nil {
 		return
 	}
-	existing := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
-	merged := sandboxv1.AppendTemplateLogLines(existing, lines)
+	base, existing := sandboxv1.DecodeTemplateLogs(u.GetAnnotations()[sandboxv1.TemplateLogsAnnotation])
+	base, merged := sandboxv1.AppendTemplateLogTail(base, existing, lines)
 	ann := u.GetAnnotations()
 	if ann == nil {
 		ann = map[string]string{}
 	}
-	ann[sandboxv1.TemplateLogsAnnotation] = sandboxv1.EncodeTemplateLogs(merged)
+	ann[sandboxv1.TemplateLogsAnnotation] = sandboxv1.EncodeTemplateLogs(base, merged)
 	u.SetAnnotations(ann)
 	updated, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).Update(ctx, u, metav1.UpdateOptions{})
 	if err != nil {
