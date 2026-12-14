@@ -20,12 +20,17 @@ import (
 )
 
 // buildTestServer is testServer with the M1 build API wired: the in-memory
-// build store and a temp-dir artifact store.
+// build store, a temp-dir artifact store and a template registry that knows
+// the fixture's template.
 func buildTestServer(t *testing.T, gw Gateway) (*Server, *httptest.Server, *memBuildStore) {
 	t.Helper()
 	s, ts := testServer(t, gw)
 	store := newMemBuildStore()
 	s.builds = store
+	reg := &fakeTemplateRegistry{byAlias: map[string]TemplateInfo{
+		"my-template": {Name: "my-template"},
+	}}
+	s.templates = reg
 	artifacts, err := newArtifactStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

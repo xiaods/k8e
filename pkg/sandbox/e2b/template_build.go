@@ -732,7 +732,10 @@ func (s *Server) templateFileRoute(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTemplateFileGet(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
 	templateID, hash := vars["templateID"], vars["hash"]
-	if s.artifacts == nil {
+	if s.artifacts == nil || s.builds == nil || s.templates == nil {
+		// A signed link is an ownership grant: without the stores there is
+		// nothing to check it against, so the endpoint is unavailable
+		// rather than minting capability URLs unchecked.
 		s.writeControlError(w, apiError(http.StatusServiceUnavailable, "template build API unavailable"))
 		return
 	}
@@ -740,13 +743,12 @@ func (s *Server) handleTemplateFileGet(w http.ResponseWriter, r *http.Request) {
 		s.writeControlError(w, apiError(http.StatusBadRequest, "file hash must be a sha256 hex string"))
 		return
 	}
-	if s.builds != nil && s.templates != nil {
-		// Tenant scoping: the template must belong to the caller (or the
-		// caller is unbound, the legacy shared-credential behaviour).
-		if _, taken, err := s.templates.TemplateByAlias(r.Context(), templateID, tenantFromContext(r.Context())); err != nil || !taken {
-			s.writeControlError(w, apiError(http.StatusNotFound, "template '"+templateID+"' not found"))
-			return
-		}
+	// Tenant scoping: the template must belong to the caller (an unbound
+	// caller is the default tenant, the legacy shared-credential
+	// behaviour).
+	if _, taken, err := s.templates.TemplateByAlias(r.Context(), templateID, tenantFromContext(r.Context())); err != nil || !taken {
+		s.writeControlError(w, apiError(http.StatusNotFound, "template '"+templateID+"' not found"))
+		return
 	}
 	if s.artifacts.has(hash) {
 		jsonWriter(w, http.StatusOK, uploadLinkResponse{Present: true})
@@ -924,15 +926,21 @@ func (s *Server) handleTriggerBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 // buildTenantAllowed verifies the build addresses the named template and
-// belongs to the caller's tenant.
+// belongs to the caller's tenant. The owner normalizes to "default" when
+// unlabelled and the caller to "default" when unbound (the legacy
+// shared-credential behaviour), so every bound caller is compared — a
+// default-bound caller cannot read another tenant's build, and a
+// tenant-bound caller cannot read the default tenant's.
 func (s *Server) buildTenantAllowed(build *sandboxv1.SandboxTemplateBuild, templateID, tenant string) *E2bError {
 	if normalizeAlias(build.Spec.TemplateRef) != normalizeAlias(templateID) {
 		return apiError(http.StatusNotFound, "build '"+build.Name+"' does not belong to template '"+templateID+"'")
 	}
-	if tenant != "" && tenant != "default" {
-		if lbl := build.Labels[sandboxv1.TemplateTenantLabel]; lbl != "" && lbl != tenant {
-			return apiError(http.StatusNotFound, "build '"+build.Name+"' not found")
-		}
+	owner := tenantLabelOf(build.Labels)
+	if tenant == "" {
+		tenant = "default"
+	}
+	if owner != tenant {
+		return apiError(http.StatusNotFound, "build '"+build.Name+"' not found")
 	}
 	return nil
 }
