@@ -170,13 +170,113 @@ func TestBuildEndpointsUnavailableWithoutStore(t *testing.T) {
 // TestTemplateFileUploadFlow pins the file endpoint: GET returns a signed
 // link when the hash is unstaged, present=true once the PUT lands, and the
 // PUT verifies both the signature and the content hash.
+// TestTemplateFileUploadFlow pins the file endpoint's five phases: the
+// signed link for an unstaged hash, signature-authenticated PUT (a tampered
+// signature is rejected), the honest PUT staging the payload, the
+// content-address refusal of a mismatched payload, and the file cache
+// (present=true once staged). Each phase is a subtest over the shared
+// fixture; the phases run in order and carry the link between them.
 func TestTemplateFileUploadFlow(t *testing.T) {
+	f := newTemplateUploadFixture(t)
+	var link uploadLinkResponse
+
+	t.Run("unstaged returns a signed upload link", func(t *testing.T) {
+		link = f.expectUnsignedLink(t)
+	})
+	t.Run("a tampered signature is rejected", func(t *testing.T) {
+		f.expectRejectedPut(t, link.URL)
+	})
+	t.Run("the honest PUT lands the payload", func(t *testing.T) {
+		f.expectStagedPut(t, link.URL)
+	})
+	t.Run("a hash-mismatched payload is refused", func(t *testing.T) {
+		f.expectMismatchRefused(t, link.URL)
+	})
+	t.Run("staged reports present without a link", func(t *testing.T) {
+		f.expectPresentLink(t)
+	})
+}
+
+// expectUnsignedLink GETs the upload link for an unstaged hash and asserts
+// the response shape: present=false, a signed URL carrying the hash.
+func (f *templateUploadFixture) expectUnsignedLink(t *testing.T) uploadLinkResponse {
+	t.Helper()
+	link := f.getUploadLink(t)
+	if link.Present {
+		t.Fatal("hash should not be staged yet")
+	}
+	if link.URL == "" || !strings.Contains(link.URL, f.hash) {
+		t.Fatalf("upload link: %q", link.URL)
+	}
+	return link
+}
+
+// expectRejectedPut PUTs the payload to a tampered URL and asserts the
+// signature rejection (the PUT authenticates by signature, not API key).
+func (f *templateUploadFixture) expectRejectedPut(t *testing.T, url string) {
+	t.Helper()
+	bad := strings.Replace(url, "signature=", "signature=v1_bogus", 1)
+	got, _ := f.put(t, bad, f.payload)
+	if got != http.StatusUnauthorized {
+		t.Fatalf("tampered PUT: got %d, want 401", got)
+	}
+}
+
+// expectStagedPut PUTs the payload to the honest URL and asserts it landed
+// in the staging area.
+func (f *templateUploadFixture) expectStagedPut(t *testing.T, url string) {
+	t.Helper()
+	got, _ := f.put(t, url, f.payload)
+	if got != http.StatusOK {
+		t.Fatalf("PUT: got %d, want 200", got)
+	}
+	if !f.server.artifacts.has(f.hash) {
+		t.Fatal("payload not staged")
+	}
+}
+
+// expectMismatchRefused PUTs a body that does not match the hash and asserts
+// the content-address refusal.
+func (f *templateUploadFixture) expectMismatchRefused(t *testing.T, url string) {
+	t.Helper()
+	got, body := f.put(t, url, []byte("other bytes"))
+	if got != http.StatusBadRequest {
+		t.Fatalf("hash mismatch: got %d, want 400: %s", got, body)
+	}
+}
+
+// expectPresentLink GETs the link for a staged hash and asserts the file
+// cache shape: present=true, no URL (the SDK skips the PUT).
+func (f *templateUploadFixture) expectPresentLink(t *testing.T) {
+	t.Helper()
+	staged := f.getUploadLink(t)
+	if !staged.Present || staged.URL != "" {
+		t.Fatalf("staged link: %+v", staged)
+	}
+}
+
+// templateUploadFixture is the shared state of the upload-flow phases: the
+// build-test server, one payload and its content address, and the signed
+// link the first phase mints.
+type templateUploadFixture struct {
+	server  *Server
+	ts      *httptest.Server
+	payload []byte
+	hash    string
+}
+
+func newTemplateUploadFixture(t *testing.T) *templateUploadFixture {
+	t.Helper()
 	s, ts, _ := buildTestServer(t, newFakeGateway())
 	payload := []byte("fake-gzip-tar")
-	hash := sha256Hex(string(payload))
+	return &templateUploadFixture{server: s, ts: ts, payload: payload, hash: sha256Hex(string(payload))}
+}
 
-	// Unstaged: a signed upload link.
-	resp := controlReq(t, ts, "GET", "/templates/my-template/files/"+hash+"?path=a.txt", nil)
+// getUploadLink GETs the file endpoint for the fixture's hash and decodes
+// the response.
+func (f *templateUploadFixture) getUploadLink(t *testing.T) uploadLinkResponse {
+	t.Helper()
+	resp := controlReq(t, f.ts, "GET", "/templates/my-template/files/"+f.hash+"?path=a.txt", nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("file get: %d: %s", resp.StatusCode, readBody(t, resp))
 	}
@@ -185,72 +285,24 @@ func TestTemplateFileUploadFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if link.Present {
-		t.Fatal("hash should not be staged yet")
-	}
-	if link.URL == "" || !strings.Contains(link.URL, hash) {
-		t.Fatalf("upload link: %q", link.URL)
-	}
+	return link
+}
 
-	// The PUT authenticates by signature, not API key. A tampered signature
-	// is rejected.
-	bad := strings.Replace(link.URL, "signature=", "signature=v1_bogus", 1)
-	putResp, err := http.NewRequest(http.MethodPut, bad, strings.NewReader(string(payload)))
+// put PUTs the body to the upload URL (signature-authenticated) and returns
+// the status code and response body.
+func (f *templateUploadFixture) put(t *testing.T, url string, body []byte) (int, string) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodPut, url, strings.NewReader(string(body)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	putResp.Header.Set("Content-Type", "application/gzip")
-	r, err := ts.Client().Do(putResp)
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := f.ts.Client().Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("tampered PUT: got %d, want 401", r.StatusCode)
-	}
-	r.Body.Close()
-
-	// The honest PUT lands the payload.
-	putReq, err := http.NewRequest(http.MethodPut, link.URL, strings.NewReader(string(payload)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	putReq.Header.Set("Content-Type", "application/gzip")
-	r, err = ts.Client().Do(putReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("PUT: %d: %s", r.StatusCode, readBody(t, r))
-	}
-	r.Body.Close()
-	if !s.artifacts.has(hash) {
-		t.Fatal("payload not staged")
-	}
-
-	// A mismatched payload is refused (content addressing).
-	putReq2, err := http.NewRequest(http.MethodPut, link.URL, strings.NewReader("other bytes"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	r, err = ts.Client().Do(putReq2)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if r.StatusCode != http.StatusBadRequest {
-		t.Fatalf("hash mismatch: got %d, want 400: %s", r.StatusCode, readBody(t, r))
-	}
-	r.Body.Close()
-
-	// Staged now: present=true, no URL.
-	resp2 := controlReq(t, ts, "GET", "/templates/my-template/files/"+hash+"?path=a.txt", nil)
-	var link2 uploadLinkResponse
-	if err := json.NewDecoder(resp2.Body).Decode(&link2); err != nil {
-		t.Fatal(err)
-	}
-	resp2.Body.Close()
-	if !link2.Present || link2.URL != "" {
-		t.Fatalf("staged link: %+v", link2)
-	}
+	defer resp.Body.Close()
+	return resp.StatusCode, readBody(t, resp)
 }
 
 // TestBuildStatusStateMachine pins the E2B vocabulary mapping and the log
@@ -488,6 +540,18 @@ func metav1NamedLabeled(name string, labels map[string]string) metav1.ObjectMeta
 // plain fake and silently drops every status write on a live apiserver).
 func newStrictBuildDyn(t *testing.T) *dynfake.FakeDynamicClient {
 	t.Helper()
+	dyn := newTemplateBuildSchemeDyn(t)
+	for _, resource := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
+		dyn.PrependReactor("create", resource, strictCreateReactor)
+		dyn.PrependReactor("update", resource, strictUpdateReactor(dyn))
+	}
+	return dyn
+}
+
+// newTemplateBuildSchemeDyn builds the dynamic fake with the template/build
+// GVRs registered.
+func newTemplateBuildSchemeDyn(t *testing.T) *dynfake.FakeDynamicClient {
+	t.Helper()
 	scheme := runtime.NewScheme()
 	for _, gvk := range []schema.GroupVersionKind{
 		{Group: "k8e.sh", Version: "v1alpha1", Kind: "SandboxTemplate"},
@@ -505,37 +569,42 @@ func newStrictBuildDyn(t *testing.T) *dynfake.FakeDynamicClient {
 		{Group: "k8e.sh", Version: "v1alpha1", Resource: "sandboxtemplates"}:      "SandboxTemplateList",
 		{Group: "k8e.sh", Version: "v1alpha1", Resource: "sandboxtemplatebuilds"}: "SandboxTemplateBuildList",
 	}
-	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
-	for _, res := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
-		resource := res
-		dyn.PrependReactor("create", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
-			delete(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).Object, "status")
+	return dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, listKinds)
+}
+
+// strictCreateReactor models PrepareForCreate on the main resource: the
+// incoming status is deleted.
+func strictCreateReactor(action k8stesting.Action) (bool, runtime.Object, error) {
+	delete(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).Object, "status")
+	return false, nil, nil
+}
+
+// strictUpdateReactor models the main-resource Update: the incoming status
+// is replaced with the stored one (only /status writes status); /status
+// writes pass through. Reads go through the tracker directly — Invokes
+// holds the fake's lock while reactors run, so a nested client call would
+// deadlock.
+func strictUpdateReactor(dyn *dynfake.FakeDynamicClient) k8stesting.ReactionFunc {
+	return func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "" {
 			return false, nil, nil
-		})
-		dyn.PrependReactor("update", resource, func(action k8stesting.Action) (bool, runtime.Object, error) {
-			if action.GetSubresource() != "" {
-				return false, nil, nil // /status writes are accepted as-is
-			}
-			obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
-			// Through the tracker directly: Invokes holds the fake's lock
-			// while reactors run, so a nested client call would deadlock.
-			stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					delete(obj.Object, "status")
-					return false, nil, nil
-				}
-				return true, nil, err
-			}
-			if st, ok := stored.(*unstructured.Unstructured).Object["status"]; ok {
-				obj.Object["status"] = runtime.DeepCopyJSONValue(st)
-			} else {
+		}
+		obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+		stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
 				delete(obj.Object, "status")
+				return false, nil, nil
 			}
-			return false, nil, nil
-		})
+			return true, nil, err
+		}
+		if st, ok := stored.(*unstructured.Unstructured).Object["status"]; ok {
+			obj.Object["status"] = runtime.DeepCopyJSONValue(st)
+		} else {
+			delete(obj.Object, "status")
+		}
+		return false, nil, nil
 	}
-	return dyn
 }
 
 // TestCRDBuildStoreSubresourceSemantics pins the store's write pattern
