@@ -16,6 +16,13 @@ import (
 // TemplateStepTypes are the instruction types a build step may have.
 var TemplateStepTypes = []string{"COPY", "RUN", "ENV", "WORKDIR", "USER"}
 
+// TemplateFileHashPattern is the sha256-hex shape a COPY payload is
+// addressed by. It is also the path-safety check for the artifact staging
+// directory: anything that is not a bare sha256 hex string is refused
+// before it can reach a file path or a shell command (the E2B filesHash is
+// the content address, so nothing else is meaningful anyway).
+var TemplateFileHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
+
 // systemRunPattern matches RUN commands that install system packages or
 // manage system services — the classes of step that cannot be captured into
 // a workspace artifact. The match is a prefix heuristic (after optional
@@ -25,13 +32,11 @@ var TemplateStepTypes = []string{"COPY", "RUN", "ENV", "WORKDIR", "USER"}
 var systemRunPattern = regexp.MustCompile(`^\s*(sudo\s+|doas\s+|env\s+\S+=\S+\s+)*(apt|apt-get|apk|yum|dnf|dnf5|dpkg|pacman|zypper|systemctl|service)\s`)
 
 // ValidateStep checks one build step's shape: a known type and the argument
-// count that type carries.
+// shape that type carries.
 func ValidateStep(step TemplateStep) error {
 	switch strings.ToUpper(strings.TrimSpace(step.Type)) {
 	case "COPY":
-		if len(step.Args) < 2 {
-			return fmt.Errorf("COPY step wants [src, dest] args, got %d", len(step.Args))
-		}
+		return validateCopyStep(step)
 	case "RUN":
 		if len(step.Args) < 1 || strings.TrimSpace(step.Args[0]) == "" {
 			return fmt.Errorf("RUN step wants a command arg")
@@ -50,6 +55,19 @@ func ValidateStep(step TemplateStep) error {
 		}
 	default:
 		return fmt.Errorf("unknown build step type %q (want COPY, RUN, ENV, WORKDIR or USER)", step.Type)
+	}
+	return nil
+}
+
+// validateCopyStep checks a COPY step: [src, dest] args and a sha256
+// filesHash — the content address the payload is staged (and later read)
+// by, which is also the path-safety check for the staging directory.
+func validateCopyStep(step TemplateStep) error {
+	if len(step.Args) < 2 {
+		return fmt.Errorf("COPY step wants [src, dest] args, got %d", len(step.Args))
+	}
+	if !TemplateFileHashPattern.MatchString(step.FilesHash) {
+		return fmt.Errorf("COPY step wants a sha256 filesHash (the staged payload address)")
 	}
 	return nil
 }

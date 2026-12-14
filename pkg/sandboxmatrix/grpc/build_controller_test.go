@@ -20,12 +20,28 @@ import (
 
 // --- fakes -------------------------------------------------------------------
 
+// execCall records the fields of one Exec the build performed (plain
+// struct: proto messages carry locks and must not be copied).
+type execCall struct {
+	Command    string
+	Workdir    string
+	Background bool
+	Env        map[string]string
+}
+
+// writeCall records the fields of one WriteFile the build performed.
+type writeCall struct {
+	Path     string
+	Content  string
+	Encoding string
+}
+
 // fakeExecutor records the session operations a build performed.
 type fakeExecutor struct {
 	sessions   []string
 	destroyed  []string
-	execCalls  []pb.ExecRequest
-	writeCalls []pb.WriteFileRequest
+	execCalls  []execCall
+	writeCalls []writeCall
 	// execResults, indexed by call order, override the default exit 0.
 	execResults []int
 	execErr     error
@@ -44,7 +60,7 @@ func (f *fakeExecutor) Exec(_ context.Context, req *pb.ExecRequest) (*pb.ExecRes
 	if f.execErr != nil {
 		return nil, f.execErr
 	}
-	f.execCalls = append(f.execCalls, *req)
+	f.execCalls = append(f.execCalls, execCall{Command: req.Command, Workdir: req.Workdir, Background: req.Background, Env: req.Env})
 	exit := int32(0)
 	if len(f.execResults) > 0 {
 		exit = int32(f.execResults[0])
@@ -54,7 +70,7 @@ func (f *fakeExecutor) Exec(_ context.Context, req *pb.ExecRequest) (*pb.ExecRes
 }
 
 func (f *fakeExecutor) WriteFile(_ context.Context, req *pb.WriteFileRequest) (*pb.WriteFileResponse, error) {
-	f.writeCalls = append(f.writeCalls, *req)
+	f.writeCalls = append(f.writeCalls, writeCall{Path: req.Path, Content: req.Content, Encoding: req.Encoding})
 	return &pb.WriteFileResponse{Ok: true}, nil
 }
 
@@ -594,7 +610,7 @@ func TestIsSystemLevelStepTable(t *testing.T) {
 
 func TestValidateStepTable(t *testing.T) {
 	valid := []sandboxv1.TemplateStep{
-		{Type: "COPY", Args: []string{"a", "/workspace/a"}},
+		{Type: "COPY", Args: []string{"a", "/workspace/a"}, FilesHash: strings.Repeat("a", 64)},
 		{Type: "RUN", Args: []string{"x"}},
 		{Type: "ENV", Args: []string{"A", "1"}},
 		{Type: "ENV", Args: []string{"A", "1", "B", "2"}},
@@ -609,6 +625,8 @@ func TestValidateStepTable(t *testing.T) {
 	}
 	invalid := []sandboxv1.TemplateStep{
 		{Type: "COPY", Args: []string{"a"}},
+		{Type: "COPY", Args: []string{"a", "/workspace/a"}, FilesHash: "not-a-hash"},
+		{Type: "COPY", Args: []string{"a", "/workspace/a"}, FilesHash: strings.Repeat("g", 64)},
 		{Type: "RUN", Args: nil},
 		{Type: "ENV", Args: []string{"A"}},
 		{Type: "ENV", Args: []string{"A", "1", "B"}},

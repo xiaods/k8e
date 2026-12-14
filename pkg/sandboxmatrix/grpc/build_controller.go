@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -144,7 +145,9 @@ func (c *BuildController) runOne(ctx context.Context, build *sandboxv1.SandboxTe
 		build.Status.Error = err.Error()
 		now := metav1.NewTime(c.now())
 		build.Status.EndedAt = &now
-		c.updateBuild(ctx, build)
+		if err := c.updateBuild(ctx, build); err != nil {
+			c.logf("build %s status: %v", build.Name, err)
+		}
 		c.appendLogs(ctx, build, []string{"error: " + err.Error()})
 		c.setTemplatePhase(ctx, build.Spec.TemplateRef, sandboxv1.BuildPhaseError)
 		return
@@ -153,7 +156,9 @@ func (c *BuildController) runOne(ctx context.Context, build *sandboxv1.SandboxTe
 	build.Status.Phase = sandboxv1.BuildPhaseReady
 	build.Status.EndedAt = &now
 	build.Annotations = setAnnotation(build.Annotations, sandboxv1.TemplateBuildCacheAnnotation, buildCacheKey(build))
-	c.updateBuild(ctx, build)
+	if err := c.updateBuild(ctx, build); err != nil {
+		c.logf("build %s status: %v", build.Name, err)
+	}
 	c.setTemplateReady(ctx, build)
 	c.appendLogs(ctx, build, []string{"build finished: template " + build.Spec.TemplateRef + " is ready"})
 }
@@ -172,6 +177,32 @@ func (c *BuildController) claim(ctx context.Context, build *sandboxv1.SandboxTem
 
 // execute runs the build: cache check, build session, steps, start command.
 func (c *BuildController) execute(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
+	if err := validateBuildSpec(build); err != nil {
+		return err
+	}
+	// Per-build cache (§5.3): an identical step list on the same template
+	// short-circuits the run unless force is set. The cached artifact itself
+	// is M2; today the cache hit re-applies the template state.
+	if hit := c.cacheShortCircuit(ctx, build); hit {
+		return nil
+	}
+	sessionID, err := c.startBuildSession(ctx, build)
+	if err != nil {
+		return err
+	}
+	// The build session is destroyed when the build ends — success or
+	// failure (KIP-31 §8).
+	defer c.destroyBuildSession(sessionID)
+	if err := c.runSteps(ctx, build, sessionID); err != nil {
+		return err
+	}
+	return c.runStartCommand(ctx, build, sessionID)
+}
+
+// validateBuildSpec fails a build closed before any session exists: every
+// step must be a known, capturable instruction, and there must be something
+// to build.
+func validateBuildSpec(build *sandboxv1.SandboxTemplateBuild) error {
 	for i := range build.Spec.Steps {
 		if err := sandboxv1.ValidateStep(build.Spec.Steps[i]); err != nil {
 			return fmt.Errorf("step %d: %w", i, err)
@@ -183,44 +214,50 @@ func (c *BuildController) execute(ctx context.Context, build *sandboxv1.SandboxT
 	if len(build.Spec.Steps) == 0 && build.Spec.StartCmd == "" {
 		return fmt.Errorf("build has no steps and no start command; nothing to build")
 	}
+	return nil
+}
 
-	// Per-build cache (§5.3): an identical step list on the same template
-	// short-circuits the run unless force is set. The cached artifact itself
-	// is M2; today the cache hit re-applies the template state.
-	if !build.Spec.Force {
-		if hit, err := c.cacheHit(ctx, build); err == nil && hit != "" {
-			c.appendLogs(ctx, build, []string{fmt.Sprintf("cache hit: identical step list already built (%s); skipping execution", hit)})
-			return nil
-		}
+// cacheShortCircuit reports (and logs) a per-build cache hit: an identical
+// step list already finished on this template and force is not set.
+func (c *BuildController) cacheShortCircuit(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) bool {
+	if build.Spec.Force {
+		return false
 	}
+	hit, err := c.cacheHit(ctx, build)
+	if err != nil || hit == "" {
+		return false
+	}
+	c.appendLogs(ctx, build, []string{fmt.Sprintf("cache hit: identical step list already built (%s); skipping execution", hit)})
+	return true
+}
 
+// startBuildSession loads the template, creates the build sandbox and
+// records the session on the build.
+func (c *BuildController) startBuildSession(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) (string, error) {
 	tpl, err := c.loadTemplate(ctx, build.Spec.TemplateRef)
 	if err != nil {
-		return fmt.Errorf("load template: %w", err)
+		return "", fmt.Errorf("load template: %w", err)
 	}
-
 	sessionID, err := c.createBuildSession(ctx, build, tpl)
 	if err != nil {
-		return fmt.Errorf("create build session: %w", err)
+		return "", fmt.Errorf("create build session: %w", err)
 	}
 	build.Status.SessionID = sessionID
-	c.updateBuild(ctx, build)
-	c.appendLogs(ctx, build, []string{"build session " + sessionID + " created"})
-
-	// The build session is destroyed when the build ends — success or
-	// failure (KIP-31 §8).
-	defer func() {
-		dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if _, err := c.exec.DestroySession(dctx, &pb.DestroySessionRequest{SessionId: sessionID}); err != nil {
-			c.logf("destroy build session %s: %v", sessionID, err)
-		}
-	}()
-
-	if err := c.runSteps(ctx, build, sessionID); err != nil {
-		return err
+	if err := c.updateBuild(ctx, build); err != nil {
+		c.logf("build %s status: %v", build.Name, err)
 	}
-	return c.runStartCommand(ctx, build, sessionID)
+	c.appendLogs(ctx, build, []string{"build session " + sessionID + " created"})
+	return sessionID, nil
+}
+
+// destroyBuildSession tears the build sandbox down (bounded, best-effort —
+// the caller's error path must not be masked).
+func (c *BuildController) destroyBuildSession(sessionID string) {
+	dctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := c.exec.DestroySession(dctx, &pb.DestroySessionRequest{SessionId: sessionID}); err != nil {
+		c.logf("destroy build session %s: %v", sessionID, err)
+	}
 }
 
 // runSteps executes the translated steps in order. ENV/WORKDIR/USER mutate
@@ -283,7 +320,7 @@ func (c *BuildController) execStep(ctx context.Context, build *sandboxv1.Sandbox
 // write keeps it binary-safe; template payloads are small (the 512 MiB
 // per-file cap is the ceiling, not the norm).
 func (c *BuildController) stageFile(ctx context.Context, sessionID, hash string) error {
-	data, err := os.ReadFile(c.artifactsDir + "/" + hash) // hash is sha256-hex validated upstream
+	data, err := os.ReadFile(filepath.Join(c.artifactsDir, hash)) // hash is sha256-hex validated upstream
 	if err != nil {
 		return fmt.Errorf("staged file %s: %w (was the payload uploaded against its signed link?)", hash, err)
 	}
@@ -447,13 +484,20 @@ func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1
 	if build.Spec.ReadyCmd != "" {
 		_ = unstructured.SetNestedField(tpl.Object, build.Spec.ReadyCmd, "spec", "readyCmd")
 	}
+	// Status subresource: the spec fields ride Update, the status fields
+	// ride UpdateStatus with the RV the Update returned.
 	_ = unstructured.SetNestedField(tpl.Object, build.Status.Phase, "status", "phase")
 	_ = unstructured.SetNestedField(tpl.Object, build.Name, "status", "lastBuild")
 	// metav1.Time marshals to RFC3339 in JSON — the unstructured form needs
 	// that string, not the Unix seconds.
 	_ = unstructured.SetNestedField(tpl.Object, metav1.NewTime(c.now()).Format(time.RFC3339), "status", "builtAt")
-	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).Update(ctx, tpl, metav1.UpdateOptions{}); err != nil {
+	updated, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).Update(ctx, tpl, metav1.UpdateOptions{})
+	if err != nil {
 		c.logf("template %s update: %v", build.Spec.TemplateRef, err)
+		return
+	}
+	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
+		c.logf("template %s status: %v", build.Spec.TemplateRef, err)
 	}
 }
 
@@ -464,18 +508,45 @@ func (c *BuildController) setTemplatePhase(ctx context.Context, name, phase stri
 		return
 	}
 	_ = unstructured.SetNestedField(tpl.Object, phase, "status", "phase")
-	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).Update(ctx, tpl, metav1.UpdateOptions{}); err != nil {
-		c.logf("template %s update: %v", name, err)
+	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).UpdateStatus(ctx, tpl, metav1.UpdateOptions{}); err != nil {
+		c.logf("template %s status: %v", name, err)
 	}
 }
 
+// updateBuild writes the build's spec and status. It re-reads the record
+// first: the claim and every log append bump the resourceVersion, so a
+// write from a list-time object would conflict (409) and — with the error
+// ignored — leave the build stuck in Building. Spec and metadata ride
+// Update, status rides UpdateStatus (the CRD enables the status
+// subresource; a main-resource Update drops .status). The RV from the
+// UpdateStatus response is adopted back into the in-memory build so the
+// next write starts fresh.
 func (c *BuildController) updateBuild(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
+	fresh, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).Get(ctx, build.Name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	build.ResourceVersion = fresh.GetResourceVersion()
+	// Overlay the in-memory annotations onto the server's: the fresh record
+	// carries the log tail, the in-memory set may carry additions made since
+	// (the cache key is set just before this call in runOne).
+	build.Annotations = mergeAnnotations(fresh.GetAnnotations(), build.Annotations)
 	u, err := sandboxv1.SandboxTemplateBuildToUnstructured(build)
 	if err != nil {
 		return err
 	}
-	_, err = c.dyn.Resource(buildGVR).Namespace(c.namespace).Update(ctx, u, metav1.UpdateOptions{})
-	return err
+	updated, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	final, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	if final != nil && final.GetResourceVersion() != "" {
+		build.ResourceVersion = final.GetResourceVersion()
+	}
+	return nil
 }
 
 func (c *BuildController) appendLogs(ctx context.Context, build *sandboxv1.SandboxTemplateBuild, lines []string) {
@@ -491,9 +562,36 @@ func (c *BuildController) appendLogs(ctx context.Context, build *sandboxv1.Sandb
 	}
 	ann[sandboxv1.TemplateLogsAnnotation] = sandboxv1.EncodeTemplateLogs(merged)
 	u.SetAnnotations(ann)
-	if _, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+	updated, err := c.dyn.Resource(buildGVR).Namespace(c.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	if err != nil {
 		c.logf("build %s logs: %v", build.Name, err)
+		return
 	}
+	// Keep the in-memory build current: the annotation merge is the one
+	// place logs merge, and the adopted RV/annotations are what the next
+	// updateBuild re-reads anyway.
+	if updated != nil {
+		build.Annotations = updated.GetAnnotations()
+		if updated.GetResourceVersion() != "" {
+			build.ResourceVersion = updated.GetResourceVersion()
+		}
+	}
+}
+
+// mergeAnnotations overlays overlay onto base (overlay wins). The one
+// annotation merge point for build writes.
+func mergeAnnotations(base, overlay map[string]string) map[string]string {
+	if len(base) == 0 {
+		return overlay
+	}
+	merged := make(map[string]string, len(base)+len(overlay))
+	for k, v := range base {
+		merged[k] = v
+	}
+	for k, v := range overlay {
+		merged[k] = v
+	}
+	return merged
 }
 
 func setAnnotation(ann map[string]string, key, value string) map[string]string {

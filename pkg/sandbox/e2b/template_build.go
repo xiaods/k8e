@@ -48,6 +48,11 @@ import (
 // buildIDPattern constrains build IDs to DNS-1123-safe generated values.
 var buildIDPattern = regexp.MustCompile(`^[a-z0-9-]{1,128}$`)
 
+// templateFileHashPattern is the shared sha256-hex content address (the
+// api package owns the pattern; the file endpoints and the build
+// controller both reject anything else before it can reach a path).
+var templateFileHashPattern = sandboxv1.TemplateFileHashPattern
+
 // reservedTemplateNames are the KIP-18 runtime-class aliases a template name
 // may not take (KIP-31 §3: the alias wins, so a template of the same name
 // would be unreachable). "base" is the default-runtime alias.
@@ -61,11 +66,6 @@ var reservedTemplateNames = map[string]string{
 // e2bNamePattern is the E2B template name pattern (§1.3): ^[a-z0-9-_]+$/,
 // case-insensitive on the wire, lowercased before the check.
 var e2bNamePattern = regexp.MustCompile(`^[a-zA-Z0-9-_]{1,128}$`)
-
-// templateFileHashPattern constrains the content hash a file is addressed by
-// to a sha256 hex string — this is also the path-safety check for the
-// staging directory.
-var templateFileHashPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 // randomHex returns n random bytes hex-encoded (build IDs).
 func randomTemplateBuildID() string {
@@ -237,7 +237,15 @@ func (s *crdBuildStore) UpdateBuild(ctx context.Context, b *sandboxv1.SandboxTem
 	if err != nil {
 		return err
 	}
-	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	// The status subresource is enabled: spec and metadata ride Update,
+	// status rides UpdateStatus — a main-resource Update drops .status when
+	// the subresource is enabled. UpdateStatus carries the RV the Update
+	// returned so the pair does not conflict.
+	updated, err := s.dyn.Resource(buildGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	_, err = s.dyn.Resource(buildGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
 }
 
@@ -291,34 +299,40 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
+		// Create writes the initial status even with the subresource enabled.
 		_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).Create(ctx, u, metav1.CreateOptions{})
 		return err
 	}
 	// Merge onto the existing object so labels/annotations the apiserver
 	// manages (or other writers set) survive.
-	if ann := u.GetAnnotations(); len(ann) > 0 {
-		merged := existing.GetAnnotations()
-		if merged == nil {
-			merged = map[string]string{}
-		}
-		for k, v := range ann {
-			merged[k] = v
-		}
-		u.SetAnnotations(merged)
-	}
-	if lbl := u.GetLabels(); len(lbl) > 0 {
-		merged := existing.GetLabels()
-		if merged == nil {
-			merged = map[string]string{}
-		}
-		for k, v := range lbl {
-			merged[k] = v
-		}
-		u.SetLabels(merged)
-	}
+	u.SetAnnotations(mergeStringMaps(existing.GetAnnotations(), u.GetAnnotations()))
+	u.SetLabels(mergeStringMaps(existing.GetLabels(), u.GetLabels()))
 	u.SetResourceVersion(existing.GetResourceVersion())
-	_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	// Status subresource: Update (spec/metadata) then UpdateStatus with the
+	// RV the Update returned.
+	updated, err := s.dyn.Resource(templateGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	if err != nil {
+		return err
+	}
+	_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
+}
+
+// mergeStringMaps merges overrides over existing; existing keys not named
+// by overrides survive. One place for the annotation/label merge the
+// template writes need.
+func mergeStringMaps(existing, overrides map[string]string) map[string]string {
+	if len(overrides) == 0 {
+		return existing
+	}
+	merged := make(map[string]string, len(existing)+len(overrides))
+	for k, v := range existing {
+		merged[k] = v
+	}
+	for k, v := range overrides {
+		merged[k] = v
+	}
+	return merged
 }
 
 // artifactStore is the content-addressed staging area for uploaded COPY
@@ -470,20 +484,14 @@ func (s *Server) handleCreateTemplate(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("template name %q is a reserved runtime alias (%s); choose another name", req.Name, aliasList(reservedTemplateNames, rc))))
 		return
 	}
-	for i := range req.Steps {
-		if err := sandboxv1.ValidateStep(req.Steps[i]); err != nil {
-			s.writeControlError(w, apiError(http.StatusBadRequest, fmt.Sprintf("step %d: %v", i, err)))
-			return
-		}
-		if sandboxv1.IsSystemLevelStep(req.Steps[i]) {
-			s.writeControlError(w, apiError(http.StatusBadRequest, sandboxv1.SystemLevelStepMessage(req.Steps[i])))
-			return
-		}
+	if e := validateBuildStepList(req.Steps); e != nil {
+		s.writeControlError(w, e)
+		return
 	}
 	buildID := "bld-" + randomTemplateBuildID()
 	now := metav1.NewTime(time.Now())
 
-	tpl := templateRecordFromRequest(&req, name, tenant, now)
+	tpl := templateRecordFromRequest(&req, name, tenant, s.buildNamespace, now)
 	if err := s.builds.CreateOrUpdateTemplate(r.Context(), tpl); err != nil {
 		s.writeControlError(w, apiError(http.StatusInternalServerError, "create template: "+err.Error()))
 		return
@@ -537,11 +545,11 @@ func (s *Server) handleCreateTemplate(w http.ResponseWriter, r *http.Request) {
 // fromImage is recorded for provenance only — the build session runs the
 // standard sandbox image, because K8E captures the workspace, not the root
 // filesystem (§7 D2/D4).
-func templateRecordFromRequest(req *createTemplateRequest, normalizedName, tenant string, now metav1.Time) *sandboxv1.SandboxTemplate {
+func templateRecordFromRequest(req *createTemplateRequest, normalizedName, tenant, namespace string, now metav1.Time) *sandboxv1.SandboxTemplate {
 	tpl := &sandboxv1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              normalizedName,
-			Namespace:         "sandbox-matrix",
+			Namespace:         namespace,
 			Labels:            templateLabels(tenant),
 			CreationTimestamp: now,
 			Annotations: map[string]string{
@@ -730,6 +738,56 @@ func (s *Server) handleTemplateFilePut(w http.ResponseWriter, r *http.Request) {
 	jsonWriter(w, http.StatusOK, map[string]any{})
 }
 
+// validateBuildStepList is the step validation both build-creating
+// endpoints share: known types and argument shapes, then the system-level
+// refusal (KIP-31 §5.2).
+func validateBuildStepList(steps []sandboxv1.TemplateStep) *E2bError {
+	for i := range steps {
+		if err := sandboxv1.ValidateStep(steps[i]); err != nil {
+			return apiError(http.StatusBadRequest, fmt.Sprintf("step %d: %v", i, err))
+		}
+		if sandboxv1.IsSystemLevelStep(steps[i]) {
+			return apiError(http.StatusBadRequest, sandboxv1.SystemLevelStepMessage(steps[i]))
+		}
+	}
+	return nil
+}
+
+// triggerPhaseConflict returns the conflict error for a build that cannot
+// be triggered again (one-shot, E2B semantics); nil when runnable.
+func triggerPhaseConflict(phase, buildID string) *E2bError {
+	switch phase {
+	case sandboxv1.BuildPhaseBuilding:
+		return apiError(http.StatusConflict, "build "+buildID+" is already running")
+	case sandboxv1.BuildPhaseReady, sandboxv1.BuildPhaseExpired:
+		return apiError(http.StatusConflict, "build "+buildID+" is already finished ("+phase+"); request a new build")
+	}
+	return nil
+}
+
+// applyTriggerToBuild records the authoritative build spec on the build
+// record; empty request fields leave the recorded values.
+func applyTriggerToBuild(build *sandboxv1.SandboxTemplateBuild, req *triggerBuildRequest) {
+	if req.FromImage != "" {
+		build.Spec.FromImage = req.FromImage
+	}
+	if req.FromTemplate != "" {
+		build.Spec.FromTemplate = req.FromTemplate
+	}
+	if len(req.Steps) > 0 {
+		build.Spec.Steps = req.Steps
+	}
+	if req.StartCmd != "" {
+		build.Spec.StartCmd = req.StartCmd
+	}
+	if req.ReadyCmd != "" {
+		build.Spec.ReadyCmd = req.ReadyCmd
+	}
+	if req.Force {
+		build.Spec.Force = true
+	}
+}
+
 // handleTriggerBuild implements POST /v2/templates/{tid}/builds/{bid}: the
 // authoritative build spec (steps, from, start/ready commands), recorded on
 // the build; the leader-gated controller picks it up.
@@ -755,42 +813,15 @@ func (s *Server) handleTriggerBuild(w http.ResponseWriter, r *http.Request) {
 		s.writeControlError(w, apiError(http.StatusBadRequest, "invalid request body: "+err.Error()))
 		return
 	}
-	for i := range req.Steps {
-		if err := sandboxv1.ValidateStep(req.Steps[i]); err != nil {
-			s.writeControlError(w, apiError(http.StatusBadRequest, fmt.Sprintf("step %d: %v", i, err)))
-			return
-		}
-		if sandboxv1.IsSystemLevelStep(req.Steps[i]) {
-			s.writeControlError(w, apiError(http.StatusBadRequest, sandboxv1.SystemLevelStepMessage(req.Steps[i])))
-			return
-		}
-	}
-	switch build.Status.Phase {
-	case sandboxv1.BuildPhaseBuilding:
-		s.writeControlError(w, apiError(http.StatusConflict, "build "+buildID+" is already running"))
-		return
-	case sandboxv1.BuildPhaseReady, sandboxv1.BuildPhaseExpired:
-		s.writeControlError(w, apiError(http.StatusConflict, "build "+buildID+" is already finished ("+build.Status.Phase+"); request a new build"))
+	if e := validateBuildStepList(req.Steps); e != nil {
+		s.writeControlError(w, e)
 		return
 	}
-	if req.FromImage != "" {
-		build.Spec.FromImage = req.FromImage
+	if e := triggerPhaseConflict(build.Status.Phase, buildID); e != nil {
+		s.writeControlError(w, e)
+		return
 	}
-	if req.FromTemplate != "" {
-		build.Spec.FromTemplate = req.FromTemplate
-	}
-	if len(req.Steps) > 0 {
-		build.Spec.Steps = req.Steps
-	}
-	if req.StartCmd != "" {
-		build.Spec.StartCmd = req.StartCmd
-	}
-	if req.ReadyCmd != "" {
-		build.Spec.ReadyCmd = req.ReadyCmd
-	}
-	if req.Force {
-		build.Spec.Force = true
-	}
+	applyTriggerToBuild(build, &req)
 	// fromImageRegistry credentials are used for the build only and are
 	// never persisted (KIP-31 §8).
 	build.Status.Phase = sandboxv1.BuildPhasePending

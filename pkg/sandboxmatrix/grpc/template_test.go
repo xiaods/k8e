@@ -155,15 +155,7 @@ func TestResolveTemplate_Table(t *testing.T) {
 		map[string]string{"sandbox.k8e.io/tenant": "tenant-a"}, nil,
 		map[string]interface{}{"image": "reg.example.com/tenant:1"})
 
-	tests := []struct {
-		name       string
-		ref, tag   string
-		tenant     string
-		wantCode   codes.Code
-		wantRC     string
-		wantImage  string
-		wantErrMsg string
-	}{
+	tests := []resolveTemplateCase{
 		{name: "empty is default", ref: "", wantCode: codes.OK},
 		{name: "base is default", ref: "base", wantCode: codes.OK, wantRC: ""},
 		{name: "gvisor alias", ref: "gvisor", wantCode: codes.OK, wantRC: "gvisor"},
@@ -186,28 +178,46 @@ func TestResolveTemplate_Table(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tpl, err := o.resolveTemplate(ctx, tt.ref, tt.tag, tt.tenant)
-			if tt.wantCode == codes.OK {
-				if err != nil {
-					t.Fatalf("resolveTemplate(%q, %q): unexpected error: %v", tt.ref, tt.tag, err)
-				}
-				if tt.wantRC != "" && tpl.RuntimeClass != tt.wantRC {
-					t.Fatalf("runtime class: got %q, want %q", tpl.RuntimeClass, tt.wantRC)
-				}
-				if tt.wantImage != "" && tpl.Image != tt.wantImage {
-					t.Fatalf("image: got %q, want %q", tpl.Image, tt.wantImage)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("resolveTemplate(%q, %q): want %v, got nil", tt.ref, tt.tag, tt.wantCode)
-			}
-			if status.Code(err) != tt.wantCode {
-				t.Fatalf("resolveTemplate(%q, %q): got code %v, want %v (%v)", tt.ref, tt.tag, status.Code(err), tt.wantCode, err)
-			}
-			if tt.wantErrMsg != "" && status.Convert(err).Message() != tt.wantErrMsg {
-				t.Fatalf("error message: got %q, want %q", status.Convert(err).Message(), tt.wantErrMsg)
-			}
+			checkResolveTemplateCase(t, tt, tpl, err)
 		})
+	}
+}
+
+// resolveTemplateCase is one row of the KIP-31 §3 resolution matrix.
+type resolveTemplateCase struct {
+	name       string
+	ref, tag   string
+	tenant     string
+	wantCode   codes.Code
+	wantRC     string
+	wantImage  string
+	wantErrMsg string
+}
+
+// checkResolveTemplateCase asserts one resolution outcome, keeping the
+// table test itself free of the branching.
+func checkResolveTemplateCase(t *testing.T, tt resolveTemplateCase, tpl *resolvedTemplate, err error) {
+	t.Helper()
+	if tt.wantCode == codes.OK {
+		if err != nil {
+			t.Fatalf("resolveTemplate(%q, %q): unexpected error: %v", tt.ref, tt.tag, err)
+		}
+		if tt.wantRC != "" && tpl.RuntimeClass != tt.wantRC {
+			t.Fatalf("runtime class: got %q, want %q", tpl.RuntimeClass, tt.wantRC)
+		}
+		if tt.wantImage != "" && tpl.Image != tt.wantImage {
+			t.Fatalf("image: got %q, want %q", tpl.Image, tt.wantImage)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("resolveTemplate(%q, %q): want %v, got nil", tt.ref, tt.tag, tt.wantCode)
+	}
+	if status.Code(err) != tt.wantCode {
+		t.Fatalf("resolveTemplate(%q, %q): got code %v, want %v (%v)", tt.ref, tt.tag, status.Code(err), tt.wantCode, err)
+	}
+	if tt.wantErrMsg != "" && status.Convert(err).Message() != tt.wantErrMsg {
+		t.Fatalf("error message: got %q, want %q", status.Convert(err).Message(), tt.wantErrMsg)
 	}
 }
 
