@@ -790,3 +790,32 @@ func TestBuildControllerSubresourceSemantics(t *testing.T) {
 		t.Fatalf("template phase: got %q, want Ready", phase)
 	}
 }
+
+// TestBuildControllerEnvStepRecordsSpecEnv is the regression test for the
+// Code Rabbit critical on setTemplateReady: the effective env is a
+// map[string]string, which unstructured.SetNestedField's JSON deep-copy
+// cannot carry (it panics and kills the build goroutine). The env must land
+// in the template's spec.env via SetNestedStringMap.
+func TestBuildControllerEnvStepRecordsSpecEnv(t *testing.T) {
+	exec := &fakeExecutor{}
+	c, _ := newBuildTestController(t, exec)
+	seedBuild(t, c, "bld-env", "my-template", []sandboxv1.TemplateStep{
+		{Type: "RUN", Args: []string{"pip install requests"}},
+		{Type: "ENV", Args: []string{"PIP_CACHE_DIR", "/workspace/.cache"}},
+	})
+
+	c.scan(context.Background())
+
+	build := getBuild(t, c, "bld-env")
+	if build.Status.Phase != sandboxv1.BuildPhaseReady {
+		t.Fatalf("phase: got %q, want Ready (error: %s)", build.Status.Phase, build.Status.Error)
+	}
+	tpl, err := c.dyn.Resource(templateGVR).Namespace(sandboxNS).Get(context.Background(), "my-template", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env")
+	if env["PIP_CACHE_DIR"] != "/workspace/.cache" {
+		t.Fatalf("spec.env: %+v", env)
+	}
+}
