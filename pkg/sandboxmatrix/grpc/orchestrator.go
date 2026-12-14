@@ -513,6 +513,78 @@ func (o *Orchestrator) getMatrixConfig(ctx context.Context) (allowedHosts []stri
 	return raw, ttl, cpu, memory
 }
 
+// resolveCreateTenant resolves the tenant a session create runs under: the
+// request's tenant, the shared default when empty, and the caller's bound
+// tenant when the API key carries one. An explicit tenant that differs from
+// the bound one is rejected rather than silently rewritten, so the caller
+// notices the mismatch instead of filing the session under a tenant it
+// cannot see; an omitted tenant defaults to the bound one.
+func resolveCreateTenant(ctx context.Context, req *pb.CreateSessionRequest) (string, error) {
+	tenantID := req.TenantId
+	if tenantID == "" {
+		tenantID = defaultTenantID
+	}
+	if bound, ok := callerTenantFromContext(ctx); ok {
+		if req.TenantId != "" && req.TenantId != bound {
+			return "", status.Errorf(codes.PermissionDenied,
+				"API key is bound to tenant %q; requested tenant %q", bound, req.TenantId)
+		}
+		tenantID = bound
+	}
+	return tenantID, nil
+}
+
+// sessionParams carries the effective create parameters
+// createSessionWithTTL assembles from the request, the SandboxMatrix
+// defaults and — KIP-31 M0 — a resolved template. One struct so the template
+// application can be extracted behind the complexity gate without a
+// seven-value return.
+type sessionParams struct {
+	runtimeClass string
+	image        string
+	cpu          string
+	memory       string
+	allowedHosts []string
+	env          map[string]string
+	templateName string
+}
+
+// applyTemplate resolves the request's template reference and pins the
+// template's overrides onto the params (KIP-31 M0): runtime class, image,
+// resource limits, the egress allowlist fallback (an explicit request
+// allowlist wins) and the baked env (caller env wins per key). A
+// runtime-class alias or an absent reference pins nothing.
+func (o *Orchestrator) applyTemplate(ctx context.Context, req *pb.CreateSessionRequest, tenantID string, p *sessionParams) error {
+	if req.GetTemplate() == "" && req.GetTemplateTag() == "" {
+		return nil
+	}
+	tpl, err := o.resolveTemplate(ctx, req.GetTemplate(), req.GetTemplateTag(), tenantID)
+	if err != nil {
+		return err
+	}
+	if tpl == nil {
+		return nil
+	}
+	p.templateName = tpl.Name
+	if tpl.RuntimeClass != "" {
+		p.runtimeClass = tpl.RuntimeClass
+	}
+	if tpl.Image != "" {
+		p.image = tpl.Image
+	}
+	if tpl.CPU != "" {
+		p.cpu = tpl.CPU
+	}
+	if tpl.Memory != "" {
+		p.memory = tpl.Memory
+	}
+	if len(tpl.AllowedHosts) > 0 && len(p.allowedHosts) == 0 {
+		p.allowedHosts = tpl.AllowedHosts
+	}
+	p.env = mergeTemplateEnv(tpl.Env, req.Env)
+	return nil
+}
+
 func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateSessionRequest, ttl int, matrixDefaultHosts []string, matrixCPU, matrixMemory string) (*sandboxv1.SandboxSession, error) {
 	if err := validateSessionEnv(req.Env); err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "env: %v", err)
@@ -546,20 +618,9 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// (allowed hosts, sub-agent boundaries, listing) is tenant-based; storage
 	// no longer is: every session is PVC-backed now, because a warm claim
 	// carries its own pre-provisioned workspace claim.
-	tenantID := req.TenantId
-	if tenantID == "" {
-		tenantID = defaultTenantID
-	}
-	// A tenant-bound caller can only create sessions in its own tenant. An
-	// explicit, different tenant is rejected (rather than silently rewritten)
-	// so the caller notices the mismatch instead of filing the session under a
-	// tenant it cannot see. An omitted tenant defaults to the bound one.
-	if bound, ok := callerTenantFromContext(ctx); ok {
-		if req.TenantId != "" && req.TenantId != bound {
-			return nil, status.Errorf(codes.PermissionDenied,
-				"API key is bound to tenant %q; requested tenant %q", bound, req.TenantId)
-		}
-		tenantID = bound
+	tenantID, terr := resolveCreateTenant(ctx, req)
+	if terr != nil {
+		return nil, terr
 	}
 
 	// KIP-31 M0: resolve the template reference server-side, in the gateway,
@@ -567,36 +628,19 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// SandboxTemplate CRD is the single source of truth). A resolved template
 	// pins the image, runtime class and resources, bakes its env into the
 	// session (caller env wins per key) and fills the egress allowlist.
-	cpu, memory := matrixCPU, matrixMemory
-	sessionEnv := req.Env
-	resolvedTemplateName := ""
-	if req.GetTemplate() != "" || req.GetTemplateTag() != "" {
-		tpl, err := o.resolveTemplate(ctx, req.GetTemplate(), req.GetTemplateTag(), tenantID)
-		if err != nil {
-			return nil, err
-		}
-		if tpl != nil {
-			resolvedTemplateName = tpl.Name
-			if tpl.RuntimeClass != "" {
-				runtimeClass = tpl.RuntimeClass
-			}
-			if tpl.Image != "" {
-				image = tpl.Image
-			}
-			if tpl.CPU != "" {
-				cpu = tpl.CPU
-			}
-			if tpl.Memory != "" {
-				memory = tpl.Memory
-			}
-			if len(tpl.AllowedHosts) > 0 && len(allowedHosts) == 0 {
-				allowedHosts = tpl.AllowedHosts
-			}
-			sessionEnv = mergeTemplateEnv(tpl.Env, req.Env)
-		}
+	params := &sessionParams{
+		runtimeClass: runtimeClass,
+		image:        image,
+		cpu:          matrixCPU,
+		memory:       matrixMemory,
+		allowedHosts: allowedHosts,
+		env:          req.Env,
 	}
-	if len(allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
-		allowedHosts = matrixDefaultHosts
+	if err := o.applyTemplate(ctx, req, tenantID, params); err != nil {
+		return nil, err
+	}
+	if len(params.allowedHosts) == 0 && len(matrixDefaultHosts) > 0 {
+		params.allowedHosts = matrixDefaultHosts
 	}
 
 	session := &sandboxv1.SandboxSession{
@@ -604,12 +648,12 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 		ObjectMeta: metav1.ObjectMeta{Name: sessionID, Namespace: o.namespace},
 		Spec: sandboxv1.SandboxSessionSpec{
 			TenantID:     tenantID,
-			AllowedHosts: allowedHosts,
-			RuntimeClass: runtimeClass,
+			AllowedHosts: params.allowedHosts,
+			RuntimeClass: params.runtimeClass,
 			Depth:        0,
-			Env:          sessionEnv,
+			Env:          params.env,
 			SecretRefs:   pbSecretRefsToAPI(req.SecretRefs),
-			TemplateRef:  resolvedTemplateName,
+			TemplateRef:  params.templateName,
 		},
 	}
 	// Use the CREATED object (with its assigned resourceVersion) for the
@@ -631,7 +675,7 @@ func (o *Orchestrator) createSessionWithTTL(ctx context.Context, req *pb.CreateS
 	// dedicated session PVC attached. A running pod's volumes are fixed at boot,
 	// so persistency cannot be added after the fact — the pool exists to make it
 	// cheap.
-	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, runtimeClass, "" /* claim-or-provision */, cpu, memory, image)
+	pod, pvcName, err := o.claimOrCreatePod(ctx, sessionID, params.runtimeClass, "" /* claim-or-provision */, params.cpu, params.memory, params.image)
 	if err != nil {
 		// A failed claim leaves two objects behind: the session CRD created
 		// above, and (on the cold path) the workspace PVC that
