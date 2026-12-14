@@ -132,41 +132,52 @@ func newBuildTestDyn(t *testing.T) *dynfake.FakeDynamicClient {
 func newStrictBuildDyn(t *testing.T) *dynfake.FakeDynamicClient {
 	t.Helper()
 	dyn := newBuildTestDyn(t)
-	dropStatus := func(obj *unstructured.Unstructured) {
-		delete(obj.Object, "status")
-	}
-	for _, resource := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
-		res := resource
-		dyn.PrependReactor("create", res, func(action k8stesting.Action) (bool, runtime.Object, error) {
-			dropStatus(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured))
-			return false, nil, nil
-		})
-		dyn.PrependReactor("update", res, func(action k8stesting.Action) (bool, runtime.Object, error) {
-			if action.GetSubresource() != "" {
-				return false, nil, nil // /status writes are accepted as-is
-			}
-			obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
-			// Read the stored object through the tracker directly: the fake's
-			// Invokes holds its lock while reactors run, so a nested client
-			// call would deadlock.
-			stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					dropStatus(obj)
-					return false, nil, nil
-				}
-				return true, nil, err
-			}
-			storedU := stored.(*unstructured.Unstructured)
-			if st, ok := storedU.Object["status"]; ok {
-				obj.Object["status"] = runtime.DeepCopyJSONValue(st)
-			} else {
-				delete(obj.Object, "status")
-			}
-			return false, nil, nil
-		})
-	}
+	installStrictReactors(dyn)
 	return dyn
+}
+
+// installStrictReactors wires the subresource-semantics reactors onto the
+// fake for both template CRDs.
+func installStrictReactors(dyn *dynfake.FakeDynamicClient) {
+	for _, resource := range []string{"sandboxtemplatebuilds", "sandboxtemplates"} {
+		dyn.PrependReactor("create", resource, strictCreateReactor)
+		dyn.PrependReactor("update", resource, strictUpdateReactor(dyn))
+	}
+}
+
+// strictCreateReactor models PrepareForCreate on the main resource: the
+// incoming status is deleted.
+func strictCreateReactor(action k8stesting.Action) (bool, runtime.Object, error) {
+	delete(action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured).Object, "status")
+	return false, nil, nil
+}
+
+// strictUpdateReactor models the main-resource Update: the incoming status
+// is replaced with the stored one (only /status writes status); /status
+// writes pass through. Reads go through the tracker directly — Invokes
+// holds the fake's lock while reactors run, so a nested client call would
+// deadlock.
+func strictUpdateReactor(dyn *dynfake.FakeDynamicClient) k8stesting.ReactionFunc {
+	return func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "" {
+			return false, nil, nil
+		}
+		obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
+		stored, err := dyn.Tracker().Get(action.GetResource(), action.GetNamespace(), obj.GetName(), metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				delete(obj.Object, "status")
+				return false, nil, nil
+			}
+			return true, nil, err
+		}
+		if st, ok := stored.(*unstructured.Unstructured).Object["status"]; ok {
+			obj.Object["status"] = runtime.DeepCopyJSONValue(st)
+		} else {
+			delete(obj.Object, "status")
+		}
+		return false, nil, nil
+	}
 }
 
 // seedBuild plants a Pending build (and its template) in the fake.

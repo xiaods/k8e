@@ -669,60 +669,80 @@ func TestCRDBuildStoreSubresourceSemantics(t *testing.T) {
 // instead of overwriting the template (the CRD store and the in-memory one
 // share the contract).
 func TestCreateOrUpdateTemplateOwnership(t *testing.T) {
-	newTemplate := func(tenant string) *sandboxv1.SandboxTemplate {
-		return &sandboxv1.SandboxTemplate{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:   "my-template",
-				Labels: templateLabels(tenant),
-				Annotations: map[string]string{
-					sandboxv1.TemplateAliasAnnotation: "my-template",
-				},
-			},
-			Spec: sandboxv1.SandboxTemplateSpec{Image: "reg.example.com/img:1"},
-		}
-	}
-
 	t.Run("same owner rebuilds", func(t *testing.T) {
-		store := newMemBuildStore()
-		if err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("acme")); err != nil {
-			t.Fatal(err)
-		}
-		again := newTemplate("acme")
-		again.Spec.Image = "reg.example.com/img:2"
-		if err := store.CreateOrUpdateTemplate(context.Background(), again); err != nil {
-			t.Fatalf("same-owner rebuild: %v", err)
-		}
-		if got := store.tpl["my-template"].Spec.Image; got != "reg.example.com/img:2" {
-			t.Fatalf("rebuild did not land: %q", got)
-		}
+		expectSameOwnerRebuild(t, newMemBuildStore())
 	})
-
 	t.Run("another tenant is refused", func(t *testing.T) {
-		store := newMemBuildStore()
-		if err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("acme")); err != nil {
-			t.Fatal(err)
-		}
-		err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("other"))
-		if err == nil {
-			t.Fatal("cross-tenant overwrite must be refused")
-		}
-		if got := store.tpl["my-template"].Spec.Image; got != "reg.example.com/img:1" {
-			t.Fatalf("template was overwritten: %q", got)
-		}
+		expectCrossTenantRefused(t, newMemBuildStore())
 	})
-
 	t.Run("unlabelled template belongs to the default tenant", func(t *testing.T) {
-		store := newMemBuildStore()
-		if err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("")); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("default")); err != nil {
-			t.Fatalf("default-tenant rebuild: %v", err)
-		}
-		if err := store.CreateOrUpdateTemplate(context.Background(), newTemplate("other")); err == nil {
-			t.Fatal("cross-tenant overwrite of an unlabelled template must be refused")
-		}
+		expectUnlabelledDefaultTenant(t, newMemBuildStore())
 	})
+}
+
+// ownershipTemplate is the template record the ownership tests write.
+func ownershipTemplate(tenant string) *sandboxv1.SandboxTemplate {
+	return &sandboxv1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "my-template",
+			Labels: templateLabels(tenant),
+			Annotations: map[string]string{
+				sandboxv1.TemplateAliasAnnotation: "my-template",
+			},
+		},
+		Spec: sandboxv1.SandboxTemplateSpec{Image: "reg.example.com/img:1"},
+	}
+}
+
+// expectSameOwnerRebuild: a rebuild under the same name from the same
+// tenant lands.
+func expectSameOwnerRebuild(t *testing.T, store *memBuildStore) {
+	t.Helper()
+	ctx := context.Background()
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("acme")); err != nil {
+		t.Fatal(err)
+	}
+	again := ownershipTemplate("acme")
+	again.Spec.Image = "reg.example.com/img:2"
+	if err := store.CreateOrUpdateTemplate(ctx, again); err != nil {
+		t.Fatalf("same-owner rebuild: %v", err)
+	}
+	if got := store.tpl["my-template"].Spec.Image; got != "reg.example.com/img:2" {
+		t.Fatalf("rebuild did not land: %q", got)
+	}
+}
+
+// expectCrossTenantRefused: a rebuild from another tenant is refused and
+// the template keeps its original spec.
+func expectCrossTenantRefused(t *testing.T, store *memBuildStore) {
+	t.Helper()
+	ctx := context.Background()
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("acme")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("other")); err == nil {
+		t.Fatal("cross-tenant overwrite must be refused")
+	}
+	if got := store.tpl["my-template"].Spec.Image; got != "reg.example.com/img:1" {
+		t.Fatalf("template was overwritten: %q", got)
+	}
+}
+
+// expectUnlabelledDefaultTenant: an unlabelled template is owned by the
+// default tenant — the default-tenant rebuild lands, another tenant's does
+// not.
+func expectUnlabelledDefaultTenant(t *testing.T, store *memBuildStore) {
+	t.Helper()
+	ctx := context.Background()
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("default")); err != nil {
+		t.Fatalf("default-tenant rebuild: %v", err)
+	}
+	if err := store.CreateOrUpdateTemplate(ctx, ownershipTemplate("other")); err == nil {
+		t.Fatal("cross-tenant overwrite of an unlabelled template must be refused")
+	}
 }
 
 // TestBuildLogsCursorAcrossRotation pins the logsOffset translation: the
