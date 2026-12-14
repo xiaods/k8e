@@ -167,10 +167,25 @@ func (s *Server) sessionView(r *http.Request, sess *pb.GetSessionResponse) map[s
 	return map[string]any{
 		"sandboxID":       sess.SessionId,
 		"clientID":        s.nodeID,
-		"templateID":      s.templateIDFor(sess.RuntimeClass),
+		"templateID":      s.viewTemplateID(sess),
 		"envdVersion":     EnvdVersion,
 		"envdAccessToken": s.mintEnvdAccess(sess.SessionId, tenantFromContext(r.Context())),
 	}
+}
+
+// viewTemplateID reports the template reference a sandbox was created from
+// (KIP-31 §6.3: the views' templateID reports the reference, not the runtime
+// class). The registry entry is the first source; the session's recorded
+// spec.templateRef (surfaced on GetSession) the second — it survives a
+// registry restart — and the runtime-class inverse the last resort.
+func (s *Server) viewTemplateID(sess *pb.GetSessionResponse) string {
+	if e, ok := s.registry.get(sess.SessionId); ok && e.templateRef != "" {
+		return e.templateRef
+	}
+	if sess.GetTemplate() != "" {
+		return sess.GetTemplate()
+	}
+	return s.templateIDFor(sess.RuntimeClass)
 }
 
 // infoView is what getInfo and list answer with.
@@ -189,7 +204,7 @@ func (s *Server) infoView(sess *pb.GetSessionResponse, state sandboxState) map[s
 	view := map[string]any{
 		"sandboxID":   sess.SessionId,
 		"clientID":    s.nodeID,
-		"templateID":  s.templateIDFor(sess.RuntimeClass),
+		"templateID":  s.viewTemplateID(sess),
 		"metadata":    meta,
 		"state":       state,
 		"startedAt":   created.Format(time.RFC3339),

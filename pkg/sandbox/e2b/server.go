@@ -15,6 +15,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/sirupsen/logrus"
 	"github.com/xiaods/k8e/pkg/sandbox/client"
+	sandboxv1 "github.com/xiaods/k8e/pkg/sandboxmatrix/api/v1alpha1"
 )
 
 // tenantContextKey carries the authenticated E2B API key's tenant binding
@@ -54,6 +55,20 @@ type Server struct {
 
 	registry  stateStore
 	processes *ProcessTable
+
+	// templates is the KIP-31 M0 template registry (read-only); nil disables
+	// the registry endpoints.
+	templates TemplateRegistry
+
+	// builds is the KIP-31 M1 build store (SandboxTemplateBuild records);
+	// nil disables the build endpoints (they answer 503).
+	builds BuildStore
+	// artifacts is the content-addressed staging area for uploaded COPY
+	// payloads; nil disables the file endpoints.
+	artifacts *artifactStore
+	// buildNamespace is the namespace build CRDs live in (the sandbox
+	// namespace, resolved like every other consumer).
+	buildNamespace string
 
 	// ptys maps the E2B-facing session-leader pid to its canonical
 	// terminal_id (KIP-19). The E2B SDK addresses pty handles by pid;
@@ -104,6 +119,21 @@ type Config struct {
 	// Defaults to an in-memory store; the embedded k8e-server mode injects a
 	// CRD-backed store so multi-node control planes share state.
 	StateStore stateStore
+	// Templates is the read-only template registry behind the KIP-31 M0
+	// registry endpoints (GET /v2/templates, GET /templates/aliases/{alias}).
+	// Nil disables those endpoints (they answer 503) — the create path's
+	// template resolution lives in the gateway and keeps working.
+	Templates TemplateRegistry
+	// Builds is the KIP-31 M1 build store behind the build endpoints
+	// (POST /v3/templates and friends). Nil disables those endpoints (503).
+	Builds BuildStore
+	// TemplateArtifactsDir is the content-addressed staging dir for uploaded
+	// COPY payloads. Empty resolves like every consumer of the artifact
+	// store: env, then the default under the system temp dir.
+	TemplateArtifactsDir string
+	// Namespace is the sandbox namespace the build CRDs live in
+	// (--sandbox-namespace). Empty means sandbox-matrix.
+	Namespace string
 }
 
 // NewServer builds an E2B server against the given gateway.
@@ -162,10 +192,22 @@ func NewServer(cfg Config, gw Gateway) *Server {
 		runtimes:        runtimes,
 		registry:        registry,
 		processes:       NewProcessTable(),
+		templates:       cfg.Templates,
+		builds:          cfg.Builds,
+		buildNamespace:  cfg.Namespace,
 		ptys:            map[int]*ptyRow{},
 		sandboxd:        newSandboxdClient(gw),
 		lastErr:         map[string]error{},
 		logf:            func(format string, args ...any) { logrus.Infof("e2b: "+format, args...) },
+	}
+	// The artifact store is created best-effort: a staging dir that cannot
+	// be created disables the file endpoints (503) while the rest of the
+	// build API keeps working.
+	artifacts, err := newArtifactStore(sandboxv1.ResolveTemplateArtifactsDir(cfg.TemplateArtifactsDir))
+	if err != nil {
+		logrus.Warnf("e2b: template artifact store unavailable (%v); /templates/{{id}}/files/{{hash}} answers 503", err)
+	} else {
+		s.artifacts = artifacts
 	}
 	return s
 }
@@ -274,6 +316,21 @@ func registerControlRoutes(r *mux.Router, s *Server) {
 	r.HandleFunc("/sandboxes/{id}/resume", auth(s.handleResume)).Methods(http.MethodPost)
 	r.HandleFunc("/sandboxes/{id}/metrics", auth(s.handleMetrics)).Methods(http.MethodGet)
 	r.HandleFunc("/v2/sandboxes", auth(s.handleList)).Methods(http.MethodGet)
+	// KIP-31 M0 template registry endpoints: read-only, same auth and error
+	// dialect as the rest of the control plane.
+	r.HandleFunc("/v2/templates", auth(s.handleListTemplates)).Methods(http.MethodGet)
+	r.HandleFunc("/templates/aliases/{alias}", auth(s.handleTemplateAlias)).Methods(http.MethodGet)
+	// KIP-31 M4 lifecycle slice: tenant-scoped template delete (the CLI's
+	// `template rm` drives it).
+	r.HandleFunc("/v2/templates/{templateID}", auth(s.handleDeleteTemplate)).Methods(http.MethodDelete)
+	// KIP-31 M1 build API. The file route carries both the GET (upload link,
+	// API-key auth) and the PUT (the SDK's tar upload, signature auth — the
+	// signed URL is the capability), so it is registered unwrapped and
+	// dispatches itself.
+	r.HandleFunc("/v3/templates", auth(s.handleCreateTemplate)).Methods(http.MethodPost)
+	r.HandleFunc("/templates/{templateID}/files/{hash}", s.templateFileRoute).Methods(http.MethodGet, http.MethodPut)
+	r.HandleFunc("/v2/templates/{templateID}/builds/{buildID}", auth(s.handleTriggerBuild)).Methods(http.MethodPost)
+	r.HandleFunc("/templates/{templateID}/builds/{buildID}/status", auth(s.handleBuildStatus)).Methods(http.MethodGet)
 	r.NotFoundHandler = http.HandlerFunc(s.controlNotFound)
 }
 

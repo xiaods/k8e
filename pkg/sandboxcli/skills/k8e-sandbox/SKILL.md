@@ -339,8 +339,12 @@ k8e-sandbox-cli connect --endpoint <server-ip>:50051 --apikey <64-hex key> --ca-
 | `k8e-sandbox-cli doctor` | Self-check gateway / certs / skill install / PATH (`--json`, `--fix`) |
 | `k8e-sandbox-cli mcp-serve` | Serve the sandbox MCP endpoint for MCP-capable agents (`--listen`, `--gateway`, TLS + API-key flags) |
 | `k8e-sandbox-cli status` | Gateway + session probe |
-| `k8e-sandbox-cli run <code>` | Exec in sandbox (`--lang`, `--timeout` seconds — default 30, `--raw`, `--session-id`, `--tenant`, `--background`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`, `--allowed-hosts`) |
-| `k8e-sandbox-cli create` | Manual session (`--runtime`, `--env`, `--secret`, `--allowed-hosts`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`) |
+| `k8e-sandbox-cli run <code>` | Exec in sandbox (`--lang`, `--timeout` seconds — default 30, `--raw`, `--session-id`, `--tenant`, `--template`, `--background`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`, `--allowed-hosts`) |
+| `k8e-sandbox-cli create` | Manual session (`--runtime`, `--template`, `--env`, `--secret`, `--allowed-hosts`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`) |
+| `k8e-sandbox-cli template list` | List templates visible to your tenant |
+| `k8e-sandbox-cli template show <name>` | Show a template (by E2B name or alias) |
+| `k8e-sandbox-cli template build <file>` | Build a template from a JSON or Dockerfile-ish file (`--timeout` seconds) |
+| `k8e-sandbox-cli template rm <name>` | Delete a template (build records are kept) |
 | `k8e-sandbox-cli get <sid>` | Session introspection (phase, runtime, env keys) |
 | `k8e-sandbox-cli sessions` | List sessions |
 | `k8e-sandbox-cli write/read/list` | Workspace files (`write --mode`, `read --raw`); `list --since <unix-ts>` returns only files modified after that timestamp |
@@ -418,6 +422,30 @@ k8e-sandbox-cli allow-hosts --clear          # fall back to cluster defaults
 | Auto (default) | `run` without session id | `~/.k8e/sandbox/default/state.json` |
 | Tenant | `--tenant my-project` | `~/.k8e/sandbox/{tenant}/state.json` |
 | Manual | `create` → `run --session-id` → `destroy` | none |
+
+## Templates (KIP-31)
+
+A template is a named, reusable environment (image, runtime, env, seeded
+`/workspace`). Sessions record the template they came from — `get <sid>`
+reports it as `template`.
+
+- **Create from a template**: `create --template my-template` (or
+  `run --template my-template` for auto-created sessions). `--template gvisor`
+  etc. stay runtime-class aliases; `base` means the default runtime.
+- **Replace a session's template**: re-issue the E2B create with the same
+  `metadata.name` and a different `templateID` — the old sandbox is destroyed
+  and recreated under the new template (same template = idempotent reacquire).
+- **List / show**: `template list` (tenant-scoped), `template show <name>`.
+- **Build**: `template build <file>` — the file is the E2B template JSON or
+  Dockerfile-ish (`FROM`/`RUN`/`COPY`/`ENV`/`WORKDIR`/`USER`, `CMD` as the
+  start command; COPY sources are read relative to the file and uploaded).
+  The command POSTs the build, uploads COPY payloads, triggers and polls
+  until ready/error.
+- **Delete**: `template rm <name>` (build records are kept).
+
+Template commands speak HTTP to the e2b control plane (`--url` /
+`K8E_SANDBOX_E2B_URL`, default `http://127.0.0.1:3676`) with the same API
+key.
 
 ## Egress
 

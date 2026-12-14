@@ -10,6 +10,8 @@ import (
 	"sync"
 
 	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // fakeGateway is an in-memory Gateway for tests, modeling the k8e gateway's
@@ -26,6 +28,17 @@ type fakeGateway struct {
 	created   []*pb.CreateSessionRequest
 	readPaths []string
 	writeLog  []string
+
+	// templates are the template references the fake gateway resolves
+	// (KIP-31 M0): a request carrying an unknown Template is rejected with
+	// codes.NotFound, mirroring the real gateway. Runtime-class requests are
+	// unaffected.
+	templates map[string]bool
+
+	// templateAliases maps alias spellings to the CRD name the gateway
+	// resolver records on the session (KIP-31 §3): an e2b-alias need not
+	// normalize to the CRD name it points at.
+	templateAliases map[string]string
 
 	// createErr, when set, is returned by CreateSession (capacity tests).
 	createErr error
@@ -55,12 +68,13 @@ type fakeGateway struct {
 
 func newFakeGateway() *fakeGateway {
 	return &fakeGateway{
-		sessions: map[string]*pb.GetSessionResponse{},
-		files:    map[string]string{},
-		exposed:  map[string][]int32{},
-		execOut:  map[string]*pb.ExecResponse{},
-		streams:  map[string][]*pb.ExecStreamResponse{},
-		getErrs:  map[string]error{},
+		sessions:  map[string]*pb.GetSessionResponse{},
+		files:     map[string]string{},
+		exposed:   map[string][]int32{},
+		execOut:   map[string]*pb.ExecResponse{},
+		streams:   map[string][]*pb.ExecStreamResponse{},
+		getErrs:   map[string]error{},
+		templates: map[string]bool{},
 	}
 }
 
@@ -69,6 +83,17 @@ func (f *fakeGateway) CreateSession(ctx context.Context, req *pb.CreateSessionRe
 	defer f.mu.Unlock()
 	if f.createErr != nil {
 		return nil, f.createErr
+	}
+	// KIP-31 M0: the gateway resolves the template reference. An unknown one
+	// is NotFound in the shared dialect ("template 'x' not found"). An alias
+	// spelling resolves to the CRD name the session records.
+	resolvedTemplate := req.GetTemplate()
+	if resolvedTemplate != "" {
+		if crdName, aliased := f.templateAliases[resolvedTemplate]; aliased {
+			resolvedTemplate = crdName
+		} else if _, known := f.templates[resolvedTemplate]; !known {
+			return nil, status.Errorf(codes.NotFound, "template '%s' not found", req.GetTemplate())
+		}
 	}
 	id := req.SessionId
 	if id == "" {
@@ -80,6 +105,7 @@ func (f *fakeGateway) CreateSession(ctx context.Context, req *pb.CreateSessionRe
 		RuntimeClass: req.RuntimeClass,
 		PodIp:        "10.0.0.1",
 		TenantId:     req.TenantId,
+		Template:     resolvedTemplate,
 	}
 	f.created = append(f.created, req)
 	return &pb.CreateSessionResponse{SessionId: id}, nil

@@ -81,6 +81,10 @@ type e2bState struct {
 	Metadata     map[string]string `json:"metadata,omitempty"`
 	RuntimeName  string            `json:"runtimeName,omitempty"`
 	PausedByUser bool              `json:"pausedByUser,omitempty"`
+	// TemplateRef is the KIP-31 template reference the sandbox was created
+	// from; without persisting it the views fall back to the runtime-class
+	// inverse ("base") after a restart.
+	TemplateRef string `json:"templateRef,omitempty"`
 }
 
 func (s *crdStateStore) entry(e *e2bState) *registryEntry {
@@ -92,6 +96,7 @@ func (s *crdStateStore) entry(e *e2bState) *registryEntry {
 		metadata:     e.Metadata,
 		runtimeName:  e.RuntimeName,
 		pausedByUser: e.PausedByUser,
+		templateRef:  e.TemplateRef,
 	}
 }
 
@@ -101,6 +106,7 @@ func (s *crdStateStore) state(ent *registryEntry) *e2bState {
 		Metadata:     ent.metadata,
 		RuntimeName:  ent.runtimeName,
 		PausedByUser: ent.pausedByUser,
+		TemplateRef:  ent.templateRef,
 	}
 	if !ent.deadlineAt.IsZero() {
 		st.DeadlineAt = ent.deadlineAt.Format(time.RFC3339)
@@ -251,6 +257,34 @@ func (s *crdStateStore) del(sandboxID string) {
 	delete(ann, e2bTokenAnnotation)
 	u.SetAnnotations(ann)
 	_, _ = s.dyn.Resource(sessionGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{})
+	s.mu.Lock()
+	for k, v := range s.byName {
+		if v == sandboxID {
+			delete(s.byName, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
+// disown releases the metadata.name claim of a sandbox whose destroy failed
+// (replacement path) while keeping its state annotation: the E2B GC keeps
+// retrying the destroy (ids() still lists it), and the released name cannot
+// re-block the replacement.
+func (s *crdStateStore) disown(sandboxID string) {
+	ctx := context.Background()
+	u := s.getSession(ctx, sandboxID)
+	if u == nil {
+		return
+	}
+	ann := u.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	delete(ann, e2bNameIndexAnnotation)
+	u.SetAnnotations(ann)
+	if _, err := s.dyn.Resource(sessionGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+		return
+	}
 	s.mu.Lock()
 	for k, v := range s.byName {
 		if v == sandboxID {

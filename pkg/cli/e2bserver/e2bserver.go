@@ -69,6 +69,18 @@ func Run(app *cli.Context) error {
 	}
 	logrus.Infof("e2b-server: E2B state store: %T", store)
 
+	// KIP-31 M0: best-effort template registry for the read-only registry
+	// endpoints; when it cannot be built they answer 503 and everything else
+	// keeps working.
+	templates, terr := sandboxe2b.NewTemplateRegistryFromConfig(sandboxe2b.TemplateRegistryOptions{
+		Kubeconfig: cfg.Kubeconfig,
+		Namespace:  cfg.Namespace,
+	})
+	if terr != nil {
+		logrus.Warnf("e2b-server: template registry unavailable (%v); /v2/templates answers 503", terr)
+		templates = nil
+	}
+
 	srv := sandboxe2b.NewServer(sandboxe2b.Config{
 		Listen:                cfg.Listen,
 		Endpoint:              cfg.Endpoint,
@@ -80,6 +92,7 @@ func Run(app *cli.Context) error {
 		DefaultDiskMB:         cfg.DefaultDiskMB,
 		AllowedRuntimeClasses: cfg.AllowedRuntimeClasses,
 		StateStore:            store,
+		Templates:             templates,
 	}, gw)
 
 	if err := srv.Start(ctx); err != nil && !errors.Is(err, context.Canceled) {

@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-10-20 | Proposed — M0 (template registry) is the ship-first slice; M1–M3 add the E2B build API, the golden workspace and the start command; M4–M5 add tags/cache/lifecycle and the native (non-E2B) surface |
+| @xiaods | 2026-10-20 | Partially implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped. Still open: M2 golden-workspace export + seeding, M3 per-session start/ready gating, the build TTL reaper, the build concurrency gate, the tags APIs and an e2e template-build gate. Honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation); the replacement addendum below records the one semantic the KIP body did not cover |
 
 ## Summary
 
@@ -298,9 +298,9 @@ gRPC surface gets templates for free — §6.2):
 | `base` (or empty) | the default template | the cluster's default image + default runtime class |
 | `gvisor` / `kata` / `firecracker` | **legacy** (KIP-18) runtime-class aliases | still accepted — a runtime class, unchanged behaviour |
 | `my-template` | a template named `my-template` | `SandboxTemplate` named `my-template` in the sandbox namespace, tenant-scoped |
-| `my-template:v1` | a tagged template | the template whose `status.tags` contains `v1` (or `spec.tags`) |
-| `my-template:<buildID>` | a pinned build | the `SandboxTemplateBuild` with that ID, resolved to the template + workspace digest it produced |
-| `project/my-template` | a project-scoped template | the template whose `sandbox.k8e.io/project` label matches; the default project is the caller's tenant |
+| `my-template:v1` | a tagged template | the template whose `status.tags` contains `v1` (or `spec.tags`) — **tag matching only; the `:<buildID>` pinned-build form below is unimplemented** |
+| `my-template:<buildID>` | a pinned build | **unimplemented (divergence)** — the resolver treats the suffix as a tag and matches it against the template's tags; a build ID that is not also a tag 404s rather than resolving to the build's template + workspace digest |
+| `project/my-template` | a project-scoped template | **unimplemented (divergence, see D6)** — the resolver does not read a `sandbox.k8e.io/project` label; templates are tenant-scoped only, and a `project/name` reference 404s unless a template of that literal normalized name exists |
 | unknown | — | `404 {code, message: "template 'x' not found"}` — unchanged from KIP-18 |
 
 **Name normalization.** E2B names allow `_` and are lowercased; K8s object
@@ -309,7 +309,10 @@ names are DNS-1123 (no `_`). The resolver normalizes an incoming reference
 the template's `metadata.annotations["sandbox.k8e.io/e2b-alias"]`, so an E2B
 name still resolves to the same template. Two templates whose normalized names
 collide are rejected at creation time (422) rather than silently shadowing
-each other.
+each other. (M1 status: a colliding name currently **updates** the existing
+template rather than 422-ing — the update-in-place is safe because the alias
+annotation still resolves to the same object; the explicit rejection is a
+follow-up.)
 
 **Backward compatibility.** The runtime-class aliases stay exactly as they are
 today, so an existing KIP-18 deployment is unaffected. The three runtime-class
@@ -426,6 +429,28 @@ promise observable: `Sandbox.create(...)` returns only when the port is up,
 which is the E2B behaviour users depend on, minus the ~80 ms snapshot restore
 (K8E pays a process start instead).
 
+## 4a. Replacement addendum — template change replaces the sandbox
+
+Not in the original KIP body; added because the issue's "替换 template"
+requirement needed a pragmatic shape. The E2B idempotent-create extension
+(`metadata.name` acquires) grows one rule:
+
+- **Same template → idempotent reacquire** (unchanged): deadline extended
+  like a connect.
+- **Different template → replace**: the live sandbox under that name is
+  destroyed and recreated under the new template — the Round 1 resolver
+  applies the new image/env/startCmd.
+
+The comparison is normalized (trim, lowercase, `_` → `-`, tag stripped)
+against the template the session records (`SandboxSession.spec.templateRef`,
+surfaced as `template` on `GetSession` — `get`/`show` report where a session
+came from). `my_template` and `my-template:v1` name the same template as
+`my-template`; a **tag-only change is not detected** — the session records
+the resolved template name, not the tag.
+
+Implemented in `pkg/sandbox/e2b/control.go` (`reacquireByKey`),
+table-tested both paths.
+
 ## 5. The build service (M1–M2)
 
 ### 5.1 Flow
@@ -536,6 +561,21 @@ Mounted on the same control-plane router as KIP-18's routes
 (`GetTranscript`, KIP-16 M4) sliced at the cursor — the same mechanism the
 sandbox transcript already uses, no new plumbing.
 
+**M1 implementation notes** (the shipped M1 slice): the build logs are a
+capped tail on the build CRD (an annotation) rather than the full session
+transcript — the transcript cursor is a follow-up. A `USER` step is recorded
+(`spec.user`, used from M3 on) but not switched at exec time, because the exec
+path has no per-call user. A start command without a ready command does not
+wait: the ready gate is what makes "the server is up" observable, and without
+it the E2B 20 s wait is pure latency. The workspace artifact export into the
+PVC (§2.2) is M2 — a finished M1 build marks the template Ready without a
+workspace digest yet. `fromImage` is recorded for provenance only: the build
+session always runs the standard sandbox image, because K8E captures the
+workspace, not the root filesystem (D2) — a `fromImage` whose content matters
+must be pre-baked (D4). The build limits of §5.4 are recorded but not yet
+enforced: there is no build TTL (`Expired` is vocabulary only), no
+cpuCount/memoryMB application to the build session, and no concurrency gate.
+
 ### 6.2 Native (non-E2B) surface
 
 Templates are not an E2B-only concept; the native surface gets them too:
@@ -579,6 +619,7 @@ message) rather than papered over.
 | **D6** | Templates are scoped to a **project**; public templates are shared | Templates are scoped to a **tenant** inside the sandbox namespace | `project/name` references resolve through the `sandbox.k8e.io/project` label; the caller's tenant is the default project. There is no cross-tenant public template registry in this KIP. |
 | **D7** | A template build produces an artifact on E2B's infrastructure | The artifact lives in a cluster volume with an access mode | RWX → cluster-wide; RWO → template sessions are pinned to the artifact's node (affinity). Reported in the template status. |
 | **D8** | `Template.build` streams logs | K8E polls the build transcript | Same `logsOffset` cursor semantics, so the SDK's polling loop is unchanged. |
+| **D9** | Build artifacts live in E2B's object store; upload links are presigned S3 URLs | The uploaded COPY payloads are staged in a **local content-addressed directory** on the server (`K8E_TEMPLATE_ARTIFACTS_DIR`); the signed upload URL points **back at the server itself** and the PUT verifies the sha256 content address | A deployment with S3 swaps the store behind the same hash-addressed interface; the response shape (`{present, url, headers}`) is already E2B's. The staging dir is **node-local**: the E2B API node that receives the PUT and the leader that runs the build must be the same node (single-node control plane) or share the directory (a RWX volume mounted at the same path) — otherwise a staged payload is unreachable from the build leader. |
 
 ## 8. Security
 
@@ -592,7 +633,10 @@ message) rather than papered over.
   recommends for create-time env vars (name charset, deny-list of
   loader/path variables such as `LD_PRELOAD`, `PYTHONPATH`, `PATH`, value size
   and control characters). A template whose env violates the rules is rejected
-  at **build** time, not at session-create time.
+  at **build** time, not at session-create time. (M1 status: the validation
+  currently runs at **session-create** time — the gateway resolver
+  validates the template env when a session is created from it — so a
+  non-compliant env surfaces at first use rather than at build time.)
 - **Registry credentials.** E2B's `fromImageRegistry` carries registry
   credentials in the build request. K8E must **not** persist them in the CRD
   (they would be readable by anyone with CRD read access). They are used for
@@ -674,6 +718,13 @@ the 404 into a working path for hand-authored templates.
 
 ## 12. Risks / open questions
 
+- **No e2e exercises a template build end-to-end**: the build path (create →
+  upload → trigger → status → Ready) is covered by unit tests against the
+  dynamic fake, which does not model the apiserver's status-subresource
+  semantics — a write-pattern bug passed every unit test and would only
+  surface on a live cluster. This is the second time the fake-vs-real gap
+  let a CRD-write bug through; an e2e (or an envtest-backed) build run is a
+  required follow-up before M2.
 - **Artifact volume access mode** (D7): RWO pins template sessions to one
   node. A RWX default (or a per-runtime-class artifact volume) is a deployment
   decision; the KIP surfaces the constraint rather than hiding it.
@@ -696,7 +747,7 @@ the 404 into a working path for hand-authored templates.
 
 | E2B step | K8E build action | Captured in the template? |
 |----------|------------------|----------------------------|
-| `fromImage` | the build session's pod image | ✅ (`spec.image`) |
+| `fromImage` | the build session's pod image | recorded for provenance; the build session runs the standard sandbox image (D2/D4) |
 | `fromTemplate` | the parent template's resolved spec (image + steps + env) | ✅ (inheritance) |
 | `COPY src dest` | untar the uploaded payload at `dest` in the build sandbox | ✅ (in the workspace artifact) |
 | `RUN cmd` | `exec` in the build sandbox | ✅ (in the workspace artifact) |
@@ -721,6 +772,6 @@ the 404 into a working path for hand-authored templates.
 | `POST /templates/tags` | assign tags | M4 |
 | `DELETE /templates/tags` | remove tags | M4 |
 | `GET /templates/aliases/{alias}` | name availability | M0 |
-| `GET /v2/templates` | template list | M4 |
-| `DELETE /templates/{id}` | delete template + artifact | M4 |
-| `Sandbox.create(template)` | `POST /v2/sandboxes` with a resolved template | **M0** (registry) / M2 (artifact) |
+| `GET /v2/templates` | template list | Implemented (tenant-scoped) |
+| `DELETE /templates/{id}` | delete template + artifact | Implemented as `DELETE /v2/templates/{id}` (the template record; build records survive, artifact GC is a follow-up) |
+| `Sandbox.create(template)` | `POST /v2/sandboxes` with a resolved template | **M0** (registry) / M2 (artifact); §4a replacement addendum shipped |

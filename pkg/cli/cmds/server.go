@@ -126,6 +126,7 @@ type Server struct {
 	SandboxDefaultCPU        string
 	SandboxDefaultMemory     string
 	SandboxGRPCPort          int
+	SandboxRuntimes          cli.StringSlice
 	SandboxNamespace         string
 	SandboxAdvertiseHostname string
 	SandboxExposeBaseURL     string
@@ -622,6 +623,12 @@ var ServerFlags = []cli.Flag{
 		Value:       50051,
 		Destination: &ServerConfig.SandboxGRPCPort,
 		EnvVar:      "K8E_SANDBOX_GRPC_PORT",
+	},
+	&cli.StringSliceFlag{
+		Name:   "sandbox-runtimes",
+		Usage:  "(sandbox) Runtime classes templates may pin and sessions may use (repeatable; default gvisor,kata,firecracker)",
+		Value:  &ServerConfig.SandboxRuntimes,
+		EnvVar: "K8E_SANDBOX_RUNTIMES",
 	},
 	&cli.StringFlag{
 		Name:        "sandbox-namespace",

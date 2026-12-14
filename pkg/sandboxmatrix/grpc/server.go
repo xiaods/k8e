@@ -160,6 +160,15 @@ type ServerConfig struct {
 	// as the default host for exposed-service URLs so `k8e sandbox expose`
 	// returns a working URL one-click, with no flags.
 	AdvertiseIP string
+	// DefaultImage is the sandbox image cold-started session pods run
+	// (--sandbox-default-image). KIP-31 P0 unifies the session path with the
+	// warm-pool path, which already honored this setting; a resolved template
+	// image overrides it (M0).
+	DefaultImage string
+	// AllowedRuntimes is the runtime-class allowlist templates may pin
+	// (KIP-31). Empty means the built-in default set (gvisor, kata,
+	// firecracker).
+	AllowedRuntimes []string
 }
 
 // Server implements the SandboxService gRPC interface.
@@ -258,6 +267,10 @@ func NewServer(cfg ServerConfig) *Server {
 		podIPCache:            make(map[string]podIPCacheEntry),
 	}
 	s.orch = NewOrchestrator(cfg.K8s, cfg.Dyn, namespace)
+	if cfg.DefaultImage != "" {
+		s.orch.SetDefaultImage(cfg.DefaultImage)
+	}
+	s.orch.SetAllowedRuntimes(cfg.AllowedRuntimes)
 	if cfg.FQDNEnabled {
 		s.orch.SetFQDNEGressEnabled(true)
 	}
@@ -513,6 +526,14 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	}
 	session, err := s.orch.CreateSession(ctx, req)
 	if err != nil {
+		// The orchestrator classifies its failures (NotFound for an unknown
+		// template, InvalidArgument, PermissionDenied, ...). Pass those
+		// through — the e2b layer maps them onto the wire dialect the SDK
+		// expects (a resolver NotFound must surface as HTTP 404, not 500) —
+		// and wrap only unclassified errors as Internal.
+		if status.Code(err) != codes.Unknown {
+			return nil, err
+		}
 		return nil, status.Errorf(codes.Internal, "create session: %v", err)
 	}
 	return &pb.CreateSessionResponse{SessionId: session.Name, PodIp: session.Status.PodIP}, nil

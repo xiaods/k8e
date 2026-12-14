@@ -25,6 +25,10 @@ type stateStore interface {
 	byKeyName(name string) (string, bool)
 	// del removes a sandbox's bookkeeping (after destroy).
 	del(sandboxID string)
+	// disown releases a sandbox's metadata.name claim while KEEPING the
+	// bookkeeping, so the E2B GC keeps retrying a destroy that failed
+	// (replacement path) without the stale name blocking the replacement.
+	disown(sandboxID string)
 	// ids returns all known sandbox IDs.
 	ids() []string
 

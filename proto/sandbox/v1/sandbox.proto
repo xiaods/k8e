@@ -86,6 +86,12 @@ message CreateSessionRequest {
   // applied at exec time so warm-pool pods stay reusable (KIP-12 Part B / #483).
   map<string, string> env        = 5;
   repeated SecretRef  secret_refs = 6;
+  // KIP-31 M0: the template reference ("my-template", "my-template:v1" when
+  // template_tag is empty) resolved server-side by the gateway against the
+  // SandboxTemplate CRD. Reserved runtime-class aliases (gvisor / kata /
+  // firecracker / base) stay on runtime_class.
+  string          template      = 7;
+  string          template_tag  = 8;
 }
 message CreateSessionResponse {
   string session_id = 1;
@@ -104,6 +110,11 @@ message GetSessionResponse {
   repeated string secret_env_vars = 8; // env_var names from secret_refs only
   int32           background_runs = 9; // active entries known to gateway registry
   repeated string allowed_hosts   = 10; // current egress allowlist (KIP-24)
+  // KIP-31: the resolved template reference the session was created from
+  // (the SandboxTemplate CRD object name; empty for runtime-class aliases
+  // and template-less sessions). Reporting only — resolution happened at
+  // create time.
+  string          template       = 11;
 }
 
 message ListSessionsRequest {

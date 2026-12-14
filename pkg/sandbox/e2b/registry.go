@@ -22,6 +22,10 @@ type registryEntry struct {
 	metadata     map[string]string
 	runtimeName  string
 	pausedByUser bool
+	// templateRef is the KIP-31 template reference the sandbox was created
+	// from ("my-template:v1"), reported back in the views' templateID field.
+	// Empty for runtime-class sandboxes.
+	templateRef string
 }
 
 // sandboxRegistry is the in-memory E2B bookkeeping. In-memory is honest and
@@ -111,6 +115,25 @@ func (r *sandboxRegistry) del(sandboxID string) {
 	// The token record dies with the session: a destroyed sandbox's envd
 	// access token must not keep verifying.
 	delete(r.envdTokens, sandboxID)
+}
+
+// disown releases the metadata.name claim of a sandbox whose destroy failed
+// (replacement path) while keeping its bookkeeping: the E2B GC keeps
+// retrying the destroy, and the released name cannot be re-wiped by the
+// eventual cleanup (it now belongs to the replacement).
+func (r *sandboxRegistry) disown(sandboxID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byID[sandboxID]
+	if !ok {
+		return
+	}
+	if name, ok := e.metadata["name"]; ok && name != "" {
+		if r.byName[name] == sandboxID {
+			delete(r.byName, name)
+		}
+		delete(e.metadata, "name")
+	}
 }
 
 // deadlineOf returns the entry's kill deadline, or the zero time.
