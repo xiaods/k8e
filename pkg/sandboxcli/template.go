@@ -267,6 +267,7 @@ func templateBuildCommand() cli.Command {
 		ArgsUsage: "<template-file>",
 		Flags: []cli.Flag{
 			templateURLFlag(),
+			cli.StringFlag{Name: "name", Usage: "Template name for Dockerfile-ish files (JSON files carry their own name)"},
 			cli.IntFlag{Name: "timeout", Value: 300, Usage: "Build wait timeout in seconds"},
 		},
 		Action: templateBuildAction,
@@ -283,8 +284,13 @@ func templateBuildAction(ctx *cli.Context) error {
 	if err != nil {
 		return printErrorExit("template file: "+err.Error(), 1)
 	}
+	// A Dockerfile-ish file carries no name — the --name flag supplies it. A
+	// JSON template's explicit name stays authoritative.
 	if req.Name == "" {
-		return printErrorExit("template file: name is required", 1)
+		req.Name = strings.TrimSpace(ctx.String("name"))
+	}
+	if req.Name == "" {
+		return printErrorExit("template name required: --name, or a JSON template with a name field", 1)
 	}
 
 	c := newE2bControlClient(ctx)

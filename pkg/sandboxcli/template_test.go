@@ -354,3 +354,31 @@ func TestCreateAndRunCommandsCarryTemplateFlag(t *testing.T) {
 		}
 	}
 }
+
+// TestTemplateBuildDockerfileNeedsNameFlag pins the --name flag: a
+// Dockerfile-ish template file carries no name, so the build dies without
+// the flag and proceeds with it (the JSON branch keeps its own name).
+func TestTemplateBuildDockerfileNeedsNameFlag(t *testing.T) {
+	fake, ts := newFakeE2b(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Dockerfile")
+	if err := os.WriteFile(path, []byte("FROM reg.example.com/base:1\nRUN echo hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	err := runTemplateAction(t, templateBuildCommand(), []string{path}, map[string]string{"url": ts.URL, "timeout": "5"})
+	var exitErr *ExitError
+	if !asExitError(err, &exitErr) || !strings.Contains(err.Error(), "template name required") {
+		t.Fatalf("Dockerfile build without --name should fail naming the fix: %v", err)
+	}
+	if len(fake.methods) != 0 {
+		t.Fatalf("no request should leave before the name is known, got %v", fake.methods)
+	}
+
+	if err := runTemplateAction(t, templateBuildCommand(), []string{path}, map[string]string{"url": ts.URL, "timeout": "5", "name": "my-tpl"}); err != nil {
+		t.Fatalf("Dockerfile build with --name: %v", err)
+	}
+	if len(fake.methods) == 0 || fake.paths[0] != "/v3/templates" {
+		t.Fatalf("build with --name should reach the control plane, got %v %v", fake.methods, fake.paths)
+	}
+}
