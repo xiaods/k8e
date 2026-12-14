@@ -77,7 +77,10 @@ type createPlan struct {
 	templateRef  string
 	onDeadline   string
 	metadata     map[string]string
-	deadlineAt   time.Time // zero = never times out
+	// timeoutSeconds is the requested TTL; 0 = never times out. The deadline
+	// itself is stamped at bookkeeping time — AFTER the gateway create
+	// succeeded — so a slow create does not hand back an already-expired 201.
+	timeoutSeconds int
 }
 
 // finishCreate creates the session under sessionID and answers 201 with the
@@ -115,8 +118,8 @@ func (s *Server) bookkeepCreate(w http.ResponseWriter, r *http.Request, plan *cr
 		runtimeName: plan.runtimeClass,
 		templateRef: plan.templateRef,
 	}
-	if !plan.deadlineAt.IsZero() {
-		entry.deadlineAt = plan.deadlineAt
+	if plan.timeoutSeconds > 0 {
+		entry.deadlineAt = time.Now().Add(time.Duration(plan.timeoutSeconds) * time.Second)
 	}
 	s.registry.put(entry)
 	sess := &pb.GetSessionResponse{SessionId: sessionID, RuntimeClass: plan.runtimeClass}
@@ -263,7 +266,7 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		metadata:     meta,
 	}
 	if !neverTimeout {
-		plan.deadlineAt = time.Now().Add(time.Duration(timeoutSeconds) * time.Second)
+		plan.timeoutSeconds = timeoutSeconds
 	}
 
 	// The Dormice extension: metadata.name makes create idempotent — same
