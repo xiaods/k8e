@@ -12,7 +12,9 @@ package sandboxcli
 // same API key the gRPC commands use.
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -178,6 +180,10 @@ type templateFileRef struct {
 	Hash      string `json:"hash"`
 	Source    string `json:"source"`
 	SizeBytes int64  `json:"sizeBytes"`
+	// data is the exact bytes the upload PUTs — the gzip tar the build
+	// controller consumes — kept so the hash recorded at parse time and the
+	// bytes uploaded can never diverge. Never serialized.
+	data []byte `json:"-"`
 }
 
 // templateBuildRequest is the POST /v3/templates body.
@@ -401,46 +407,72 @@ func templateBuildAction(ctx *cli.Context) error {
 // PUT), else a signed upload URL.
 func uploadTemplateFiles(c *e2bControlClient, templateID, dir string, files []templateFileRef) error {
 	for _, f := range files {
-		var link struct {
-			Present bool   `json:"present"`
-			URL     string `json:"url"`
-		}
-		path := "/templates/" + templateID + "/files/" + f.Hash
-		if _, err := c.do(http.MethodGet, path, nil, &link); err != nil {
+		link, err := templateUploadLink(c, templateID, f.Hash)
+		if err != nil {
 			return fmt.Errorf("upload link for %s: %w", f.Source, err)
 		}
 		if link.Present {
 			continue
 		}
-		if link.URL == "" {
-			return fmt.Errorf("upload link for %s: empty URL", f.Source)
+		data := f.data
+		if data == nil {
+			// Refs built outside the parse path (tests) read the source.
+			data, err = os.ReadFile(filepath.Join(dir, f.Source))
+			if err != nil {
+				return fmt.Errorf("read %s: %w", f.Source, err)
+			}
 		}
-		// The upload URL is server-provided: apply the same plaintext rule as
-		// the base URL (the PUT carries the template payload, and a redirect
-		// could otherwise bounce it off-host in the clear).
-		if u, perr := url.Parse(link.URL); perr != nil {
-			return fmt.Errorf("upload link for %s: %v", f.Source, perr)
-		} else if err := checkE2bURLSecurity(u, c.insecure); err != nil {
-			return fmt.Errorf("upload link for %s: %v", f.Source, err)
-		}
-		data, err := os.ReadFile(filepath.Join(dir, f.Source))
-		if err != nil {
-			return fmt.Errorf("read %s: %w", f.Source, err)
-		}
-		req, err := http.NewRequest(http.MethodPut, link.URL, bytes.NewReader(data))
-		if err != nil {
+		if err := putTemplateUpload(c, f.Source, link.URL, data); err != nil {
 			return err
 		}
-		req.Header.Set("Content-Type", "application/gzip")
-		resp, err := c.http.Do(req)
-		if err != nil {
-			return fmt.Errorf("upload %s: %w", f.Source, err)
-		}
-		_, _ = io.Copy(io.Discard, resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode >= 400 {
-			return fmt.Errorf("upload %s: HTTP %d", f.Source, resp.StatusCode)
-		}
+	}
+	return nil
+}
+
+// templateUpload is the GET /templates/{tid}/files/{hash} body.
+type templateUpload struct {
+	Present bool   `json:"present"`
+	URL     string `json:"url"`
+}
+
+// templateUploadLink fetches the signed upload link for one payload.
+func templateUploadLink(c *e2bControlClient, templateID, hash string) (*templateUpload, error) {
+	var link templateUpload
+	path := "/templates/" + templateID + "/files/" + hash
+	if _, err := c.do(http.MethodGet, path, nil, &link); err != nil {
+		return nil, err
+	}
+	if !link.Present && link.URL == "" {
+		return nil, fmt.Errorf("empty upload URL")
+	}
+	return &link, nil
+}
+
+// putTemplateUpload PUTs the payload against the signed upload link. The URL
+// is server-provided: the same plaintext rule as the base URL applies (the
+// PUT carries the template payload, and a redirect could otherwise bounce it
+// off-host in the clear).
+func putTemplateUpload(c *e2bControlClient, source, link string, data []byte) error {
+	u, err := url.Parse(link)
+	if err != nil {
+		return fmt.Errorf("upload link for %s: %v", source, err)
+	}
+	if err := checkE2bURLSecurity(u, c.insecure); err != nil {
+		return fmt.Errorf("upload link for %s: %v", source, err)
+	}
+	req, err := http.NewRequest(http.MethodPut, link, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("upload %s: %w", source, err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("upload %s: HTTP %d", source, resp.StatusCode)
 	}
 	return nil
 }
@@ -480,10 +512,6 @@ func waitForTemplateBuild(c *e2bControlClient, templateID, buildID string, timeo
 	}
 }
 
-// parseCopyInstruction converts a COPY line into the recorded step plus the
-// local file to upload: COPY <src> <dst>, src relative to the template
-// file's directory. COPY --flags are skipped; the payload is addressed by
-// its sha256 (the E2B filesHash).
 func parseCopyInstruction(rest, dir string) (*templateStep, *templateFileRef, error) {
 	var args []string
 	for _, f := range strings.Fields(rest) {
@@ -495,15 +523,49 @@ func parseCopyInstruction(rest, dir string) (*templateStep, *templateFileRef, er
 		return nil, nil, fmt.Errorf("COPY expects <src> <dst>, got %q", rest)
 	}
 	src, dst := args[0], args[1]
-	data, err := os.ReadFile(filepath.Join(dir, src))
+	archive, err := copyArchive(filepath.Join(dir, src))
 	if err != nil {
 		return nil, nil, fmt.Errorf("COPY %s: %w", src, err)
 	}
-	sum := sha256.Sum256(data)
+	sum := sha256.Sum256(archive)
 	hash := hex.EncodeToString(sum[:])
 	step := &templateStep{Type: "COPY", Args: []string{src, dst}, FilesHash: hash}
-	file := &templateFileRef{Hash: hash, Source: src, SizeBytes: int64(len(data))}
+	file := &templateFileRef{Hash: hash, Source: src, SizeBytes: int64(len(archive)), data: archive}
 	return step, file, nil
+}
+
+// copyArchive packages one COPY source as the gzip tar the build controller
+// consumes: the staged payload is extracted into the step's destination with
+// `tar -xzf <staged> -C <dest>`, so raw file bytes would die at extraction.
+// The archive is deterministic — a single entry named for the source's base,
+// zero mtime, USTAR headers, no gzip name — so the sha256 recorded at parse
+// time, the bytes uploaded, and the content the controller stages all agree.
+func copyArchive(src string) ([]byte, error) {
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:   filepath.Base(src),
+		Mode:   0o644,
+		Size:   int64(len(data)),
+		Format: tar.FormatUSTAR,
+	}); err != nil {
+		return nil, err
+	}
+	if _, err := tw.Write(data); err != nil {
+		return nil, err
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // parseEnvPairs decodes an ENV line: "ENV k=v k2=v2" pairs, or the single
@@ -557,14 +619,14 @@ func resolveJSONCopyFiles(req *templateBuildRequest, dir string) error {
 		if !strings.EqualFold(strings.TrimSpace(step.Type), "COPY") || step.FilesHash != "" || len(step.Args) < 2 {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, step.Args[0]))
+		data, err := copyArchive(filepath.Join(dir, step.Args[0]))
 		if err != nil {
 			return fmt.Errorf("COPY %s: %w", step.Args[0], err)
 		}
 		sum := sha256.Sum256(data)
 		hash := hex.EncodeToString(sum[:])
 		step.FilesHash = hash
-		req.Files = append(req.Files, templateFileRef{Hash: hash, Source: step.Args[0], SizeBytes: int64(len(data))})
+		req.Files = append(req.Files, templateFileRef{Hash: hash, Source: step.Args[0], SizeBytes: int64(len(data)), data: data})
 	}
 	return nil
 }

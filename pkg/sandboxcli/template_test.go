@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,6 +51,7 @@ type fakeE2b struct {
 	paths    []string
 	statuses map[string]int // path prefix → status override
 	builds   int            // GET status poll count
+	uploads  [][]byte       // PUT bodies (the COPY payloads)
 }
 
 func newFakeE2b(t *testing.T) (*fakeE2b, *httptest.Server) {
@@ -84,6 +87,8 @@ func (f *fakeE2b) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/files/"):
 		_, _ = w.Write([]byte(`{"present":false,"url":"` + "http://" + r.Host + `/upload"}`))
 	case r.Method == http.MethodPut && r.URL.Path == "/upload":
+		body, _ := io.ReadAll(r.Body)
+		f.uploads = append(f.uploads, body)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{}`))
 	case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/builds/"):
@@ -183,11 +188,11 @@ func TestTemplateBuildCommandUploadsCopyFiles(t *testing.T) {
 	if err := runTemplateAction(t, templateBuildCommand(), []string{path}, map[string]string{"url": ts.URL, "timeout": "5"}); err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	sum := sha256.Sum256([]byte("SELECT 1;"))
-	hash := hex.EncodeToString(sum[:])
+	// The hash the CLI records is of the uploaded archive bytes — round-trip
+	// checked in TestTemplateBuildCopyArchiveRoundTrips below.
 	foundLink, foundPut := false, false
 	for i, p := range fake.paths {
-		if p == "/templates/my-template/files/"+hash {
+		if strings.HasPrefix(p, "/templates/my-template/files/") {
 			foundLink = true
 		}
 		if fake.methods[i] == "PUT" && p == "/upload" {
@@ -239,7 +244,11 @@ CMD ["serve"]
 	if len(req.Files) != 1 || req.Files[0].Source != "seed.sql" {
 		t.Fatalf("files = %v", req.Files)
 	}
-	sum := sha256.Sum256([]byte("SELECT 1;"))
+	archive, err := copyArchive(filepath.Join(dir, "seed.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(archive)
 	if req.Files[0].Hash != hex.EncodeToString(sum[:]) || req.Steps[1].FilesHash != req.Files[0].Hash {
 		t.Fatalf("COPY hash mismatch: %v vs %v", req.Files[0].Hash, req.Steps[1].FilesHash)
 	}
@@ -380,5 +389,68 @@ func TestTemplateBuildDockerfileNeedsNameFlag(t *testing.T) {
 	}
 	if len(fake.methods) == 0 || fake.paths[0] != "/v3/templates" {
 		t.Fatalf("build with --name should reach the control plane, got %v %v", fake.methods, fake.paths)
+	}
+}
+
+// TestTemplateBuildCopyArchiveRoundTrips pins the COPY archive contract end
+// to end: the bytes the CLI uploads against the signed link are a gzip tar
+// whose sha256 is the hash the CLI recorded (the link GET path, the POST
+// body's files ref and the step's filesHash all agree), and extracting the
+// uploaded bytes the way the build controller does — stage the file, then
+// `tar -xzf <staged> -C <dest>` — yields the source file's content.
+func TestTemplateBuildCopyArchiveRoundTrips(t *testing.T) {
+	fake, ts := newFakeE2b(t)
+	dir := t.TempDir()
+	source := "SELECT 1;\n"
+	if err := os.WriteFile(filepath.Join(dir, "init.sql"), []byte(source), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "template.json")
+	spec := `{"name":"my-template","steps":[{"type":"COPY","args":["init.sql","/workspace/init.sql"]}]}`
+	if err := os.WriteFile(path, []byte(spec), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runTemplateAction(t, templateBuildCommand(), []string{path}, map[string]string{"url": ts.URL, "timeout": "5"}); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	if len(fake.uploads) != 1 {
+		t.Fatalf("uploads = %d, want 1", len(fake.uploads))
+	}
+	uploaded := fake.uploads[0]
+
+	// The link GET path carries the sha256 of the uploaded bytes (the CLI,
+	// the hash and the controller's staged file name agree).
+	sum := sha256.Sum256(uploaded)
+	hash := hex.EncodeToString(sum[:])
+	found := false
+	for _, p := range fake.paths {
+		if p == "/templates/my-template/files/"+hash {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no upload-link GET for the uploaded bytes' hash %s (paths %v)", hash, fake.paths)
+	}
+
+	// The controller's consumption: the staged bytes extract as a gzip tar
+	// into the destination, yielding the source file's content.
+	staged := filepath.Join(dir, hash+".tgz")
+	if err := os.WriteFile(staged, uploaded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "dest")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("tar", "-xzf", staged, "-C", dest)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("controller-side tar -xzf failed on the uploaded bytes: %v: %s", err, out)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "init.sql"))
+	if err != nil {
+		t.Fatalf("extracted file: %v", err)
+	}
+	if string(got) != source {
+		t.Fatalf("extracted content = %q, want %q", got, source)
 	}
 }
