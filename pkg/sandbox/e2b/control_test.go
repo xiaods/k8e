@@ -924,58 +924,82 @@ func TestEnvdAutoResumePaused(t *testing.T) {
 // reacquire; a different template destroys the old sandbox and recreates
 // under the new one.
 func TestControlCreateTemplateReplacement(t *testing.T) {
-	cases := []struct {
-		name         string
-		first        string
-		second       string
-		wantReplaces bool
-	}{
-		{"same template is idempotent", "my-template", "my-template", false},
-		{"alias spelling is the same template", "my-template", "my_template", false},
-		{"tag does not change the template", "my-template", "my-template:v1", false},
-		{"different template replaces", "my-template", "other-template", true},
-		{"adding a template replaces", "", "my-template", true},
-		{"dropping a template replaces", "my-template", "", true},
-	}
-	for _, tc := range cases {
+	for _, tc := range replacementCases {
 		t.Run(tc.name, func(t *testing.T) {
-			gw := newFakeGateway()
-			gw.templates["my-template"] = true
-			gw.templates["other-template"] = true
-			_, ts := testServer(t, gw)
-
-			first := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
-			if tc.first != "" {
-				first["templateID"] = tc.first
-			}
-			r1 := controlReq(t, ts, "POST", "/sandboxes", first)
-			if r1.StatusCode != 201 {
-				t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
-			}
-
-			second := map[string]any{"metadata": map[string]string{"name": "agent-tpl"}}
-			if tc.second != "" {
-				second["templateID"] = tc.second
-			}
-			r2 := controlReq(t, ts, "POST", "/sandboxes", second)
-			if r2.StatusCode != 201 {
-				t.Fatalf("second create: %d %s", r2.StatusCode, readBody(t, r2))
-			}
-
-			wantCreates, wantDestroys := 1, 0
-			if tc.wantReplaces {
-				wantCreates, wantDestroys = 2, 1
-			}
-			if len(gw.created) != wantCreates {
-				t.Fatalf("CreateSession calls = %d, want %d", len(gw.created), wantCreates)
-			}
-			if len(gw.destroyed) != wantDestroys {
-				t.Fatalf("DestroySession calls = %d, want %d", len(gw.destroyed), wantDestroys)
-			}
-			if tc.wantReplaces && gw.created[1].GetTemplate() != tc.second {
-				t.Fatalf("replacement create template = %q, want %q", gw.created[1].GetTemplate(), tc.second)
-			}
+			gw, ts := newReplacementFixture(t)
+			mustCreateNamed(t, ts, tc.first)
+			mustCreateNamed(t, ts, tc.second)
+			assertReplacementCounts(t, gw, tc.second, tc.wantReplaces)
 		})
+	}
+}
+
+// replacementCase is one row of the replacement table.
+type replacementCase struct {
+	name         string
+	first        string
+	second       string
+	wantReplaces bool
+}
+
+// replacementCases is the table behind TestControlCreateTemplateReplacement.
+var replacementCases = []replacementCase{
+	{"same template is idempotent", "my-template", "my-template", false},
+	{"alias spelling is the same template", "my-template", "my_template", false},
+	{"tag does not change the template", "my-template", "my-template:v1", false},
+	{"different template replaces", "my-template", "other-template", true},
+	{"adding a template replaces", "", "my-template", true},
+	{"dropping a template replaces", "my-template", "", true},
+}
+
+// newReplacementFixture starts a test server whose gateway knows both
+// template references the table uses.
+func newReplacementFixture(t *testing.T) (*fakeGateway, *httptest.Server) {
+	t.Helper()
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	gw.templates["other-template"] = true
+	_, ts := testServer(t, gw)
+	return gw, ts
+}
+
+// replacementCreateBody builds a POST /sandboxes body for the replacement
+// table: the shared metadata.name plus the templateID when one is set.
+func replacementCreateBody(name, templateID string) map[string]any {
+	body := map[string]any{"metadata": map[string]string{"name": name}}
+	if templateID != "" {
+		body["templateID"] = templateID
+	}
+	return body
+}
+
+// mustCreateNamed posts one replacement-table create under the shared
+// metadata.name and requires 201.
+func mustCreateNamed(t *testing.T, ts *httptest.Server, templateID string) {
+	t.Helper()
+	resp := controlReq(t, ts, "POST", "/sandboxes", replacementCreateBody("agent-tpl", templateID))
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create (templateID %q): %d %s", templateID, resp.StatusCode, readBody(t, resp))
+	}
+}
+
+// assertReplacementCounts checks the gateway saw exactly the creates and
+// destroys the scenario implies, and that a replacement recreated under the
+// new template.
+func assertReplacementCounts(t *testing.T, gw *fakeGateway, templateID string, replaces bool) {
+	t.Helper()
+	wantCreates, wantDestroys := 1, 0
+	if replaces {
+		wantCreates, wantDestroys = 2, 1
+	}
+	if len(gw.created) != wantCreates {
+		t.Fatalf("CreateSession calls = %d, want %d", len(gw.created), wantCreates)
+	}
+	if len(gw.destroyed) != wantDestroys {
+		t.Fatalf("DestroySession calls = %d, want %d", len(gw.destroyed), wantDestroys)
+	}
+	if replaces && gw.created[1].GetTemplate() != templateID {
+		t.Fatalf("replacement create template = %q, want %q", gw.created[1].GetTemplate(), templateID)
 	}
 }
 
