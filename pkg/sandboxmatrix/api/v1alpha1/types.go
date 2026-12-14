@@ -319,6 +319,15 @@ const (
 	BuildPhaseExpired  string = "Expired"
 )
 
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// SandboxTemplateBuildList is the list kind for SandboxTemplateBuild.
+type SandboxTemplateBuildList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata"`
+	Items           []SandboxTemplateBuild `json:"items"`
+}
+
 // TemplateFile is one uploaded COPY payload staged in the artifact store
 // (KIP-31 §2.1).
 type TemplateFile struct {
