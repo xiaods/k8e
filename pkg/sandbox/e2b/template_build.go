@@ -109,6 +109,9 @@ type BuildStore interface {
 	// CreateOrUpdateTemplate creates or updates the SandboxTemplate a build
 	// addresses, writing the e2b-alias annotation (the original E2B name).
 	CreateOrUpdateTemplate(ctx context.Context, tpl *sandboxv1.SandboxTemplate) error
+	// GetTemplate fetches the SandboxTemplate by normalized name; not-found
+	// is apierrors.IsNotFound.
+	GetTemplate(ctx context.Context, name string) (*sandboxv1.SandboxTemplate, error)
 }
 
 // memBuildStore is the in-memory BuildStore (tests and single-process use).
@@ -179,6 +182,16 @@ func (s *memBuildStore) BuildLogs(_ context.Context, buildID string, offset int)
 		offset = len(all)
 	}
 	return append([]string{}, all[offset:]...), len(all), nil
+}
+
+func (s *memBuildStore) GetTemplate(_ context.Context, name string) (*sandboxv1.SandboxTemplate, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tpl, ok := s.tpl[name]
+	if !ok {
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "sandboxtemplates"}, name)
+	}
+	return tpl.DeepCopy(), nil
 }
 
 func (s *memBuildStore) CreateOrUpdateTemplate(_ context.Context, tpl *sandboxv1.SandboxTemplate) error {
@@ -351,6 +364,22 @@ func (s *crdBuildStore) CreateOrUpdateTemplate(ctx context.Context, tpl *sandbox
 	updated.Object["status"] = u.Object["status"]
 	_, err = s.dyn.Resource(templateGVR).Namespace(s.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{})
 	return err
+}
+
+func (s *crdBuildStore) GetTemplate(ctx context.Context, name string) (*sandboxv1.SandboxTemplate, error) {
+	u, err := s.dyn.Resource(templateGVR).Namespace(s.namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	data, err := u.MarshalJSON()
+	if err != nil {
+		return nil, err
+	}
+	tpl := &sandboxv1.SandboxTemplate{}
+	if err := json.Unmarshal(data, tpl); err != nil {
+		return nil, err
+	}
+	return tpl, nil
 }
 
 // tenantLabelOf reads the tenant a label map scopes to; an unlabelled
@@ -539,9 +568,17 @@ func (s *Server) handleCreateTemplate(w http.ResponseWriter, r *http.Request) {
 	buildID := "bld-" + randomTemplateBuildID()
 	now := metav1.NewTime(time.Now())
 
+	// The previous template record, so a failed build registration can
+	// restore the spec it replaced (a spec landed with no build to back it
+	// is a template promising content no build produced).
+	prev, err := s.builds.GetTemplate(r.Context(), name)
+	if err != nil && !apierrors.IsNotFound(err) {
+		s.writeControlError(w, apiError(http.StatusInternalServerError, "read template: "+err.Error()))
+		return
+	}
 	tpl := templateRecordFromRequest(&req, name, tenant, s.buildNamespace, now)
 	if err := s.builds.CreateOrUpdateTemplate(r.Context(), tpl); err != nil {
-		s.writeControlError(w, apiError(http.StatusInternalServerError, "create template: "+err.Error()))
+		s.writeControlError(w, apiError(http.StatusForbidden, "create template: "+err.Error()))
 		return
 	}
 
@@ -573,6 +610,11 @@ func (s *Server) handleCreateTemplate(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	if err := s.builds.CreateBuild(r.Context(), build); err != nil {
+		if prev != nil {
+			if rerr := s.builds.CreateOrUpdateTemplate(r.Context(), prev); rerr != nil {
+				s.logf("template %s spec restore after failed build registration: %v", name, rerr)
+			}
+		}
 		s.writeControlError(w, apiError(http.StatusInternalServerError, "create build: "+err.Error()))
 		return
 	}

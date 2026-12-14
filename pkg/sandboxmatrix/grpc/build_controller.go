@@ -162,7 +162,18 @@ func (c *BuildController) runOne(ctx context.Context, build *sandboxv1.SandboxTe
 	if err := c.updateBuild(ctx, build); err != nil {
 		c.logf("build %s status: %v", build.Name, err)
 	}
-	c.setTemplateReady(ctx, build)
+	// The template must record the built state before the build reports
+	// Ready — a client polling status sees "ready" and creates a session
+	// from a template whose spec was never finalized. Finalization is
+	// retried (it is an apiserver write, not a build step): only when it
+	// lands does the build get the Ready status and the finished log line.
+	if err := c.finalizeTemplate(ctx, build); err != nil {
+		c.logf("build %s template finalization: %v", build.Name, err)
+		return
+	}
+	if err := c.updateBuild(ctx, build); err != nil {
+		c.logf("build %s status: %v", build.Name, err)
+	}
 	c.appendLogs(ctx, build, []string{"build finished: template " + build.Spec.TemplateRef + " is ready"})
 }
 
@@ -548,14 +559,30 @@ func buildCacheKey(build *sandboxv1.SandboxTemplateBuild) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// setTemplateReady records the built state on the template: phase Ready,
-// lastBuild/builtAt, and the effective spec (env/workdir/user/steps/commands)
-// the build produced (§5.2's "recorded in the template" column).
-func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) {
+// finalizeTemplate records the built state on the template: the effective
+// spec (env/workdir/user/steps/commands) the build produced (§5.2's
+// "recorded in the template" column) and the Ready status. Retried — an
+// apiserver write can conflict with a concurrent status poller's read.
+func (c *BuildController) finalizeTemplate(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
+	const attempts = 3
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if err = c.setTemplateReady(ctx, build); err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt+1) * time.Second):
+		}
+	}
+	return err
+}
+
+func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1.SandboxTemplateBuild) error {
 	tpl, err := c.loadTemplate(ctx, build.Spec.TemplateRef)
 	if err != nil {
-		c.logf("template %s: %v", build.Spec.TemplateRef, err)
-		return
+		return err
 	}
 	env, _, _ := unstructured.NestedStringMap(tpl.Object, "spec", "env")
 	if merged := effectiveEnv(env, build.Spec.Steps); merged != nil {
@@ -586,15 +613,15 @@ func (c *BuildController) setTemplateReady(ctx context.Context, build *sandboxv1
 	_ = unstructured.SetNestedField(tpl.Object, metav1.NewTime(c.now()).Format(time.RFC3339), "status", "builtAt")
 	updated, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).Update(ctx, tpl, metav1.UpdateOptions{})
 	if err != nil {
-		c.logf("template %s update: %v", build.Spec.TemplateRef, err)
-		return
+		return err
 	}
 	// The Update response carries the OLD status — copy the intended status
 	// fields onto it before UpdateStatus.
 	updated.Object["status"] = tpl.Object["status"]
 	if _, err := c.dyn.Resource(templateGVR).Namespace(c.namespace).UpdateStatus(ctx, updated, metav1.UpdateOptions{}); err != nil {
-		c.logf("template %s status: %v", build.Spec.TemplateRef, err)
+		return err
 	}
+	return nil
 }
 
 // setTemplatePhase flips the template's phase (Error on a failed build).
