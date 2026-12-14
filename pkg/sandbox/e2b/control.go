@@ -155,21 +155,7 @@ func (s *Server) reacquireByKey(w http.ResponseWriter, r *http.Request, key, tem
 		if sessionState(sess.Phase) == stateRunning {
 			// Template change = replace; same template = idempotent reacquire.
 			if s.templateChanged(r, sess.GetTemplate(), templateRef) {
-				// Create-then-destroy: the replacement is created under a
-				// fresh sandbox ID before the live one is touched (a replaced
-				// sandbox is a new sandbox, E2B semantics). The gateway create
-				// is where the template resolves, so a bad template 404s here
-				// with the original sandbox intact. The registry del precedes
-				// the new bookkeeping: del frees the name index the put then
-				// re-points at the fresh ID.
-				freshID := "e2b-" + randomID()
-				if !s.createSessionOnly(w, r, plan, freshID) {
-					return true // create failed; the original sandbox is untouched
-				}
-				_, _ = s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: id})
-				s.registry.del(id)
-				s.bookkeepCreate(w, r, plan, freshID)
-				return true
+				return s.replaceSandbox(w, r, plan, id)
 			}
 			s.registry.extendDeadline(id, timeoutSeconds)
 			w.Header().Set("Content-Type", "application/json")
@@ -211,6 +197,29 @@ func (s *Server) canonicalTemplateID(r *http.Request, ref string) string {
 		}
 	}
 	return normalizeTemplateID(name)
+}
+
+// replaceSandbox performs the create-then-destroy replacement (KIP-31 §4a
+// addendum): the replacement is created under a fresh sandbox ID BEFORE the
+// live one is touched — the gateway create is where the template resolves,
+// so a bad template 404s with the original sandbox intact — and the old
+// sandbox is retired only after the create succeeded. A failed destroy is
+// not discardable: the old entry is disowned (name released for the
+// replacement) but kept, so the E2B GC retries the destroy instead of the
+// sandbox lingering unowned. Returns true (the response is written).
+func (s *Server) replaceSandbox(w http.ResponseWriter, r *http.Request, plan *createPlan, oldID string) bool {
+	freshID := "e2b-" + randomID()
+	if !s.createSessionOnly(w, r, plan, freshID) {
+		return true // create failed; the original sandbox is untouched
+	}
+	if _, derr := s.gw.DestroySession(r.Context(), &pb.DestroySessionRequest{SessionId: oldID}); derr != nil {
+		s.logf("e2b: replacement destroy of %s failed (%v); kept for GC retry", oldID, derr)
+		s.registry.disown(oldID)
+	} else {
+		s.registry.del(oldID)
+	}
+	s.bookkeepCreate(w, r, plan, freshID)
+	return true
 }
 
 // handleCreate implements POST /e2b/api/sandboxes.

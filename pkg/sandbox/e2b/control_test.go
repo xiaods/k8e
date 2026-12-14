@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -1175,5 +1176,56 @@ func TestControlCreateTemplateReplacementAliasReacquire(t *testing.T) {
 	}
 	if len(gw.created) != 1 || len(gw.destroyed) != 0 {
 		t.Fatalf("alias reacquire must not replace: creates=%d destroys=%d", len(gw.created), len(gw.destroyed))
+	}
+}
+
+// TestControlCreateReplacementDestroyFailureKeepsBookkeeping pins the
+// destroy-failure path of the replacement: when the old sandbox's destroy
+// fails, the replacement still serves (201, fresh ID, name index re-pointed)
+// and the old entry is DISOWNED, not deleted — it stays in the registry so
+// the E2B GC retries the destroy instead of the sandbox lingering unowned.
+func TestControlCreateReplacementDestroyFailureKeepsBookkeeping(t *testing.T) {
+	gw := newFakeGateway()
+	gw.templates["my-template"] = true
+	gw.templates["other-template"] = true
+	s, ts := testServer(t, gw)
+
+	r1 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "my-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r1.StatusCode != 201 {
+		t.Fatalf("first create: %d %s", r1.StatusCode, readBody(t, r1))
+	}
+	var first map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r1)), &first)
+	oldID := first["sandboxID"].(string)
+
+	gw.destroyErr = errors.New("destroy in flight")
+	r2 := controlReq(t, ts, "POST", "/sandboxes", map[string]any{
+		"templateID": "other-template",
+		"metadata":   map[string]string{"name": "agent-tpl"},
+	})
+	if r2.StatusCode != 201 {
+		t.Fatalf("replacement create: %d %s", r2.StatusCode, readBody(t, r2))
+	}
+	var replaced map[string]any
+	_ = json.Unmarshal([]byte(readBody(t, r2)), &replaced)
+	freshID := replaced["sandboxID"].(string)
+	if freshID == oldID {
+		t.Fatalf("replacement must get a fresh ID, got %v again", freshID)
+	}
+
+	// The old entry is kept for the GC retry — but disowned: it no longer
+	// holds the name, and the name index points at the replacement.
+	old, ok := s.registry.get(oldID)
+	if !ok {
+		t.Fatal("a failed destroy must keep the old entry for the GC retry")
+	}
+	if _, named := old.metadata["name"]; named {
+		t.Fatalf("the disowned entry must not hold the name, got %v", old.metadata)
+	}
+	if id, ok := s.registry.byKeyName("agent-tpl"); !ok || id != freshID {
+		t.Fatalf("name index = %q,%v, want the replacement %q", id, ok, freshID)
 	}
 }

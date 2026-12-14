@@ -266,6 +266,34 @@ func (s *crdStateStore) del(sandboxID string) {
 	s.mu.Unlock()
 }
 
+// disown releases the metadata.name claim of a sandbox whose destroy failed
+// (replacement path) while keeping its state annotation: the E2B GC keeps
+// retrying the destroy (ids() still lists it), and the released name cannot
+// re-block the replacement.
+func (s *crdStateStore) disown(sandboxID string) {
+	ctx := context.Background()
+	u := s.getSession(ctx, sandboxID)
+	if u == nil {
+		return
+	}
+	ann := u.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	delete(ann, e2bNameIndexAnnotation)
+	u.SetAnnotations(ann)
+	if _, err := s.dyn.Resource(sessionGVR).Namespace(s.namespace).Update(ctx, u, metav1.UpdateOptions{}); err != nil {
+		return
+	}
+	s.mu.Lock()
+	for k, v := range s.byName {
+		if v == sandboxID {
+			delete(s.byName, k)
+		}
+	}
+	s.mu.Unlock()
+}
+
 func (s *crdStateStore) ids() []string {
 	ctx := context.Background()
 	list, err := s.dyn.Resource(sessionGVR).Namespace(s.namespace).List(ctx, metav1.ListOptions{})

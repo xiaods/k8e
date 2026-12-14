@@ -117,6 +117,25 @@ func (r *sandboxRegistry) del(sandboxID string) {
 	delete(r.envdTokens, sandboxID)
 }
 
+// disown releases the metadata.name claim of a sandbox whose destroy failed
+// (replacement path) while keeping its bookkeeping: the E2B GC keeps
+// retrying the destroy, and the released name cannot be re-wiped by the
+// eventual cleanup (it now belongs to the replacement).
+func (r *sandboxRegistry) disown(sandboxID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e, ok := r.byID[sandboxID]
+	if !ok {
+		return
+	}
+	if name, ok := e.metadata["name"]; ok && name != "" {
+		if r.byName[name] == sandboxID {
+			delete(r.byName, name)
+		}
+		delete(e.metadata, "name")
+	}
+}
+
 // deadlineOf returns the entry's kill deadline, or the zero time.
 func (r *sandboxRegistry) deadlineOf(sandboxID string) time.Time {
 	e, ok := r.get(sandboxID)
