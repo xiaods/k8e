@@ -25,8 +25,11 @@ const quotaKeys = 8
 //
 // Only the observable contract is asserted: the refusal error, the alarm, the
 // intact acknowledged data and a successful write after the repair. The backend
-// size is left out of the assertions on purpose: etcd refuses the write that
-// would cross the quota, and the size it reports is not tied to the quota.
+// size is left out of the assertions on purpose: the size etcd reports is not
+// tied to the quota. A refusal also does not prove the write was discarded:
+// etcd checks the quota a second time at apply time, after the write has been
+// applied to the store, so a refused write may still be durable. The history
+// therefore records the refusal as unknown; see fillQuota.
 func TestEmbeddedEtcdQuotaExhaustionRefusesWrites(t *testing.T) {
 	dir := workDir(t)
 	clientURL, peerURL := reserveURLs(t)
@@ -56,9 +59,9 @@ func TestEmbeddedEtcdQuotaExhaustionRefusesWrites(t *testing.T) {
 		t.Fatal("no write was acknowledged before the quota was hit")
 	}
 
-	// The refusal plus the alarm are the contract. etcd refuses the write that
-	// would cross the quota, and the backend size it reports is not tied to the
-	// quota (it can sit either side of it), so the size is logged, not asserted.
+	// The refusal plus the alarm are the contract. The backend size etcd
+	// reports is not tied to the quota (it can sit either side of it), so the
+	// size is logged, not asserted.
 	status := mustStatus(ctx, t, client, clientURL)
 	t.Logf("quota %d bytes, db size %d bytes, in use %d bytes: %v", quotaTestSize, status.DbSize, status.DbSizeInUse, quotaErr)
 	alarms := mustAlarms(ctx, t, client)
@@ -94,7 +97,14 @@ func fillQuota(ctx context.Context, t *testing.T, client *clientv3.Client, recor
 		attempt := mustBegin(t, recorder, Operation{Kind: KindPut, Key: key, Value: value, Endpoint: endpoint})
 		response, err := client.Put(ctx, key, value)
 		if err != nil {
-			must(t, attempt.Reject(err))
+			// etcd checks the quota twice: before RAFT in v3rpc, and again at
+			// apply time in quotaApplierV3, which applies the write to the
+			// store before returning ErrNoSpace. When the apply-time check
+			// fires, the client is told the write was refused even though it
+			// is durably committed, so the true outcome is unknown, not
+			// rejected: recording it as rejected would make the oracle treat
+			// the committed payload as unexplainable.
+			must(t, attempt.Unknown(err))
 			return acknowledged, err
 		}
 		must(t, attempt.Acknowledge(response.Header.Revision))
@@ -117,6 +127,19 @@ func verifyAcknowledgedIntact(ctx context.Context, t *testing.T, client *clientv
 	}
 	if report.Checked < 2 {
 		t.Fatalf("oracle checked only %d keys; the pressure scenario did not exercise enough data", report.Checked)
+	}
+	// The quota refusal is the only write whose outcome the client cannot
+	// learn: it may have committed at apply time despite the error. More
+	// unknowns than that would mean the workload is discarding outcomes it
+	// could have observed.
+	unknown := 0
+	for _, record := range history {
+		if record.Outcome == OutcomeUnknown {
+			unknown++
+		}
+	}
+	if unknown > 1 {
+		t.Fatalf("%d operations ended unknown; only the quota refusal may be unknown", unknown)
 	}
 }
 
