@@ -112,8 +112,9 @@ The sandbox image ships (or bootstraps) the pi agent; on first boot the
 sandbox auto-starts pi with loopx skills baked in, and starts the **LoopX
 Workbench** (D2) that manages the agent processes inside the sandbox.
 sandboxd (Zig, PID 1, :2024) remains the in-sandbox supervisor: it starts
-pi and the workbench, mounts/updates the loopx skills, and exposes the
-local exec/files/pty surface the core service already uses.
+pi and the workbench, and exposes the local exec/files/pty surface the
+core service already uses. (Skills are baked into the image — see below —
+so sandboxd carries no skills mount/update duty.)
 
 Provisioning facts (audited against the local installs, 2026-12-18):
 
@@ -142,8 +143,11 @@ back the same path.
 
 **Standalone (default).** No Kubernetes anywhere:
 
-- containerd (already bundled/staged by the build) + gVisor `runshim`/
-  `runsc` launch sandboxes as local containers
+- containerd (already built by the Zig build graph) + gVisor `runsc`
+  (shim: `containerd-shim-runsc-v1`) launch sandboxes as local containers.
+  Unlike containerd, runsc is **not** in the build today — Spike A must
+  settle its delivery (bundle vs first-run download) and the host
+  prerequisites (root or user namespaces, kernel support).
 - state (sessions, snapshots index, API keys) in local SQLite — local-first
 - egress control via host-level rules (the CNP semantics re-expressed)
 - warm pool + suspend/resume run in-process
@@ -175,7 +179,7 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 | Warm pool / idle reaper / GC loops | **Keep** — re-homed into the core service (standalone: in-process; cluster: leader-elected as today) |
 | `pkg/sandboxcli` (30 commands) | **Keep** — CLI client of the core service |
 | `pkg/sandboxmcp` | **Keep** — MCP entry, same backend |
-| `pkg/sandbox/e2b` | Removed (PR #688) — n/a |
+| `pkg/sandbox/e2b` | Removed in 2.0 Phase 0 (roadmap; removal commit `21eb85ed` on `feat/sandbox-2.0-phase0`, not yet on `main`) — n/a |
 | k8e k3s-derived server/agent/bootstrap | **Freeze** — cluster-mode only, upstream-k8s switch per KIP-34 |
 | Web frontend | **New** — the workbench (D2) |
 | Standalone containerd/gVisor backend | **New** — the local Worker implementation |
@@ -210,10 +214,13 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - This KIP + roadmap refresh (this change)
 - Spike A: standalone Worker — launch a gVisor sandbox via containerd
   (`runsc`) with no Kubernetes, drive it through the existing
-  SessionExecutor seam
+  SessionExecutor seam; settle runsc delivery (bundle vs download) and
+  host prerequisites
 - Spike B: sandbox image with pi + loopx — build-time skills install,
   auto-start pi, workbench up, a scripted conversation round-trip through
-  the workbench into pi
+  the workbench into pi; pin the image's Node to the loopx floor
+  (≥ 24.21.0 — NodeSource LTS is a floating minor) and record an image
+  size budget (pi + loopx + Node growth vs the warm-pool TTFI targets)
 - Core service skeleton (Zig): config, SQLite state, HTTP API surface that
   the CLI targets and the fleet index + workbench proxy
 

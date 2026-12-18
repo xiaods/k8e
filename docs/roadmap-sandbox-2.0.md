@@ -54,8 +54,9 @@ to use a sandbox. Decisions and the asset-reuse inventory live in
   core service fronts the fleet: sandbox list/create/manage plus an
   authenticated proxy into each workbench.
 - **Embedded agent in every sandbox** — the pi agent auto-starts on boot
-  with **loopx** skills mounted; anything said to a sandbox is routed into
-  its pi session, and loopx governs goal → todo → verify execution.
+  with **loopx** skills baked into the image; anything said to a sandbox
+  is routed into its pi session, and loopx governs goal → todo → verify
+  execution.
 - **Standalone mode (default, local-first)** — *no Kubernetes*: the core
   service drives gVisor sandboxes directly via containerd, state in local
   SQLite, one binary.
@@ -65,7 +66,8 @@ to use a sandbox. Decisions and the asset-reuse inventory live in
 
 The roadmap pillars below describe the runtime internals (Actor-Worker,
 suspend/resume, density, PQC) that the core service wraps; the phased plan
-at the end of this document carries the mode delivery.
+in [KIP-35](kip-35-sandbox-core-service-workbench.md) carries the mode
+delivery (standalone MVP → cluster GA).
 
 ## Core design principles
 
