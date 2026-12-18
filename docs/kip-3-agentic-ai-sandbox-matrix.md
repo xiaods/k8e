@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-08-24 | Implemented — matrix / sessions / warm pool / gRPC / RuntimeClass / Cilium CNP in tree. FUSE was never shipped (PVC/EmptyDir only). Later extensions: [KIP-16](./kip-16-sandbox-architecture-lessons-ephemeral.md) (CAS, transcripts, obs), [KIP-18](./kip-18-sandbox-e2b-compat.md) (E2B), [KIP-19](./kip-19-sandbox-pty-terminal-primitive.md) (PTY), [KIP-24](./kip-24-sandbox-service-exposure.md) (expose). See [Alignment with Perplexity Sandbox](#alignment-with-perplexity-sandbox-revised-2026-06-02). |
+| @xiaods | 2026-08-24 | Implemented — matrix / sessions / warm pool / gRPC / RuntimeClass / Cilium CNP in tree. FUSE was never shipped (PVC/EmptyDir only). Later extensions: [KIP-16](./kip-16-sandbox-architecture-lessons-ephemeral.md) (CAS, transcripts, obs), [KIP-18](./kip-18-sandbox-e2b-compat.md) (E2B), [KIP-19](./kip-19-sandbox-pty-terminal-primitive.md) (PTY), [KIP-24](./kip-24-sandbox-service-exposure.md) (expose). See [Alignment with Perplexity Sandbox](#alignment-with-perplexity-sandbox-revised-2026-06-02). **Errata 2026-12-18:** the RISC-V target (build graph, sandboxd cross-compile, Dockerfile) is removed in Sandbox 2.0 — [roadmap](roadmap-sandbox-2.0.md) supports x86_64 + ARM64 only; the RISC-V references below are historical. |
 
 ## Summary
 

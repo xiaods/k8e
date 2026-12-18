@@ -456,7 +456,6 @@ e2e_node_platform() {
     armv7l) printf 'linux/arm/v7\n' ;;
     s390x) printf 'linux/s390x\n' ;;
     ppc64le) printf 'linux/ppc64le\n' ;;
-    riscv64) printf 'linux/riscv64\n' ;;
     *) ;;
     esac
 }
