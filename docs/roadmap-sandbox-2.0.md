@@ -40,6 +40,30 @@ migration plan live in [KIP-34](kip-34-zig-first-single-process-service.md);
 this roadmap's phases absorb them (upstream-k8s build switch is the Phase 0
 critical path; the Actor control plane is Zig-first from day one).
 
+## Product form factor: the k8e-sandbox core service
+
+k8e-sandbox 2.0 is a **sandbox runtime product**. A single **core service**
+owns the sandbox lifecycle (create, manage, converse, assign tasks) and
+replaces the Kubernetes-panel role — users never need to operate Kubernetes
+to use a sandbox. Decisions and the asset-reuse inventory live in
+[KIP-35](kip-35-sandbox-core-service-workbench.md); the shape:
+
+- **Web workbench** — the primary frontend: create/manage sandboxes, chat
+  with them, arrange and follow tasks.
+- **Embedded agent in every sandbox** — the pi agent auto-starts on boot
+  with **loopx** skills mounted; anything said to a sandbox is routed into
+  its pi session, and loopx governs goal → todo → verify execution.
+- **Standalone mode (default, local-first)** — *no Kubernetes*: the core
+  service drives gVisor sandboxes directly via containerd, state in local
+  SQLite, one binary.
+- **Cluster mode (optional)** — connect to and manage a Kubernetes cluster,
+  install the k8e-sandbox control plane on it, take over nodes, and launch
+  gVisor sandboxes there for horizontal scale.
+
+The roadmap pillars below describe the runtime internals (Actor-Worker,
+suspend/resume, density, PQC) that the core service wraps; the phased plan
+at the end of this document carries the mode delivery.
+
 ## Core design principles
 
 - Self-hosted local-first deployment (see the dedicated section below)

@@ -1,0 +1,214 @@
+# KIP-35: k8e-sandbox core service — web workbench, embedded pi+loopx agent, standalone-first with optional Kubernetes scale-out
+
+| Author | Updated | Status |
+|--------|---------|--------|
+| @xiaods | 2026-12-18 | Draft — product direction set by the project owner; asset reuse inventory complete; phased plan below. |
+
+## Summary
+
+k8e-sandbox 2.0 is a **sandbox runtime product**, not a Kubernetes
+distribution. Four decisions define the product form factor:
+
+1. **A core service owns the sandbox lifecycle** — create, manage, converse,
+   assign tasks. It replaces the "Kubernetes dashboard" role: users never
+   need to see or operate Kubernetes.
+2. **A web workbench is the primary frontend** — create/manage sandboxes,
+   talk to them, and arrange tasks from one screen.
+3. **Every sandbox ships with an embedded agent**: the **pi agent**
+   auto-starts on sandbox boot with **loopx** skills mounted. Anything said
+   to a sandbox is routed into its pi session; loopx governs goal → todo →
+   verify execution inside the sandbox.
+4. **Two deployment modes**:
+   - **Standalone (default, local-first)**: *no Kubernetes at all*. The core
+     service drives sandboxes directly on the host through containerd +
+     gVisor (`runsc`), with local state. One binary, one command.
+   - **Cluster (optional, for horizontal scale)**: connect to and manage an
+     existing Kubernetes cluster, install the k8e-sandbox control plane on
+     it, take over nodes, and launch gVisor sandboxes there.
+
+This KIP operationalizes the product half of the
+[Sandbox 2.0 roadmap](roadmap-sandbox-2.0.md); it builds on the language and
+dependency decisions in [KIP-34](kip-34-zig-first-single-process-service.md)
+(Zig-first, k3s decoupled) and absorbs the roadmap's Actor-Worker model as
+the core service's internal architecture.
+
+## Background
+
+Today k8e-sandbox is a feature of the k8e Kubernetes distribution: the
+sandbox matrix embeds in the k8e server, sessions are Pods, state lives in
+CRDs, and the only frontends are a CLI (`k8e-sandbox-cli`, 30 commands) and
+MCP. An operator must run and understand a Kubernetes cluster to use a
+sandbox — that is the adoption ceiling this KIP removes.
+
+The owner's direction (2026-12-18): a core service replaces the Kubernetes
+panel; a web workbench fronts it; sandboxes carry pi + loopx internally;
+standalone machines need no Kubernetes; clusters are an opt-in scale-out
+backend.
+
+**loopx** (github.com/loopx-project/loopx) is the control plane for 24/7
+always-on agents: long-horizon goals become todos with replanning, human
+sign-off, and verifiable results, with local-first (SQLite) state and a
+Workbench web UI of its own. It is harness-neutral (Codex, Claude Code,
+custom runtimes) and installs skills into the agent
+(`loopx workflow-skills --install`).
+
+## Decision
+
+### D1 — the core service
+
+One process, `k8e-sandbox` (Zig-first per KIP-34), that owns:
+
+- **Sandbox lifecycle**: create/start/stop/destroy, warm pooling, snapshot
+  and restore (the Actor-Worker model: the core service holds Actor state;
+  Workers are sandbox runtimes).
+- **Conversation routing**: a WebSocket/SSE endpoint per sandbox; messages
+  are forwarded into the sandbox's pi session and replies streamed back.
+- **Task assignment**: goals handed to a sandbox become loopx-managed work
+  inside it; the core service surfaces status (todos, approvals, evidence)
+  in the workbench.
+- **Identity and egress**: API keys, per-sandbox egress allowlists (carry
+  over the CNP semantics as host-level rules in standalone mode).
+
+The existing gRPC `SandboxService` contract stays as the programmatic
+surface — CLI, MCP, and the workbench are all clients of the same core
+service.
+
+### D2 — the web workbench
+
+A browser frontend served by the core service (single binary still —
+embedded static assets):
+
+- sandbox list / create / manage (runtime class, resources, snapshot, env)
+- per-sandbox conversation view (chat with the embedded pi)
+- task view: goals assigned to a sandbox, loopx todo/verification status
+- node/cluster view (cluster mode only): nodes, capacity, sandboxes per node
+
+### D3 — embedded pi + loopx in every sandbox
+
+The sandbox image ships (or bootstraps) the pi agent; on first boot the
+sandbox auto-starts pi with loopx skills mounted. sandboxd (Zig, PID 1,
+:2024) remains the in-sandbox supervisor: it starts pi, mounts/updates the
+loopx skills, and exposes the local exec/files/pty surface the core service
+already uses.
+
+Provisioning facts (audited against the local installs, 2026-12-18):
+
+- **pi** — npm package `@earendil-works/pi-coding-agent` (launcher `pi`,
+  config dir `.pi`); ships as a Node module, and the sandbox image already
+  carries Node.
+- **loopx** — PyPI package `loopx` (v2.4.x), requires Node.js 24.21.0+;
+  skills install with `loopx workflow-skills --install`. The sandbox image
+  already carries Python 3.11.
+
+So the image gain is two package installs plus an entrypoint contract:
+`pip install loopx` + `loopx workflow-skills --install` + pi install, then
+sandboxd starts a pi session on boot (model API credentials injected by the
+core service at session creation — same secret-ref path the CLI uses
+today).
+
+Conversation flow: workbench/CLI/MCP → core service → sandboxd → pi session
+→ loopx skills govern execution. Task results and verification evidence flow
+back the same path.
+
+### D4 — standalone and cluster modes
+
+**Standalone (default).** No Kubernetes anywhere:
+
+- containerd (already bundled/staged by the build) + gVisor `runshim`/
+  `runsc` launch sandboxes as local containers
+- state (sessions, snapshots index, API keys) in local SQLite — local-first
+- egress control via host-level rules (the CNP semantics re-expressed)
+- warm pool + suspend/resume run in-process
+
+**Cluster (optional).** For horizontal scale:
+
+- the operator points the core service at a Kubernetes cluster (any
+  conformant one — KIP-34 D3)
+- the control plane installs onto the cluster (the existing
+  sandboxmatrix/orchestrator path, CRDs, RuntimeClass gvisor)
+- the core service takes over labeled nodes and schedules sandboxes there
+- the same core-service API serves both modes; the mode difference is
+  entirely behind the Worker seam
+
+### D5 — what happens to the k8e distribution
+
+k8e (the Kubernetes distribution) remains a separate product. k8e-sandbox
+2.0 ships as its own single binary that *can* use a Kubernetes cluster as a
+backend but does not require one. The k3s-derived embedding (KIP-34 D2) is
+only exercised in cluster mode, progressively replaced by upstream k8s.
+
+## Asset reuse inventory (audited 2026-12-18)
+
+| Asset | Disposition |
+|-------|-------------|
+| `sandboxd` (Zig PID 1, exec/files/pty/background/transcript/events) | **Keep** — becomes the in-sandbox supervisor for pi + loopx |
+| `pkg/sandboxmatrix/grpc` (SandboxService, orchestrator, expose, tls) | **Keep** — cluster-mode Worker backend; the API contract carries into standalone |
+| `pkg/sandboxlayer` (CAS layerstore) | **Keep** — snapshot/restore for both modes |
+| Warm pool / idle reaper / GC loops | **Keep** — re-homed into the core service (standalone: in-process; cluster: leader-elected as today) |
+| `pkg/sandboxcli` (30 commands) | **Keep** — CLI client of the core service |
+| `pkg/sandboxmcp` | **Keep** — MCP entry, same backend |
+| `pkg/sandbox/e2b` | Removed (PR #688) — n/a |
+| k8e k3s-derived server/agent/bootstrap | **Freeze** — cluster-mode only, upstream-k8s switch per KIP-34 |
+| Web frontend | **New** — the workbench (D2) |
+| Standalone containerd/gVisor backend | **New** — the local Worker implementation |
+| pi/loopx sandbox integration | **New** — image + sandboxd supervision (D3) |
+
+## Open questions (owner confirmation on the Goal page)
+
+1. **Workbench build vs embed**: build the k8e-sandbox workbench fresh, or
+   embed/extend the LoopX Workbench for the task/goal views? (The chat and
+   task views overlap conceptually with loopx's.)
+2. **pi provisioning**: baked into the sandbox image (bigger image, offline-
+   friendly) vs bootstrap download at first start (needs egress)? Default
+   lean: baked, with an update path.
+3. **loopx skills mount**: baked into the image vs mounted/updated by
+   sandboxd from the core service?
+4. **Conversation transport**: core service proxies WebSocket → sandboxd →
+   pi (works in both modes, one auth surface) vs pi dialing out to the core
+   service (NAT-friendly but a second auth path). Default lean: proxy.
+5. **Model API egress**: pi needs model provider access — per-sandbox
+   allowlist entries, or a core-service proxy for model traffic?
+
+## Phased plan (aligned with roadmap 2.0)
+
+### Phase 0 (2026 Q4 – 2027 Q1) — decision + spikes
+
+- This KIP + roadmap refresh (this change)
+- Spike A: standalone Worker — launch a gVisor sandbox via containerd
+  (`runsc`) with no Kubernetes, drive it through the existing
+  SessionExecutor seam
+- Spike B: sandbox image with pi + loopx — auto-start, skills mount, a
+  scripted conversation round-trip through sandboxd
+- Core service skeleton (Zig): config, SQLite state, HTTP API surface that
+  the workbench and CLI both target
+
+### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench alpha
+
+- Standalone mode: create/manage/destroy, snapshot/restore, warm pool
+- Workbench alpha: sandbox list/create/manage + conversation view
+- pi + loopx auto-start in every sandbox; task assignment end-to-end
+- Cluster mode alpha (existing orchestrator path behind the core service)
+
+### Phase 2 (2027 Q2–Q3) — density + cluster GA
+
+- Actor-Worker suspend/resume under the core service (roadmap pillar 1–2)
+- High-churn control plane (pillar 3) — the core service IS that plane
+- Cluster mode GA: node takeover, per-node capacity, gVisor scheduling
+- PQC on the core service's mTLS (roadmap pillar 7)
+
+### Phase 3 (2027 Q4+) — GA
+
+- Production hardening, migration tooling (cluster mode inherits the
+  sandbox matrix upgrade path), public benchmarks
+
+## Consequences
+
+- **Compat**: CLI/Skill/MCP contracts unchanged — all three become clients
+  of the core service; the gRPC SandboxService wire contract stays.
+- **Adoption**: no Kubernetes required to run a sandbox — the k8s cluster
+  becomes a scale-out choice, not an entry fee.
+- **Risk**: the standalone Worker is a new execution path (containerd +
+  runsc directly); mitigated by keeping the SessionExecutor seam identical
+  to the cluster path and validating both against the same test suite.
+- **Identity**: k8e-sandbox is now a product; the k8e distribution is a
+  backend option. Docs, landing surface, and naming follow.
