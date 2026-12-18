@@ -277,6 +277,20 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
   API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
   front door land with the standalone MVP.
+- Spike C — **delivered 2026-12-18** (probe level,
+  `sandbox/spike-c-checkpoint-probe.sh`): gVisor checkpoint/restore — the
+  suspend/resume path behind roadmap pillar 2 — is state-continuous and
+  fast on the target-class VM. Findings:
+  - `runsc checkpoint -image-path` saves memory + state (checkpoint.img +
+    pages.img + pages_meta.img, ~300KB for a minimal sandbox) in <1s and
+    stops the container — exactly the Actor-suspend shape (state on disk,
+    no compute held).
+  - `runsc restore -detach` into a fresh container resumes the app with
+    full memory + tmpfs state; measured restore-request->post-restore
+    heartbeat < 50ms on a minimal sandbox (lazy image loading, default
+    -background=true). Real-sandbox P95 (GB-scale memory) needs the
+    benchmark suite on a real Linux host — the roadmap's 500-800ms
+    same-node target has headroom to validate there.
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
@@ -310,7 +324,9 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   path and validating both against the same test suite. Spike A recorded
   the host prerequisites (see the phased plan) and confirmed gVisor runs
   standalone on a Linux VM; the shim-path validation on a real Linux host
-  is the first Worker-implementation task.
+  is the first Worker-implementation task. Spike C confirmed the
+  checkpoint/restore primitive is state-continuous and fast for minimal
+  sandboxes; GB-scale latency numbers land with the benchmark suite.
 - **Identity**: k8e-sandbox is now a product; the k8e distribution is a
   backend option. Docs, landing surface, and naming follow.
 - **Image size**: the sandbox image with the baked agent stack is ~1.4GB
