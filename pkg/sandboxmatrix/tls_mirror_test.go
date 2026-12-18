@@ -83,7 +83,7 @@ func tlsMirrorFixture(t *testing.T, dir, name string, notAfter time.Time) (strin
 	return certPath, keyPath, leaf
 }
 
-// withTLSDir repoints e2bTLSPaths at a test directory for one test. tlsDir is
+// withTLSDir repoints gatewayTLSPaths at a test directory for one test. tlsDir is
 // a package var solely so this works; production never reassigns it.
 func withTLSDir(t *testing.T, dir string) {
 	t.Helper()
@@ -102,7 +102,7 @@ func TestReconcileTLSMirrorCreatesSecretWhenAbsent(t *testing.T) {
 
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
 
-	secret, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{})
+	secret, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("mirror did not create the Secret: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestReconcileTLSMirrorUpdatesOwnedSecret(t *testing.T) {
 	tlsMirrorFixture(t, dir, "sandbox-server", time.Now().Add(90*24*time.Hour))
 	k8s := fake.NewSimpleClientset()
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
-	before, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{})
+	before, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestReconcileTLSMirrorUpdatesOwnedSecret(t *testing.T) {
 	_, _, newLeaf := tlsMirrorFixture(t, dir, "sandbox-server", time.Now().Add(45*24*time.Hour))
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
 
-	after, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{})
+	after, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestReconcileTLSMirrorNeverTouchesHandCreatedSecret(t *testing.T) {
 	k8s := fake.NewSimpleClientset()
 	hand := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      e2bTLSSecretName,
+			Name:      gatewayTLSSecretName,
 			Namespace: "sandbox-matrix",
 			Labels:    map[string]string{managedByLabel: "cert-manager"},
 		},
@@ -175,7 +175,7 @@ func TestReconcileTLSMirrorNeverTouchesHandCreatedSecret(t *testing.T) {
 
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
 
-	secret, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{})
+	secret, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func TestReconcileTLSMirrorSkipsUnreadableOrUnparsablePair(t *testing.T) {
 	os.Remove(filepath.Join(dir, "sandbox-server.key"))
 	k8s := fake.NewSimpleClientset()
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
-	if _, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{}); err == nil {
+	if _, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{}); err == nil {
 		t.Fatal("half-written pair reached the API")
 	}
 
@@ -207,7 +207,7 @@ func TestReconcileTLSMirrorSkipsUnreadableOrUnparsablePair(t *testing.T) {
 		t.Fatal(err)
 	}
 	reconcileTLSMirror(context.Background(), k8s, "sandbox-matrix")
-	if _, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), e2bTLSSecretName, metav1.GetOptions{}); err == nil {
+	if _, err := k8s.CoreV1().Secrets("sandbox-matrix").Get(context.Background(), gatewayTLSSecretName, metav1.GetOptions{}); err == nil {
 		t.Fatal("unparsable cert reached the API")
 	}
 }

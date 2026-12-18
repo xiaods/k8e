@@ -206,9 +206,9 @@ func extractTenant(ctx context.Context) string {
 				return "cert:" + cn
 			}
 		}
-		// Loopback peers (the embedded e2b server) get their own bucket so a
-		// remote unauthenticated client cannot drain the budget the in-process
-		// data plane depends on.
+		// Loopback peers (the in-process HTTP expose proxy and local CLI) get
+		// their own bucket so a remote unauthenticated client cannot drain the
+		// budget the in-process data plane depends on.
 		if isLoopbackAddr(p.Addr) {
 			return "local"
 		}

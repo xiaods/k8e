@@ -16,9 +16,9 @@ class InitTests(unittest.TestCase):
                 '#!/bin/bash\n'
                 'printf "%s\\n" "$*" >> "$MCP_INIT_TEST_LOG"\n'
                 'case "$*" in\n'
-                '  *"get secret sandbox-e2b -o jsonpath="*) printf "Y2VydA==" ;;\n'
+                '  *"get secret sandbox-gateway-tls -o jsonpath="*) printf "Y2VydA==" ;;\n'
                 '  *"get secret sandbox-apikeys -o jsonpath="*) printf "W3sia2V5IjogImFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEiLCAibmFtZSI6ICJhZ2VudCIsICJzdGF0ZSI6ICJhY3RpdmUifV0=" ;;\n'
-                '  *"get gateway e2b -o jsonpath="*) printf "203.0.113.10" ;;\n'
+                '  *"get gateway sandbox -o jsonpath="*) printf "203.0.113.10" ;;\n'
                 '  *" -f -"*) cat >/dev/null ;;\n'
                 '  *"--dry-run=client"*) printf "{}\\n" ;;\n'
                 'esac\n'
@@ -44,16 +44,16 @@ class InitTests(unittest.TestCase):
             self.assertEqual(applied.returncode, 0, applied.stderr)
             calls = log.read_text()
             self.assertIn("-n sandbox-matrix get secret sandbox-apikeys", calls)
-            self.assertIn("-n sandbox-matrix get gateway e2b -o name", calls)
+            self.assertIn("-n sandbox-matrix get gateway sandbox -o name", calls)
             self.assertNotIn("create secret generic sandbox-apikeys", calls)
             self.assertNotIn("oauth", calls)
-            self.assertIn("-n sandbox-matrix create secret tls sandbox-e2b", calls)
+            self.assertIn("-n sandbox-matrix create secret tls sandbox-gateway-tls", calls)
             self.assertNotIn("create secret tls mcp-public-tls", calls)
             self.assertIn("create secret generic mcp-bootstrap", calls)
             self.assertNotIn("mcp-gateway-tls", calls)
             self.assertIn(str(root / "manifests/sandbox-mcp/deployment.yaml"), calls)
             self.assertIn("rollout status deployment/k8e-mcp", calls)
-            self.assertIn("condition=Programmed gateway/e2b", calls)
+            self.assertIn("condition=Programmed gateway/sandbox", calls)
             self.assertIn('status.listeners[?(@.name=="https")]', calls)
             self.assertIn('conditions[?(@.type=="ResolvedRefs")]', calls)
             self.assertIn("httproute/k8e-mcp", calls)
@@ -77,8 +77,8 @@ class InitTests(unittest.TestCase):
             reused = subprocess.run(reuse_arguments + ["--apply"], env=environment, cwd=temporary, capture_output=True, text=True)
             self.assertEqual(reused.returncode, 0, reused.stderr)
             reuse_calls = log.read_text()
-            self.assertIn("-n sandbox-matrix get secret sandbox-e2b -o name", reuse_calls)
-            self.assertNotIn("create secret tls sandbox-e2b", reuse_calls)
+            self.assertIn("-n sandbox-matrix get secret sandbox-gateway-tls -o name", reuse_calls)
+            self.assertNotIn("create secret tls sandbox-gateway-tls", reuse_calls)
 
             invalid_host = subprocess.run(
                 reuse_arguments + ["--hostname", "999.1.1.1"],

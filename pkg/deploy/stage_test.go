@@ -19,7 +19,7 @@ func TestStageAdvertiseIPSubstitution(t *testing.T) {
 	if err := Stage(dir, vars, nil); err != nil {
 		t.Fatal(err)
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "sandbox-matrix", "e2b-gateway.yaml"))
+	b, err := os.ReadFile(filepath.Join(dir, "sandbox-matrix", "sandbox-gateway.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,27 +28,27 @@ func TestStageAdvertiseIPSubstitution(t *testing.T) {
 	}
 	for _, want := range []string{"10.1.2.3", "port: 50051", "port: 3676", "addressType: IPv4"} {
 		if !strings.Contains(string(b), want) {
-			t.Fatalf("staged e2b-gateway.yaml missing %q", want)
+			t.Fatalf("staged sandbox-gateway.yaml missing %q", want)
 		}
 	}
 	if strings.Contains(string(b), "127.0.0.1") {
-		t.Fatalf("staged e2b-gateway.yaml contains loopback")
+		t.Fatalf("staged sandbox-gateway.yaml contains loopback")
 	}
 }
 
-// TestStageSkipsE2BGatewayWhenAdvertiseUnresolvable verifies that when no
-// routable advertise IP exists, e2b-gateway.yaml is skipped while other
+// TestStageSkipsSandboxGatewayWhenAdvertiseUnresolvable verifies that when no
+// routable advertise IP exists, sandbox-gateway.yaml is skipped while other
 // manifests still stage.
-func TestStageSkipsE2BGatewayWhenAdvertiseUnresolvable(t *testing.T) {
+func TestStageSkipsSandboxGatewayWhenAdvertiseUnresolvable(t *testing.T) {
 	dir := t.TempDir()
 	skips := map[string]bool{
-		"sandbox-matrix/e2b-gateway.yaml": true,
+		"sandbox-matrix/sandbox-gateway.yaml": true,
 	}
 	if err := Stage(dir, map[string]string{}, skips); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "sandbox-matrix", "e2b-gateway.yaml")); !os.IsNotExist(err) {
-		t.Fatalf("e2b-gateway.yaml should be skipped, stat err = %v", err)
+	if _, err := os.Stat(filepath.Join(dir, "sandbox-matrix", "sandbox-gateway.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("sandbox-gateway.yaml should be skipped, stat err = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "coredns.yaml")); err != nil {
 		t.Fatalf("other manifests must still stage: %v", err)
@@ -66,15 +66,15 @@ func TestStageSkipsRemovesStaleCopy(t *testing.T) {
 	if err := Stage(dir, map[string]string{"%{ADVERTISE_IP}%": "10.1.2.3"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	stale := filepath.Join(dir, "sandbox-matrix", "e2b-gateway.yaml")
+	stale := filepath.Join(dir, "sandbox-matrix", "sandbox-gateway.yaml")
 	if _, err := os.Stat(stale); err != nil {
-		t.Fatalf("first stage should create e2b-gateway.yaml: %v", err)
+		t.Fatalf("first stage should create sandbox-gateway.yaml: %v", err)
 	}
 
 	// Second run: advertise IP unresolvable -> manifest skip-listed. The
 	// stale copy must be removed so the watcher cannot re-apply it.
 	if err := Stage(dir, map[string]string{}, map[string]bool{
-		"sandbox-matrix/e2b-gateway.yaml": true,
+		"sandbox-matrix/sandbox-gateway.yaml": true,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestStageSkipsSandboxMCPDefault(t *testing.T) {
 func TestStageSkipsRemovalToleratesMissingCopy(t *testing.T) {
 	dir := t.TempDir()
 	if err := Stage(dir, map[string]string{}, map[string]bool{
-		"sandbox-matrix/e2b-gateway.yaml": true,
+		"sandbox-matrix/sandbox-gateway.yaml": true,
 	}); err != nil {
 		t.Fatalf("staging with skip on a fresh dir must not error: %v", err)
 	}
@@ -137,12 +137,12 @@ func TestStageSkipsRemovalToleratesMissingCopy(t *testing.T) {
 // ENOTEMPTY deterministically on every platform.
 func TestStageSkipRemovalFailureFailsStaging(t *testing.T) {
 	dir := t.TempDir()
-	stale := filepath.Join(dir, "sandbox-matrix", "e2b-gateway.yaml")
+	stale := filepath.Join(dir, "sandbox-matrix", "sandbox-gateway.yaml")
 	if err := os.MkdirAll(filepath.Join(stale, "sub"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	if err := Stage(dir, map[string]string{}, map[string]bool{
-		"sandbox-matrix/e2b-gateway.yaml": true,
+		"sandbox-matrix/sandbox-gateway.yaml": true,
 	}); err == nil {
 		t.Fatalf("Stage must fail when the stale copy cannot be removed")
 	}

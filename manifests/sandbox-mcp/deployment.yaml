@@ -227,13 +227,13 @@ metadata:
     app.kubernetes.io/managed-by: k8e
 spec:
   parentRefs:
-    - name: e2b
+    - name: sandbox
       sectionName: https
-    - name: e2b
-      # Fallback for installs without the sandbox-e2b TLS Secret: the https
+    - name: sandbox
+      # Fallback for installs without the sandbox-gateway-tls TLS Secret: the https
       # listener reports Invalid there, which would make this route
       # NotAllowedByListeners. Attaching to http too keeps /mcp reachable on
-      # a plain-HTTP install; point clients at https once sandbox-e2b exists.
+      # a plain-HTTP install; point clients at https once sandbox-gateway-tls exists.
       sectionName: http
   rules:
     - matches:

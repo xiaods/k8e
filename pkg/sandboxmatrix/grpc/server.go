@@ -169,6 +169,9 @@ type ServerConfig struct {
 	// (KIP-31). Empty means the built-in default set (gvisor, kata,
 	// firecracker).
 	AllowedRuntimes []string
+	// HTTPListen is the address the gateway's HTTP listener binds (the KIP-24
+	// expose reverse proxy + /health). Empty disables the listener.
+	HTTPListen string
 }
 
 // Server implements the SandboxService gRPC interface.
@@ -213,6 +216,9 @@ type Server struct {
 	// eagerly.
 	podIPMu    sync.Mutex
 	podIPCache map[string]podIPCacheEntry
+	// httpListen is the KIP-24 expose reverse proxy HTTP address (see
+	// ServerConfig.HTTPListen). Empty disables the listener.
+	httpListen string
 }
 
 type podIPCacheEntry struct {
@@ -262,6 +268,7 @@ func NewServer(cfg ServerConfig) *Server {
 		advertiseIP:           cfg.AdvertiseIP,
 		exposeBaseURLOverride: cfg.ExposeBaseURL,
 		localAuth:             cfg.LocalAuth,
+		httpListen:            cfg.HTTPListen,
 		rateLimiter:           ratelimit.NewLimiter(ratelimit.DefaultRateConfig()),
 		terminals:             make(map[string]terminalEntry),
 		podIPCache:            make(map[string]podIPCacheEntry),
@@ -507,6 +514,9 @@ func (s *Server) Start(ctx context.Context) error {
 	gs := grpc.NewServer(opts...)
 	pb.RegisterSandboxServiceServer(gs, s)
 	logrus.Infof("sandbox gRPC gateway listening on %s", s.lisAddr)
+	// KIP-24: the expose reverse proxy rides its own HTTP listener in the
+	// same host process (Gateway API HTTPRoute :80/:443 → :3676).
+	go s.serveExposeHTTP(ctx)
 	go func() {
 		<-ctx.Done()
 		gs.GracefulStop()
@@ -528,9 +538,9 @@ func (s *Server) CreateSession(ctx context.Context, req *pb.CreateSessionRequest
 	if err != nil {
 		// The orchestrator classifies its failures (NotFound for an unknown
 		// template, InvalidArgument, PermissionDenied, ...). Pass those
-		// through — the e2b layer maps them onto the wire dialect the SDK
-		// expects (a resolver NotFound must surface as HTTP 404, not 500) —
-		// and wrap only unclassified errors as Internal.
+		// through — clients rely on the specific codes (a resolver NotFound must
+		// surface as an error, not a generic 500) — and wrap only unclassified
+		// errors as Internal.
 		if status.Code(err) != codes.Unknown {
 			return nil, err
 		}
@@ -547,7 +557,7 @@ func (s *Server) GetSession(ctx context.Context, req *pb.GetSessionRequest) (*pb
 	if err != nil {
 		return nil, status.Errorf(codes.NotFound, "session %s not found", req.SessionId)
 	}
-	// KIP-24 expose chain: the e2b reverse proxy reads the pod IP from
+	// KIP-24 expose chain: the HTTP expose proxy reads the pod IP from
 	// GetSession (no fallback like the gateway's own getPodIP). CreateSession
 	// stamps Status.PodIP from the pod object at creation time, which is
 	// usually BEFORE the pod is assigned an IP — so the field can stay empty
@@ -595,7 +605,7 @@ func (s *Server) DestroySession(ctx context.Context, req *pb.DestroySessionReque
 }
 
 // PauseSession releases the sandbox pod (CPU/memory) keeping the workspace
-// PVC and session CRD (E2B pause, KIP-18).
+// PVC and session CRD (pause keeps the session resumable).
 func (s *Server) PauseSession(ctx context.Context, req *pb.PauseSessionRequest) (*pb.PauseSessionResponse, error) {
 	if req.SessionId == "" {
 		return nil, status.Error(codes.InvalidArgument, "session_id required")
@@ -737,8 +747,8 @@ func (s *Server) ExecStream(req *pb.ExecRequest, stream pb.SandboxService_ExecSt
 	if envErr != nil {
 		return envErr
 	}
-	// Per-call env rides on the request (the E2B SDK's commands.run(envs=…))
-	// and wins over the session's own env for the keys it names.
+	// Per-call env rides on the request and wins over the session's own env
+	// for the keys it names.
 	env = mergeExecEnv(env, req.Env)
 	body := sandboxdExecBody(req.SessionId, req.Command, timeout, workdir, env)
 	httpCtx, cancel := context.WithTimeout(stream.Context(), time.Duration(timeout+5)*time.Second)
@@ -912,9 +922,8 @@ func (s *Server) ReadFile(ctx context.Context, req *pb.ReadFileRequest) (*pb.Rea
 	}
 	defer resp.Body.Close()
 	// A missing file is a 404 from sandboxd. It must NOT be flattened into an
-	// empty response: the e2b layer then answered the SDK with an empty body
-	// instead of "not found", so files.read() of a missing file returned ""
-	// rather than raising FileNotFoundException.
+	// empty response: a flattened 200 would make a missing file read return ""
+	// instead of a NotFound error.
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, status.Errorf(codes.NotFound, "file not found: %s", req.Path)
 	}
@@ -1224,8 +1233,8 @@ func (s *Server) PollRun(ctx context.Context, req *pb.PollRunRequest) (*pb.PollR
 }
 
 // ExposeService registers an in-pod service port for gateway proxying and
-// returns the public URL through the k8e API Gateway (KIP-24): the embedded
-// e2b HTTP server (fronted by the Cilium Gateway API on :80/:443) reverse-
+// returns the public URL through the k8e API Gateway (KIP-24): the gateway's
+// HTTP expose proxy (fronted by the Cilium Gateway API on :80/:443) reverse-
 // proxies /k8e/expose/<session>/<port>/ to http://<podIP>:<port>.
 func (s *Server) ExposeService(ctx context.Context, req *pb.ExposeServiceRequest) (*pb.ExposeServiceResponse, error) {
 	return s.orch.ExposeService(ctx, req.SessionId, req.Port, req.Host, s.exposeBaseURL())

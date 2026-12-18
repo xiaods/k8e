@@ -10,7 +10,7 @@
 // The URL is resolved from, in order:
 //
 //  1. K8E_MCP_URL — explicit operator override (also accepts http:// for
-//     pre-M3.2 installs without the sandbox-e2b Secret).
+//     pre-M3.2 installs without the sandbox-gateway-tls Secret).
 //  2. The sandbox advertise hostname (KIP-22, --sandbox-advertise-hostname /
 //     K8E_SANDBOX_ADVERTISED_HOSTNAME) when set.
 //  3. The host part of the active profile endpoint (KIP-17).

@@ -1,7 +1,7 @@
-// KIP-30 M3.2: the leader-gated sandbox-e2b TLS mirror loop.
+// KIP-30 M3.2: the leader-gated sandbox-gateway-tls TLS mirror loop.
 //
-// The k8e Cilium Gateway API terminates the E2B/MCP HTTPS listeners with the
-// Secret `sandbox-matrix/sandbox-e2b`. On a default install nothing creates
+// The k8e Cilium Gateway API terminates the sandbox HTTPS listener with the
+// Secret `sandbox-matrix/sandbox-gateway-tls`. On a default install nothing creates
 // that Secret, so the Gateway's `https` listener stays Invalid (M0: the
 // operator stages the pair by hand, exactly what the M0 verification table
 // exercised). The server already owns a certificate whose leaf carries the
@@ -12,7 +12,7 @@
 //
 // Ownership is opt-in by absence: the loop takes over only when the Secret is
 // missing, or when it already carries this loop's label and field manager. A
-// hand-created sandbox-e2b (cert-manager Certificate, purchased cert,
+// hand-created sandbox-gateway-tls (cert-manager Certificate, purchased cert,
 // operator file) is never touched — the same conflict semantics
 // hack/init-sandbox-mcp.sh already practice. Re-enabling after deleting the
 // Secret is therefore deliberate, and --skip-sandbox-tls-mirror is the
@@ -44,9 +44,9 @@ import (
 )
 
 const (
-	// e2bTLSSecretName is the Secret the Cilium Gateway's https listener
-	// references (manifests/sandbox-matrix/e2b-gateway.yaml).
-	e2bTLSSecretName = "sandbox-e2b"
+	// gatewayTLSSecretName is the Secret the Cilium Gateway's https listener
+	// references (manifests/sandbox-matrix/sandbox-gateway.yaml).
+	gatewayTLSSecretName = "sandbox-gateway-tls"
 	// tlsMirrorManagedBy labels (and field-manages) the objects this loop
 	// owns; absent on hand-created Secrets, which it never touches.
 	tlsMirrorManagedBy = "k8e-sandbox-tls-mirror"
@@ -63,18 +63,18 @@ const (
 	tlsMirrorSyncInterval = 10 * time.Minute
 )
 
-// e2bTLSPaths returns the server cert pair to mirror. The paths are fixed at
+// gatewayTLSPaths returns the server cert pair to mirror. The paths are fixed at
 // the tlsDir the gRPC gateway itself uses, so both share one source of truth.
-func e2bTLSPaths() (crtPath, keyPath string) {
+func gatewayTLSPaths() (crtPath, keyPath string) {
 	return tlsDir + "/sandbox-server.crt", tlsDir + "/sandbox-server.key"
 }
 
-// runTLSMirrorLoop reconciles sandbox-e2b from the server cert pair until ctx
+// runTLSMirrorLoop reconciles sandbox-gateway-tls from the server cert pair until ctx
 // is cancelled. Each pass: read the pair, parse the leaf, reconcile the
 // Secret. Errors (missing file, parse failure, API errors) log at debug and
 // retry on the next tick — a transient state must not crash the leader.
 func runTLSMirrorLoop(ctx context.Context, k8s kubernetes.Interface, namespace string) {
-	certPath, keyPath := e2bTLSPaths()
+	certPath, keyPath := gatewayTLSPaths()
 	watcher, watchErr := fsnotify.NewWatcher()
 	if watchErr != nil {
 		logrus.Debugf("sandbox-tls-mirror: watch disabled: %v", watchErr)
@@ -114,7 +114,7 @@ func runTLSMirrorLoop(ctx context.Context, k8s kubernetes.Interface, namespace s
 
 // reconcileTLSMirror performs one mirror pass. Exported for tests.
 func reconcileTLSMirror(ctx context.Context, k8s kubernetes.Interface, namespace string) {
-	crtPath, keyPath := e2bTLSPaths()
+	crtPath, keyPath := gatewayTLSPaths()
 	certPEM, err := os.ReadFile(crtPath)
 	if err != nil {
 		// Common on first boot: the CA/gateway certs are generated a moment
@@ -135,7 +135,7 @@ func reconcileTLSMirror(ctx context.Context, k8s kubernetes.Interface, namespace
 		logrus.Warnf("sandbox-tls-mirror: parse server cert: %v", err)
 		return
 	}
-	secret, err := k8s.CoreV1().Secrets(namespace).Get(ctx, e2bTLSSecretName, metav1.GetOptions{})
+	secret, err := k8s.CoreV1().Secrets(namespace).Get(ctx, gatewayTLSSecretName, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
 		createMirroredSecret(ctx, k8s, namespace, certPEM, keyPEM, leaf)
 		return
@@ -145,7 +145,7 @@ func reconcileTLSMirror(ctx context.Context, k8s kubernetes.Interface, namespace
 		return
 	}
 	if !mirrorOwns(secret) {
-		logrus.Debugf("sandbox-tls-mirror: %s is externally managed; leaving it untouched", e2bTLSSecretName)
+		logrus.Debugf("sandbox-tls-mirror: %s is externally managed; leaving it untouched", gatewayTLSSecretName)
 		return
 	}
 	// Short-circuit: if the Secret already carries the same cert/key pair, skip
@@ -169,7 +169,7 @@ func reconcileTLSMirror(ctx context.Context, k8s kubernetes.Interface, namespace
 		want := sha256.Sum256(certPEM)
 		if got != want {
 			logrus.Warnf("sandbox-tls-mirror: %s cert fingerprint mismatch (got %x, want %x); leaving untouched",
-				e2bTLSSecretName, got[:8], want[:8])
+				gatewayTLSSecretName, got[:8], want[:8])
 			return
 		}
 	}
@@ -200,7 +200,7 @@ func mirrorOwns(secret *corev1.Secret) bool {
 func mirroredSecret(namespace string, certPEM, keyPEM []byte, leaf *x509.Certificate) *corev1.Secret {
 	return &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      e2bTLSSecretName,
+			Name:      gatewayTLSSecretName,
 			Namespace: namespace,
 			Labels: map[string]string{
 				managedByLabel: tlsMirrorManagedBy,
@@ -223,12 +223,12 @@ func mirroredSecret(namespace string, certPEM, keyPEM []byte, leaf *x509.Certifi
 func createMirroredSecret(ctx context.Context, k8s kubernetes.Interface, namespace string, certPEM, keyPEM []byte, leaf *x509.Certificate) {
 	if _, err := k8s.CoreV1().Secrets(namespace).Create(ctx, mirroredSecret(namespace, certPEM, keyPEM, leaf), metav1.CreateOptions{}); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
-			logrus.Warnf("sandbox-tls-mirror: create %s: %v", e2bTLSSecretName, err)
+			logrus.Warnf("sandbox-tls-mirror: create %s: %v", gatewayTLSSecretName, err)
 		}
 		return
 	}
 	logrus.Infof("sandbox-tls-mirror: created %s from the sandbox server cert (expires %s)",
-		e2bTLSSecretName, leaf.NotAfter.UTC().Format(time.RFC3339))
+		gatewayTLSSecretName, leaf.NotAfter.UTC().Format(time.RFC3339))
 }
 
 func updateMirroredSecret(ctx context.Context, k8s kubernetes.Interface, secret *corev1.Secret, certPEM, keyPEM []byte, leaf *x509.Certificate) {
@@ -238,9 +238,9 @@ func updateMirroredSecret(ctx context.Context, k8s kubernetes.Interface, secret 
 		if apierrors.IsConflict(err) {
 			return // lost a race with the cert manager's own write; next tick
 		}
-		logrus.Warnf("sandbox-tls-mirror: update %s: %v", e2bTLSSecretName, err)
+		logrus.Warnf("sandbox-tls-mirror: update %s: %v", gatewayTLSSecretName, err)
 		return
 	}
 	logrus.Infof("sandbox-tls-mirror: updated %s from the sandbox server cert (expires %s)",
-		e2bTLSSecretName, leaf.NotAfter.UTC().Format(time.RFC3339))
+		gatewayTLSSecretName, leaf.NotAfter.UTC().Format(time.RFC3339))
 }

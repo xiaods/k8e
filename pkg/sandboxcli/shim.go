@@ -447,7 +447,7 @@ func saveStageManifest(m map[string]stageManifestEntry) error {
 // ── exec ─────────────────────────────────────────────────────────────────
 
 // shimTimeoutSecs is the in-container backstop for a shimmed exec. It mirrors
-// the E2B layer's choice: long enough that no honest interpreter invocation is
+// the gateway layer's choice: long enough that no honest interpreter invocation is
 // cut, short enough that a wedged process does not live forever.
 const shimTimeoutSecs = 24 * 60 * 60
 

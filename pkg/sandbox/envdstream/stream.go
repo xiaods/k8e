@@ -1,4 +1,4 @@
-// Package envdstream decodes the E2B envd output framing.
+// Package envdstream decodes the envd output framing.
 //
 // The envd data plane streams command output as server-sent events:
 //
@@ -13,8 +13,8 @@
 //
 // A client that wants the bytes the program actually printed has to decode
 // them. This package is the single implementation of that decoding, shared
-// by the e2b server (which forwards frames) and the CLI (which prints
-// them).
+// by the gateway's HTTP expose proxy (which forwards frames) and the CLI
+// (which prints them).
 package envdstream
 
 import (
@@ -56,8 +56,8 @@ type Frame struct {
 // ParseFrame decodes a single frame — the bytes between two blank lines.
 //
 // The frame may carry the SSE "data:" prefix (the wire form, what a client
-// receives) or be the bare payload (the form the e2b server works with
-// after it strips the prefix). Both are accepted.
+// receives) or be the bare payload (the form the gateway works with after
+// it strips the prefix). Both are accepted.
 //
 // It reports ok=false for anything that is not an envd output frame: a
 // plain-text frame from an older sandboxd, a comment, or a frame carrying

@@ -117,9 +117,7 @@ type Server struct {
 	EtcdS3Timeout            time.Duration
 	EtcdS3Insecure           bool
 	DisableSandboxMatrix     bool
-	DisableE2B               bool
-	E2BListen                string
-	E2BAPIKey                string
+	SandboxHTTPListen        string
 	SandboxDisableLocalAuth  bool
 	SandboxDefaultRuntime    string
 	SandboxDefaultImage      string
@@ -564,28 +562,16 @@ var ServerFlags = []cli.Flag{
 		Usage:       "(components) Disable Agentic AI Sandbox Matrix",
 		Destination: &ServerConfig.DisableSandboxMatrix,
 	},
-	&cli.BoolFlag{
-		Name:        "disable-e2b",
-		Usage:       "(components) Disable the embedded E2B-compatible HTTP server (KIP-18). On by default: sandbox-matrix and e2b-server both embed in k8e-server, exposed via the Cilium Gateway API.",
-		Destination: &ServerConfig.DisableE2B,
-		EnvVar:      "K8E_DISABLE_E2B",
-	},
 	&cli.StringFlag{
-		Name:        "e2b-listen",
-		Usage:       "(sandbox) E2B HTTP listen address (0.0.0.0 so the cluster's headless e2b-server Service/Endpoints can reach it; the Cilium Gateway API is the only external door)",
+		Name:        "sandbox-http-listen",
+		Usage:       "(sandbox) Sandbox HTTP listener address for the KIP-24 expose reverse proxy (0.0.0.0 so the cluster's headless sandbox-http Service/Endpoints can reach it; the Cilium Gateway API is the only external door)",
 		Value:       "0.0.0.0:3676",
-		Destination: &ServerConfig.E2BListen,
-		EnvVar:      "K8E_E2B_LISTEN",
-	},
-	&cli.StringFlag{
-		Name:        "e2b-apikey",
-		Usage:       "(sandbox) API key for the embedded E2B-compatible server (KIP-18). Official e2b SDKs require \"e2b_\" + hex (client-side validateApiKey); configure the bare hex token (or omit this flag and let the server load keys from the sandbox-apikeys Secret created by `k8e sandbox-apikey create`). Pass the JSON e2b_key field to the SDK. K8E_E2B_APIKEY, K8E_SANDBOX_APIKEY",
-		Destination: &ServerConfig.E2BAPIKey,
-		EnvVar:      "K8E_E2B_APIKEY,K8E_SANDBOX_APIKEY",
+		Destination: &ServerConfig.SandboxHTTPListen,
+		EnvVar:      "K8E_SANDBOX_HTTP_LISTEN",
 	},
 	&cli.BoolFlag{
 		Name:        "sandbox-disable-local-auth",
-		Usage:       "(sandbox) Require full mTLS (a client certificate) from EVERY gRPC gateway peer, including loopback. By default the gateway trusts loopback peers with no client certificate (LocalAuth), which is what the embedded e2b server and a local k8e-sandbox-cli dial with. With this flag set, those callers must present a certificate signed by the sandbox CA: the embedded e2b client mints one from the sandbox CA at startup, but a local k8e-sandbox-cli (no client cert) will be REJECTED until it authenticates with an API key (remote mode) — do not set this flag on a node where the CLI is used in local mode. K8E_SANDBOX_DISABLE_LOCAL_AUTH",
+		Usage:       "(sandbox) Require full mTLS (a client certificate) from EVERY gRPC gateway peer, including loopback. By default the gateway trusts loopback peers with no client certificate (LocalAuth), which is what a local k8e-sandbox-cli dials with. With this flag set, those callers must present a certificate signed by the sandbox CA: a local k8e-sandbox-cli (no client cert) will be REJECTED until it authenticates with an API key (remote mode) — do not set this flag on a node where the CLI is used in local mode. K8E_SANDBOX_DISABLE_LOCAL_AUTH",
 		Destination: &ServerConfig.SandboxDisableLocalAuth,
 		EnvVar:      "K8E_SANDBOX_DISABLE_LOCAL_AUTH",
 	},
@@ -651,7 +637,7 @@ var ServerFlags = []cli.Flag{
 	},
 	&cli.BoolFlag{
 		Name:        "skip-sandbox-tls-mirror",
-		Usage:       "(sandbox) Disable the leader-gated mirror of the sandbox server cert pair into the sandbox-e2b Secret (KIP-30 M3.2). The loop only takes over when the Secret is absent or already carries its label/field manager — set this when you manage that Secret externally (cert-manager, purchased cert, operator file). K8E_SKIP_SANDBOX_TLS_MIRROR",
+		Usage:       "(sandbox) Disable the leader-gated mirror of the sandbox server cert pair into the sandbox-gateway-tls Secret (KIP-30 M3.2). The loop only takes over when the Secret is absent or already carries its label/field manager — set this when you manage that Secret externally (cert-manager, purchased cert, operator file). K8E_SKIP_SANDBOX_TLS_MIRROR",
 		Destination: &ServerConfig.SkipTLSMirror,
 		EnvVar:      "K8E_SKIP_SANDBOX_TLS_MIRROR",
 	},

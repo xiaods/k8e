@@ -116,8 +116,8 @@ func validateSessionEnvEntry(k, v string) error {
 }
 
 // mergeExecEnv merges a per-call env map over the session's own env. The
-// per-call keys win: the E2B SDK's commands.run(envs={...}) is a per-call
-// override, not a replacement of the session's environment.
+// per-call keys win: a per-call env map is an override, not a replacement
+// of the session's environment.
 func mergeExecEnv(sessionEnv, callEnv map[string]string) map[string]string {
 	if len(callEnv) == 0 {
 		return sessionEnv

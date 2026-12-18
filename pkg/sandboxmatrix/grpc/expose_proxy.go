@@ -1,4 +1,4 @@
-package e2b
+package grpc
 
 import (
 	"context"
@@ -14,15 +14,18 @@ import (
 	pb "github.com/xiaods/k8e/pkg/sandboxmatrix/grpc/pb/sandbox/v1"
 )
 
-// handleExposeProxy reverse-proxies /k8e/expose/<session>/<port>[/path...] to
-// the sandbox pod's service port through the k8e API Gateway surface (KIP-24):
-// this HTTP server is fronted by the Cilium Gateway API (HTTPRoute :80/:443),
-// so an exposed service is reachable at
-// http(s)://<gateway>/k8e/expose/<session>/<port>/.
+// KIP-24 expose reverse proxy: the gateway process serves
+// /k8e/expose/<session>/<port>[/path...] on its HTTP listener
+// (--sandbox-http-listen, default 0.0.0.0:3676), fronted by the Cilium
+// Gateway API (HTTPRoute :80/:443), so an exposed in-pod service is
+// reachable at http(s)://<gateway>/k8e/expose/<session>/<port>/.
 //
-// Authorization: the port must be registered in the gateway's expose registry
-// (ListExposed RPC, populated by `k8e sandbox expose` / the dsh plugin). Only
-// then is the request proxied to http://<podIP>:<port>.
+// The proxy calls this process's own gRPC methods in-process (ListExposed
+// for authorization, GetSession for the pod IP) — no self-dial.
+//
+// Authorization: the port must be registered in the expose registry
+// (populated by `k8e sandbox expose` / the dsh plugin). Only then is the
+// request proxied to http://<podIP>:<port>.
 func (s *Server) handleExposeProxy(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/k8e/expose/")
 	parts := strings.SplitN(rest, "/", 3)
@@ -40,10 +43,10 @@ func (s *Server) handleExposeProxy(w http.ResponseWriter, r *http.Request) {
 	// Authorization: the port must be currently exposed for this session.
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	listed, err := s.gw.ListExposed(ctx, &pb.ListExposedRequest{SessionId: sessionID})
+	listed, err := s.ListExposed(ctx, &pb.ListExposedRequest{SessionId: sessionID})
 	if err != nil {
 		// Surface the real cause: this page is exactly where a stale gateway
-		// (missing KIP-24 RPCs) or an auth failure shows up first.
+		// or an auth failure shows up first.
 		logrus.Warnf("k8e expose proxy %s/%d: ListExposed failed: %v", sessionID, port, err)
 		http.Error(w, fmt.Sprintf("gateway unreachable: %v", err), http.StatusBadGateway)
 		return
@@ -60,8 +63,9 @@ func (s *Server) handleExposeProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Resolve the sandbox pod IP via the gateway.
-	sess, err := s.gw.GetSession(ctx, &pb.GetSessionRequest{SessionId: sessionID})
+	// Resolve the sandbox pod IP via the gateway (the same backfilling
+	// GetSession the RPC surface serves).
+	sess, err := s.GetSession(ctx, &pb.GetSessionRequest{SessionId: sessionID})
 	if err != nil {
 		logrus.Warnf("k8e expose proxy %s/%d: GetSession failed: %v", sessionID, port, err)
 		http.Error(w, fmt.Sprintf("session unreachable: %v", err), http.StatusServiceUnavailable)
@@ -104,4 +108,30 @@ func (s *Server) handleExposeProxy(w http.ResponseWriter, r *http.Request) {
 			target.Host, sessionID, port, proxyErr)
 	}
 	proxy.ServeHTTP(w, r)
+}
+
+// serveExposeHTTP runs the gateway's HTTP listener: the KIP-24 expose
+// reverse proxy plus a health endpoint. It blocks until ctx is cancelled,
+// then shuts the listener down gracefully.
+func (s *Server) serveExposeHTTP(ctx context.Context) {
+	if s.httpListen == "" {
+		return
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/k8e/expose/", s.handleExposeProxy)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	srv := &http.Server{Addr: s.httpListen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}()
+	logrus.Infof("sandbox HTTP expose proxy listening on %s", s.httpListen)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logrus.Errorf("sandbox HTTP expose proxy: %v", err)
+	}
 }

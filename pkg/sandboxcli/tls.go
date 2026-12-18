@@ -1,8 +1,8 @@
-// KIP-30 M3.4: `tls export-ca` — write the sandbox CA where MCP/E2B clients
+// KIP-30 M3.4: `tls export-ca` — write the sandbox where MCP clients
 // can trust the IP-only gateway.
 //
 // An IP-only install has no DNS name to match the gateway certificate, so
-// clients (curl, the e2b SDK, MCP clients with custom TLS) must trust the
+// clients (curl, MCP clients with custom TLS) must trust the
 // sandbox CA explicitly — NODE_EXTRA_CA_CERTS, --cacert, or a system store.
 // The CA lives at /var/lib/k8e/server/tls/sandbox-ca.crt on the server host;
 // this command fetches it (locally, or from the cluster Secret when the CLI

@@ -20,7 +20,7 @@ import (
 )
 
 // Local gateway client variants for callers that live on the gateway's host
-// (the embedded e2b server) or in its tests. Unlike newLocalClient — which
+// or in its tests. Unlike newLocalClient — which
 // trusts the sandbox CA but presents NO client certificate and therefore
 // depends on the gateway's LocalAuth loopback exemption — the cert variants
 // here present a leaf signed by the sandbox CA, so the peer passes full mTLS

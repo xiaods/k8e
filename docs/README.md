@@ -65,19 +65,19 @@ Last audited: **2026-12-18**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-15](kip-15-sandbox-api-perplexity-alignment.md) | Perplexity-aligned API completeness review | Partially implemented — compute surface mostly closed; remaining: ShareFile/artifacts, generic InstallPackages, egress-proxy credential injection |
 | [KIP-16](kip-16-sandbox-architecture-lessons-ephemeral.md) | Lessons from ephemeral-sandbox (CAS, transcripts, obs, limits) | Implemented — P0/P1 matrix shipped; P2 leftovers named in the KIP |
 
-### E2B / terminals / dsh / ingress
+### Terminals / dsh / ingress
 
 | KIP | Title | Status |
 |-----|-------|--------|
-| [KIP-18](kip-18-sandbox-e2b-compat.md) | E2B-compatible HTTP/Connect API | Implemented — remaining honest 501s documented in the KIP (PTY closed by KIP-19 M4) |
+| [KIP-18](kip-18-sandbox-e2b-compat.md) | E2B-compatible HTTP/Connect API | **Outdated** — removed in Sandbox 2.0 ([roadmap](roadmap-sandbox-2.0.md): no E2B protocol/SDK support). The native gRPC surface and the KIP-24 expose proxy remain. |
 | [KIP-19](kip-19-sandbox-pty-terminal-primitive.md) | PTY terminal primitive (7 RPCs) | Implemented (M1–M4) |
 | [KIP-20](kip-20-dsh-k8e-sandbox-plugin.md) | dsh-k8e-sandbox plugin family | Implemented (`@k8e-sandbox/*`) |
 | [KIP-21](kip-21-host-advertise-ip-resolution.md) | Loopback-proof advertise-IP for ingress | Implemented |
 | [KIP-22](kip-22-sandbox-advertise-hostname.md) | `--sandbox-advertise-hostname` SAN + cert regen | Implemented |
 | [KIP-23](kip-23-endpointslice-migration.md) | Ingress bridge: Endpoints → EndpointSlice | Implemented (was “KIP-21 follow-up”; numbered KIP-23 to close the gap before KIP-24) |
 | [KIP-24](kip-24-sandbox-service-exposure.md) | Service exposure via k8e API Gateway reverse proxy | Implemented (M1–M3); live-cluster e2e (M4) still pending |
-| [KIP-31](kip-31-sandbox-e2b-template-semantics.md) | E2B template semantics for K8E sandboxes (registry, build API, golden workspace, start command) | Partially implemented — M0 registry, M1 build API and the native surface shipped; still open: M2 golden-workspace export + seeding, M3 per-session start/ready gating, build TTL reaper, build concurrency gate, tags APIs, an e2e template-build gate |
-| [KIP-32](kip-32-sandbox-e2b-wildcard-domain.md) | E2B access modes — Mode A wildcard-domain zero-config onboarding (`E2B_DOMAIN` + `E2B_API_KEY`; `api.<domain>` control plane, `<envd-port>-<sandboxID>.<domain>` envd via Host parsing) + Mode B1 explicit URLs (`E2B_API_URL`/`E2B_SANDBOX_URL=/e2b/envd`) | Accepted — revised: B2/root-mounted envd and random-token design closed; implementation pending |
+| [KIP-31](kip-31-sandbox-e2b-template-semantics.md) | E2B template semantics for K8E sandboxes (registry, build API, golden workspace, start command) | **Outdated** — the E2B build API was removed with the E2B surface in 2.0; the native half (SandboxTemplate CRD + server-side resolution for `--template`, e2b-alias backward compat) remains in tree. |
+| [KIP-32](kip-32-sandbox-e2b-wildcard-domain.md) | E2B access modes — Mode A wildcard-domain zero-config onboarding (`E2B_DOMAIN` + `E2B_API_KEY`; `api.<domain>` control plane, `<envd-port>-<sandboxID>.<domain>` envd via Host parsing) + Mode B1 explicit URLs (`E2B_API_URL`/`E2B_SANDBOX_URL=/e2b/envd`) | **Outdated** — removed with the E2B surface in 2.0 (no E2B protocol/SDK support). |
 | [KIP-33](kip-33-agent-language-hook.md) | Python/TypeScript E2B scope + the agent language hook — `pkg/sandbox/langrun` as the shared language layer (command→language routing, KIP-13's Node npm redirect, argv→sandbox-exec planner) and `k8e-sandbox-cli hook install` intercepting python3/pip/node/npm/npx/tsx on the agent's own machine | Implemented |
 
 ### Outdated (do not implement)

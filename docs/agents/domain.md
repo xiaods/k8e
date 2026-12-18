@@ -22,7 +22,6 @@ How the engineering skills should consume this repo's domain documentation.
 ├── pkg/
 │   ├── sandboxcli/              # CLI command handlers (k8e-sandbox-cli)
 │   ├── sandbox/client/          # gRPC client + skill installation
-│   ├── sandbox/e2b/             # E2B-compatible HTTP/Connect layer (KIP-18)
 │   ├── sandboxmatrix/           # Core sandbox orchestration (warm pools, sessions)
 │   ├── sandboxlayer/            # CAS snapshot layerstore (KIP-16 M2)
 │   ├── server/                  # Control plane daemon
@@ -51,10 +50,9 @@ When naming domain concepts (in issue titles, PRDs, refactors), use the terms as
   the K8E Cilium Gateway API at `/mcp`; it projects the same gRPC backend.
 - **Tenant ID** — the `tenantID` field used for cross-process session reuse via state files and `FindActiveSession()`.
 - **Orchestrator** — the gRPC-side logic that creates/destroys pods and manages sandbox lifecycle.
-- **E2B layer** — the embedded HTTP/Connect adapter (`pkg/sandbox/e2b`) that makes the official `e2b` SDK work against K8E (KIP-18).
 - **Expose** — registering an in-sandbox service port for reverse-proxy through the k8e API Gateway (`/k8e/expose/<session>/<port>/`, KIP-24). Not Cloudflare tunnel, not a pod LoadBalancer.
-- **Language hook** — the agent-side PATH shims (`k8e-sandbox-cli hook install`, KIP-33) that make every python3/pip/node/npm/npx/tsx invocation on the agent's *own* machine run in the remote sandbox. Not the dsh plugin (KIP-20 replaces execution seams inside the sandbox); not the E2B layer (that is the SDK's HTTP surface).
-- **Language layer** — `pkg/sandbox/langrun`, the shared module that decides what a Python/TypeScript command becomes in a sandbox (classification, workspace env, argv planning). Both the E2B server and the language hook read it, so the two sides never disagree.
+- **Language hook** — the agent-side PATH shims (`k8e-sandbox-cli hook install`, KIP-33) that make every python3/pip/node/npm/npx/tsx invocation on the agent's *own* machine run in the remote sandbox. Not the dsh plugin (KIP-20 replaces execution seams inside the sandbox); the gateway classifies commands with the same shared layer.
+- **Language layer** — `pkg/sandbox/langrun`, the shared module that decides what a Python/TypeScript command becomes in a sandbox (classification, workspace env, argv planning). Both the gateway and the language hook read it, so the two sides never disagree.
 
 ## Flag ADR conflicts
 

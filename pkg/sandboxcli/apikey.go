@@ -75,11 +75,11 @@ func writeAPIKeys(store map[string]apikey.Record) error {
 }
 
 // generateAPIKey returns a 64-character lowercase hex token (32 random
-// bytes). It is deliberately hex-only (no "k8e-" prefix): the official e2b
-// SDKs validate the key client-side as /^e2b_[0-9a-f]+$/ before any request,
-// so a single generated key works everywhere — the sandbox-apikeys Secret
-// (gRPC gateway login), the e2b-server --apikey, and e2b SDK clients as
-// "e2b_"+key.
+// bytes). It is deliberately hex-only (no "k8e-" prefix): clients validate
+// the key as /^e2b_[0-9a-f]+$/ after prefixing "e2b_", so the format is
+// fixed — the sandbox-apikeys Secret (gRPC gateway login) and every client
+// (CLI, MCP, SDKs) use the same "e2b_"+key wire form. The prefix is a
+// historical name, kept for zero-breakage; the server strips it.
 func generateAPIKey() string {
 	b := make([]byte, 32)
 	rand.Read(b) //nolint:errcheck
@@ -126,7 +126,7 @@ func ApiKeyCommand() cli.Command {
 func apiKeyCreateCommand() cli.Command {
 	return cli.Command{
 		Name:      "create",
-		Usage:     "Create a new API key (default TTL 30 days). JSON includes key (bare hex) and e2b_key (official e2b SDK apiKey)",
+		Usage:     "Create a new API key (default TTL 30 days). JSON includes key (bare hex) and e2b_key (the prefixed wire form; legacy name)",
 		ArgsUsage: "<name>",
 		Flags: []cli.Flag{
 			cli.StringFlag{
@@ -164,7 +164,7 @@ func apiKeyCreateCommand() cli.Command {
 			out := map[string]any{
 				"name":       name,
 				"key":        key,
-				"e2b_key":    "e2b_" + key, // official e2b SDK apiKey (validateApiKey /^e2b_[0-9a-f]+$/)
+				"e2b_key":    "e2b_" + key, // prefixed wire form (legacy name; the server strips the prefix)
 				"tenant":     rec.Tenant,
 				"ttl_days":   rec.TTLDays,
 				"created_at": rec.CreatedAt.UTC().Format(time.RFC3339),

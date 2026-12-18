@@ -1622,7 +1622,7 @@ func dialSession(ctx *cli.Context) (*client.Client, string, *ExitError) {
 
 // ── ExposeCommand ──────────────────────────────────────────────────────────
 // KIP-24: register a sandbox-internal service port with the k8e API Gateway
-// (reverse-proxied via the embedded e2b HTTP server; no inbound pod exposure).
+// (reverse-proxied via the gateway's HTTP expose proxy; no inbound pod exposure).
 
 func ExposeCommand() cli.Command {
 	return cli.Command{

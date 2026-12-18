@@ -1,6 +1,6 @@
 // KIP-30 M3.1: leader-gated sandbox-grpc-gateway EndpointSlice.
 //
-// manifests/sandbox-matrix/e2b-gateway.yaml stages a static
+// manifests/sandbox-matrix/sandbox-gateway.yaml stages a static
 // discovery.k8s.io/v1 EndpointSlice whose single address is
 // %{ADVERTISE_IP}% — the leader's own advertise IP, resolved at stage time
 // on whichever node happened to run the deploy watcher first. That is correct
@@ -49,7 +49,7 @@ import (
 )
 
 const (
-	// gatewayServiceName matches the headless Service in e2b-gateway.yaml that
+	// gatewayServiceName matches the headless Service in sandbox-gateway.yaml that
 	// the TCPRoute and in-cluster clients dial (sandbox-grpc-gateway.<ns>.svc).
 	gatewayServiceName = "sandbox-grpc-gateway"
 	// endpointSliceSyncInterval bounds how stale the slice may get between

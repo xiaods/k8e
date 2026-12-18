@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-10-20 | Partially implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped. Still open: M2 golden-workspace export + seeding, M3 per-session start/ready gating, the build TTL reaper, the build concurrency gate, the tags APIs and an e2e template-build gate. Honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation); the replacement addendum below records the one semantic the KIP body did not cover |
+| @xiaods | 2026-10-20 | Partially implemented — M0 registry, M1 build API and the native surface (`k8e-sandbox-cli template` group, `--template`, session template provenance) have shipped. Still open: M2 golden-workspace export + seeding, M3 per-session start/ready gating, the build TTL reaper, the build concurrency gate, the tags APIs and an e2e template-build gate. Honest divergences stand (D9 local artifact staging, build logs as a capped CRD annotation); the replacement addendum below records the one semantic the KIP body did not cover. **Errata (2026-12-18):** the E2B build API and the `k8e-sandbox-cli template` group are **removed** in Sandbox 2.0 ([roadmap](roadmap-sandbox-2.0.md)) along with the `SandboxTemplateBuild` CRD and build controller; the native half remains — the `SandboxTemplate` CRD, server-side `--template` resolution and the `e2b-alias` backward-compat annotation. |
 
 ## Summary
 

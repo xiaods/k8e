@@ -18,11 +18,11 @@ import (
 )
 
 // KIP-24 service exposure via the k8e API Gateway: an in-pod service port is
-// made reachable through the Cilium Gateway API (HTTPRoute :80/:443 → embedded
-// e2b HTTP server → reverse proxy to http://<podIP>:<port>). No inbound
-// exposure of the pod: the e2b server (same process as the gRPC gateway)
-// proxies to the pod's cluster IP, and the per-session CNP gains an ingress
-// rule allowing the gateway/e2b-server to the exposed port.
+// made reachable through the Cilium Gateway API (HTTPRoute :80/:443 → the
+// gateway's HTTP expose proxy → http://<podIP>:<port>). No inbound exposure
+// of the pod: the expose proxy (same process as the gRPC gateway) proxies to
+// the pod's cluster IP, and the per-session CNP gains an ingress rule
+// allowing the gateway/sandbox-http to the exposed port.
 //
 // Design: docs/kip-24-sandbox-service-exposure.md
 
@@ -34,7 +34,7 @@ type ExposedEntry struct {
 	StartedAt time.Time
 }
 
-// exposeURLPath is the e2b HTTP reverse-proxy route prefix (Gateway-API
+// exposeURLPath is the gateway HTTP reverse-proxy route prefix (Gateway-API
 // fronted). Full URL: <gateway-base>/k8e/expose/<session>/<port>/
 const exposeURLPath = "/k8e/expose/%s/%d/"
 
@@ -44,7 +44,7 @@ const exposeURLPath = "/k8e/expose/%s/%d/"
 const exposedPortsAnnotation = "sandbox.k8e.io/exposed-ports"
 
 // ExposeService registers an in-pod service port for gateway proxying and
-// re-applies the session CNP so the gateway/e2b-server may reach the port.
+// re-applies the session CNP so the gateway/sandbox-http may reach the port.
 // Idempotent: exposing the same port twice returns the existing URL.
 //
 // baseURL is the public gateway base (e.g. http://gw.example.com) the caller
@@ -84,7 +84,7 @@ func (o *Orchestrator) ExposeService(ctx context.Context, sessionID string, port
 	o.exposed[sessionID] = append(o.exposed[sessionID], entry)
 	o.exposeMu.Unlock()
 
-	// Allow gateway/e2b-server ingress to the exposed port on the CNP.
+	// Allow gateway/sandbox-http ingress to the exposed port on the CNP.
 	if err := o.applySessionCNP(ctx, session); err != nil {
 		// Roll the registry entry back so a failed CNP apply never leaves a
 		// half-exposed port that the proxy route will 404 on.
@@ -259,7 +259,7 @@ func (o *Orchestrator) RestoreExposedRegistry(ctx context.Context, namespace str
 }
 
 // applySessionCNP rebuilds and applies the session CNP including any exposed
-// service ports (gateway/e2b-server ingress) plus the session's allowedHosts
+// service ports (gateway/sandbox-http ingress) plus the session's allowedHosts
 // egress. Central chokepoint so expose/unexpose/allow-hosts never clobber
 // each other.
 func (o *Orchestrator) applySessionCNP(ctx context.Context, session *sandboxv1.SandboxSession) error {
