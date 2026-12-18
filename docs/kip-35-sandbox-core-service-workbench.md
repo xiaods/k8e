@@ -70,6 +70,13 @@ One process, `k8e-sandbox` (Zig-first per KIP-34), that owns:
   read back from loopx for the fleet view.
 - **Identity and egress**: API keys, per-sandbox egress allowlists (carry
   over the CNP semantics as host-level rules in standalone mode).
+- **Model-traffic proxy**: all model-provider traffic from sandboxes goes
+  through the core service (owner decision 2026-12-18, open question 5).
+  pi is configured with the proxy URL + a sandbox-scoped token instead of
+  raw provider keys, so provider credentials never land inside a sandbox.
+  The proxy enforces per-tenant provider auth, rate limits, and an audit
+  trail at one point; per-sandbox egress allowlists no longer need model
+  provider FQDNs (package mirrors like pypi/npm stay direct).
 
 The existing gRPC `SandboxService` contract stays as the programmatic
 surface — CLI, MCP, and the workbench are all clients of the same core
@@ -123,9 +130,9 @@ Provisioning facts (audited against the local installs, 2026-12-18):
 
 So the image gain is two package installs plus an entrypoint contract:
 `pip install loopx` + `loopx workflow-skills --install` (at build time) +
-pi install, then sandboxd starts a pi session on boot (model API
-credentials injected by the core service at session creation — same
-secret-ref path the CLI uses today).
+pi install, then sandboxd starts a pi session on boot. pi reaches model
+providers through the core service's model-traffic proxy (D1) — the
+session gets a proxy URL + sandbox-scoped token, never a raw provider key.
 
 Conversation flow: workbench/CLI/MCP → core service → sandboxd → pi session
 → loopx skills govern execution. Task results and verification evidence flow
@@ -190,8 +197,11 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
    (workbench → pi in-sandbox); the core service only fronts workbench
    HTTP. Confirmed lean: no separate core-service chat transport — the
    workbench is the conversation surface.
-5. **Model API egress**: pi needs model provider access — per-sandbox
-   allowlist entries, or a core-service proxy for model traffic?
+5. ~~**Model API egress**~~ — **resolved 2026-12-18: core-service proxy for
+   model traffic** (see D1). Provider keys stay in the core service;
+   sandboxes get a scoped proxy token. Remaining derivative: proxy
+   protocol (OpenAI-compatible pass-through vs provider-aware routing) —
+   decide at Spike B.
 
 ## Phased plan (aligned with roadmap 2.0)
 
