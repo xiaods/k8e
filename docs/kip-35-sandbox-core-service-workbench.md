@@ -61,11 +61,13 @@ One process, `k8e-sandbox` (Zig-first per KIP-34), that owns:
 - **Sandbox lifecycle**: create/start/stop/destroy, warm pooling, snapshot
   and restore (the Actor-Worker model: the core service holds Actor state;
   Workers are sandbox runtimes).
-- **Conversation routing**: a WebSocket/SSE endpoint per sandbox; messages
-  are forwarded into the sandbox's pi session and replies streamed back.
-- **Task assignment**: goals handed to a sandbox become loopx-managed work
-  inside it; the core service surfaces status (todos, approvals, evidence)
-  in the workbench.
+- **Workbench fronting**: the fleet-level index page (sandbox list + links)
+  and the authenticated proxy into each sandbox's embedded LoopX Workbench
+  (D2) — the workbench, not the core service, is the conversation and
+  agent-management surface.
+- **Task assignment**: goals handed to a sandbox are delivered into its
+  loopx instance (via sandboxd); status (todos, approvals, evidence) is
+  read back from loopx for the fleet view.
 - **Identity and egress**: API keys, per-sandbox egress allowlists (carry
   over the CNP semantics as host-level rules in standalone mode).
 
@@ -73,23 +75,38 @@ The existing gRPC `SandboxService` contract stays as the programmatic
 surface — CLI, MCP, and the workbench are all clients of the same core
 service.
 
-### D2 — the web workbench
+### D2 — the web workbench: LoopX Workbench, embedded per sandbox
 
-A browser frontend served by the core service (single binary still —
-embedded static assets):
+**Decision (owner, 2026-12-18): embed the LoopX Workbench — do not build a
+bespoke frontend.** Every sandbox starts its own LoopX Workbench on boot,
+and that workbench manages the agent processes inside that sandbox (the pi
+session, its goals, todos, approvals and verification evidence).
 
-- sandbox list / create / manage (runtime class, resources, snapshot, env)
-- per-sandbox conversation view (chat with the embedded pi)
-- task view: goals assigned to a sandbox, loopx todo/verification status
-- node/cluster view (cluster mode only): nodes, capacity, sandboxes per node
+The split of responsibilities:
+
+- **Per sandbox — LoopX Workbench (embedded)**: agent-process management.
+  Conversation with the sandbox happens through its workbench; goals
+  assigned to the sandbox become loopx-managed work visible there.
+- **Fleet level — the core service**: create/manage/destroy sandboxes,
+  runtime class / resources / snapshot / env, and the entry page that lists
+  sandboxes and routes into each one's workbench. The core service proxies
+  and authenticates workbench traffic (same trust path as the KIP-24
+  expose proxy: Gateway → sandbox HTTP surface → in-sandbox port), so each
+  workbench is reachable at a stable URL without exposing raw sandbox
+  ports.
+
+This keeps the frontend surface zero-cost (loopx maintains the workbench)
+and puts agent-process management exactly where the agent state already
+lives — inside the sandbox, local-first.
 
 ### D3 — embedded pi + loopx in every sandbox
 
 The sandbox image ships (or bootstraps) the pi agent; on first boot the
-sandbox auto-starts pi with loopx skills mounted. sandboxd (Zig, PID 1,
-:2024) remains the in-sandbox supervisor: it starts pi, mounts/updates the
-loopx skills, and exposes the local exec/files/pty surface the core service
-already uses.
+sandbox auto-starts pi with loopx skills mounted, and starts the **LoopX
+Workbench** (D2) that manages the agent processes inside the sandbox.
+sandboxd (Zig, PID 1, :2024) remains the in-sandbox supervisor: it starts
+pi and the workbench, mounts/updates the loopx skills, and exposes the
+local exec/files/pty surface the core service already uses.
 
 Provisioning facts (audited against the local installs, 2026-12-18):
 
@@ -155,17 +172,19 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 
 ## Open questions (owner confirmation on the Goal page)
 
-1. **Workbench build vs embed**: build the k8e-sandbox workbench fresh, or
-   embed/extend the LoopX Workbench for the task/goal views? (The chat and
-   task views overlap conceptually with loopx's.)
+1. ~~**Workbench build vs embed**~~ — **resolved 2026-12-18: embed the
+   LoopX Workbench, one per sandbox** (see D2). Remaining derivative: the
+   core service's fleet-level page is a thin index (sandbox list + links)
+   until review says otherwise.
 2. **pi provisioning**: baked into the sandbox image (bigger image, offline-
    friendly) vs bootstrap download at first start (needs egress)? Default
    lean: baked, with an update path.
 3. **loopx skills mount**: baked into the image vs mounted/updated by
    sandboxd from the core service?
-4. **Conversation transport**: core service proxies WebSocket → sandboxd →
-   pi (works in both modes, one auth surface) vs pi dialing out to the core
-   service (NAT-friendly but a second auth path). Default lean: proxy.
+4. **Conversation transport**: the workbench proxies conversation into pi
+   (workbench → pi in-sandbox); the core service only fronts workbench
+   HTTP. Confirmed lean: no separate core-service chat transport — the
+   workbench is the conversation surface.
 5. **Model API egress**: pi needs model provider access — per-sandbox
    allowlist entries, or a core-service proxy for model traffic?
 
@@ -177,16 +196,19 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Spike A: standalone Worker — launch a gVisor sandbox via containerd
   (`runsc`) with no Kubernetes, drive it through the existing
   SessionExecutor seam
-- Spike B: sandbox image with pi + loopx — auto-start, skills mount, a
-  scripted conversation round-trip through sandboxd
+- Spike B: sandbox image with pi + loopx — auto-start pi, skills mount,
+  workbench up, a scripted conversation round-trip through the workbench
+  into pi
 - Core service skeleton (Zig): config, SQLite state, HTTP API surface that
-  the workbench and CLI both target
+  the CLI targets and the fleet index + workbench proxy
 
-### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench alpha
+### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
 - Standalone mode: create/manage/destroy, snapshot/restore, warm pool
-- Workbench alpha: sandbox list/create/manage + conversation view
-- pi + loopx auto-start in every sandbox; task assignment end-to-end
+- Fleet index (sandbox list/create/manage) + authenticated per-sandbox
+  workbench proxy
+- pi + loopx + workbench auto-start in every sandbox; task assignment
+  end-to-end (goal in → loopx todos → verified result out)
 - Cluster mode alpha (existing orchestrator path behind the core service)
 
 ### Phase 2 (2027 Q2–Q3) — density + cluster GA

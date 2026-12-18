@@ -48,8 +48,11 @@ replaces the Kubernetes-panel role — users never need to operate Kubernetes
 to use a sandbox. Decisions and the asset-reuse inventory live in
 [KIP-35](kip-35-sandbox-core-service-workbench.md); the shape:
 
-- **Web workbench** — the primary frontend: create/manage sandboxes, chat
-  with them, arrange and follow tasks.
+- **Web workbench** — the **LoopX Workbench, embedded per sandbox**: each
+  sandbox starts its own workbench that manages the agent processes inside
+  it (the pi session, goals, todos, approvals, verification evidence). The
+  core service fronts the fleet: sandbox list/create/manage plus an
+  authenticated proxy into each workbench.
 - **Embedded agent in every sandbox** — the pi agent auto-starts on boot
   with **loopx** skills mounted; anything said to a sandbox is routed into
   its pi session, and loopx governs goal → todo → verify execution.
