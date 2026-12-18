@@ -1,0 +1,215 @@
+# k8e Sandbox 2.0 Roadmap
+
+| | |
+|---|---|
+| Author | xiaods |
+| Updated | 2026-12-18 |
+| Status | Draft |
+| Scope | k8e Sandbox 2.0 (RISC-V and E2B are no longer supported) |
+
+This document defines the official feature plan for k8e Sandbox 2.0. Version
+2.0 builds on the latest architecture and performance targets of Google Agent
+Substrate (CNCF Sandbox project), redesigned together with k8e's own
+strengths.
+
+## Vision
+
+Upgrade k8e Sandbox from the current warm-pool sandbox matrix into a
+production-grade high-density Actor runtime that supports sleep/wake of
+large-scale stateful Agent sessions, while keeping the single-binary minimal
+deployment, multi-isolation runtimes, and full ecosystem compatibility.
+
+2.0 is positioned around **Self-hosted local-first deployment**, and
+additionally introduces **Post-Quantum Cryptography (PQC)** as an optional
+security enhancement for long-term safety.
+
+## Platform support
+
+| Architecture | Status |
+|--------------|--------|
+| x86_64 | Supported |
+| ARM64 | Supported |
+| RISC-V | No longer supported (removed starting 2.0) |
+
+## Platform and language direction
+
+2.0 adopts **Zig as the primary language for the k8e single-process service**
+and **removes the k3s dependency** in favor of upstream Kubernetes and
+generic conformant-cluster support. The coupling inventory, decisions, and
+migration plan live in [KIP-34](kip-34-zig-first-single-process-service.md);
+this roadmap's phases absorb them (upstream-k8s build switch is the Phase 0
+critical path; the Actor control plane is Zig-first from day one).
+
+## Core design principles
+
+- Self-hosted local-first deployment (see the dedicated section below)
+- Keep the single binary (<100MB) and the 60-second cluster startup experience
+- Keep the gVisor / Kata / Firecracker multi-runtime choice
+- Keep full MCP, CLI, and Skill compatibility
+- Absorb the Agent Substrate Actor-Worker decoupling model
+- Introduce PQC as an optional security enhancement (explicitly covering mTLS)
+- Do not depend on a specific cloud vendor or external control plane
+- No longer support the E2B protocol and SDK (no compatibility considered)
+
+## Self-hosted local-first deployment features
+
+2.0 promotes Self-hosted / Local-first to a first-class feature:
+
+- **Single-binary delivery**: all components packaged in one <100MB binary,
+  no external dependencies or control plane required
+- **One-command startup**: `curl | sh` or direct execution brings up a full
+  cluster on any Linux host within 60 seconds
+- **Fully offline capable**: air-gap support; images, snapshots, and the
+  control plane can all be localized
+- **Local-first data and state**: Actor state, snapshots, and workspaces are
+  stored locally or in user-designated storage by default; no mandatory
+  external service dependencies
+- **No licensing and no metering**: no license server, no per-session
+  billing, no data call-home
+- **Local observability and operations**: logs, metrics, and events are all
+  available through the local CLI and standard tools
+- **Progressive scaling**: start on a single machine, scale smoothly to
+  multiple nodes while keeping the local-first control and data path
+
+## Core feature pillars
+
+1. **Actor-Worker model** — introduce the decoupling of Actors (holding
+   session state) from the WorkerPool (warm compute resources). Idle Actors
+   can sleep to release compute resources and quickly resume on any available
+   Worker when needed. State storage supports local-first.
+2. **Sub-second Suspend / Resume** — full memory + filesystem snapshot and
+   restore based on gVisor. Progressively optimize same-node resume latency
+   toward P95 < 500–800ms. Snapshots are stored locally by default.
+3. **Dedicated high-throughput control plane** — a lightweight, high-throughput
+   control plane for the Actor lifecycle, reducing pressure on etcd and
+   supporting high-churn scenarios. The control plane runs fully locally.
+4. **Image streaming and state management** — integrate image streaming
+   (Nydus or equivalent), strengthen the existing content-addressed snapshot
+   (CAS), and support large environment catalogs and incremental restoration.
+   Fully local image registries are supported.
+5. **High density and high churn** — target 100k–1M+ registered sessions on a
+   reasonably sized cluster while sustaining high starts/resumes throughput.
+6. **RL / Evaluation primitives** — provide trajectory branch, session clone,
+   bulk reset, durable state, and other primitives to support large-scale
+   Agent RL and evaluation workloads.
+7. **Security and identity (incl. PQC)** — per-Actor SPIFFE identity,
+   enhanced egress control, keyless credential injection, PQC support
+   (including mTLS and Merkle Tree certificates; see the dedicated section).
+8. **Compatibility and experience** — ensure a zero-breaking upgrade path for
+   existing users (non-E2B, non-RISC-V).
+
+## PQC (Post-Quantum Cryptography) features
+
+2.0 officially introduces post-quantum cryptography support, using
+NIST-standardized algorithms and prioritizing hybrid mode (classical +
+PQC).
+
+Explicit requirements:
+
+- PQC must support mTLS (mutual TLS)
+- Support Merkle Tree certificates
+- The OQS provider is forbidden (test-only use)
+- Must be based on OpenSSL native PQC capabilities
+
+Coverage:
+
+- **gRPC gateway mTLS**: mutual authentication between clients and the
+  gateway supports PQC hybrid key exchange and signatures
+- **Internal control-plane communication mTLS**
+- **SPIFFE identity issuance and verification** (with Merkle Tree
+  certificates)
+- **Optional encryption protection for snapshots and persistent state**
+- **Quantum-resistant protection for API keys and session credentials**
+
+Implementation principles:
+
+- Off by default, enabled on demand
+- Hybrid mode first, preserving compatibility
+- Control the performance overhead (target <10–15% impact when enabled)
+- Based on OpenSSL native PQC (no OQS provider dependency)
+- Full PQC algorithm support in the mTLS handshake and certificate chains
+- Support issuance, verification, and revocation of Merkle Tree certificates
+- All key and certificate material can be generated and managed locally
+
+## Phased plan
+
+### Phase 0: Baseline and prototype (2026 Q4 – 2027 Q1)
+
+- Actor / WorkerPool abstraction design and minimal prototype
+- gVisor memory snapshot path validation
+- Control-plane stress test framework
+- RISC-V build and documentation cleanup
+- Remove E2B-related code, docs, and compatibility layers
+- Strengthen the local-first storage and offline capability baseline
+- PQC technology selection and performance baseline evaluation (based on
+  OpenSSL native capabilities, covering mTLS and Merkle Tree certificate
+  scenarios)
+
+### Phase 1: 2.0 Alpha (2027 Q1–Q2)
+
+- Actor-Worker decoupling lands officially (local state first)
+- gVisor full memory checkpoint/restore
+- First version of the dedicated Actor control plane
+- Image streaming MVP (local registry support)
+- Basic RL primitives (clone, branch, bulk reset)
+- PQC hybrid mode experimental support (focus on gRPC gateway mTLS, based on
+  OpenSSL native capabilities)
+- Target: thousands to tens of thousands of registered sessions,
+  100–500 starts/resumes per second
+
+### Phase 2: 2.0 Beta (2027 Q2–Q3)
+
+- High-density scheduling and resource oversubscription control
+- Kata / Firecracker state management optimization
+- Full SPIFFE identity integration (local CA, with Merkle Tree certificates)
+- Persistent state commit and replay
+- PQC production path (full mTLS, Merkle Tree certificates, SPIFFE
+  certificates, snapshot encryption)
+- Large-scale benchmark suite
+- Target: 100k+ registered sessions, P95 < 1s, sustained 1k+ starts/resumes
+  per second
+
+### Phase 3: 2.0 GA (2027 Q4 and beyond)
+
+- Production-grade stability and complete documentation
+- Migration tooling and compatibility verification (only for retained
+  features)
+- GPU / accelerator path exploration
+- Reference architecture with self-hosted inference stacks
+- PQC officially recommended (mTLS and Merkle Tree certificates as
+  must-support) with complete documentation
+- Public benchmarks and performance whitepaper
+- Target: self-hosted scenarios approach Substrate-level density and latency;
+  PQC (including mTLS and Merkle Tree certificates) is optional with
+  controllable overhead
+
+## Key success metrics
+
+| Metric | Target |
+|--------|--------|
+| Resume latency | Same-node resume P99 < 500–800ms |
+| Cold start latency | TTFI P95 < 1s |
+| Registered session scale | 100k–1M+ per cluster |
+| Throughput | Sustained 1k–5k+ starts/resumes per second |
+| Reliability | Zero failures in large-scale RL/Eval scenarios (durable state) | 
+| Compatibility | Zero breakage for CLI / Skill / MCP |
+| Platform | x86_64 + ARM64 only |
+| Local-first | Single-binary startup, fully offline capable, no external dependencies |
+| PQC | Hybrid mode available; full mTLS and Merkle Tree certificate support; based on OpenSSL native capabilities; controllable performance overhead |
+
+## Differentiators
+
+- Self-hosted local-first deployment (single binary, offline capable, local
+  data)
+- Flexible multi-isolation runtime choice (gVisor / Kata / Firecracker)
+- Fully self-hosted, no cloud vendor lock-in
+- Forward-looking PQC support (explicitly covering mTLS and Merkle Tree
+  certificates, based on OpenSSL native capabilities)
+
+## Risks and mitigations
+
+| Risk | Mitigation |
+|------|------------|
+| Memory snapshot performance and stability | Perfect the gVisor path first |
+| Control-plane implementation complexity | Reuse the existing gateway, strip it out gradually |
+| PQC performance overhead | Hybrid mode + optional switch + early benchmarks (focus on validating mTLS handshakes and Merkle Tree certificates) |
