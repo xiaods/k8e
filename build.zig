@@ -286,8 +286,9 @@ pub fn build(b: *std.Build) !void {
     cni_step.dependOn(&cni_build.step);
 
     // sandboxd: cross-compile PID 1 init process for all K8E target architectures
+    // (2.0 roadmap: x86_64 + ARM64 only — RISC-V support removed)
     const sandboxd_step = b.step("sandboxd", "Build sandboxd init process (Zig)");
-    const sandboxd_targets = [_][]const u8{ "x86_64-linux-musl", "aarch64-linux-musl", "riscv64-linux-musl" };
+    const sandboxd_targets = [_][]const u8{ "x86_64-linux-musl", "aarch64-linux-musl" };
     for (sandboxd_targets) |triple| {
         const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable;
         const sandboxd_target = b.resolveTargetQuery(query);

@@ -13,7 +13,6 @@ FROM busybox:musl AS picker
 ARG TARGETARCH
 COPY bin/sandboxd-x86_64-linux-musl   /bins/sandboxd-amd64
 COPY bin/sandboxd-aarch64-linux-musl  /bins/sandboxd-arm64
-COPY bin/sandboxd-riscv64-linux-musl  /bins/sandboxd-riscv64
 RUN cp /bins/sandboxd-${TARGETARCH} /sandboxd && chmod +x /sandboxd
 
 # ── Stage 2: runtime image ───────────────────────────────────────────────────

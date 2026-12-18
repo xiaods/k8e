@@ -1,9 +1,11 @@
 # K8E docs
 
-Architectural decisions live as **KIPs** (K8E Improvement Proposals). Every
-content file under `docs/` has a `kip-N-*.md` filename. This index is the
-source of truth for document status; the status line inside each KIP should
-match the table below.
+Architectural decisions live as **KIPs** (K8E Improvement Proposals); KIP
+files are named `kip-N-*.md`. Roadmaps (long-range plans, e.g.
+`roadmap-*.md`) are the exception — they live outside the KIP numbering and
+are indexed under [Roadmaps](#roadmaps). This index is the source of truth
+for document status; the status line inside each KIP should match the table
+below.
 
 Status values:
 
@@ -11,10 +13,18 @@ Status values:
 |--------|---------|
 | **Implemented** | Landed in tree. Later KIPs may have evolved the design; those notes are in the KIP. |
 | **Partially implemented** | Core shipped; remainder is named in the KIP. |
+| **Proposed** | Decision recorded, not yet landed — tracking status for in-flight work. |
+| **Draft** | Direction set, content still being written; not yet a commitment. |
 | **Outdated** | Historical. Superseded or abandoned — keep for the decision trail, do not implement. |
 
-Last audited: **2026-12-13**, against the in-tree sandbox matrix, gRPC proto,
+Last audited: **2026-12-18**, against the in-tree sandbox matrix, gRPC proto,
 `sandboxd`, CLI, E2B compat layer, and dsh plugin family.
+
+## Roadmaps
+
+| Doc | Scope | Status |
+|-----|-------|--------|
+| [Sandbox 2.0 roadmap](roadmap-sandbox-2.0.md) | Actor-Worker runtime, sub-second suspend/resume, high-density control plane, PQC, local-first single binary | Draft — Phase 0 baseline in progress |
 
 ## Index
 
@@ -29,6 +39,7 @@ Last audited: **2026-12-13**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-7](kip-7-embedded-etcd-fuse.md) | Fuse official `embed.StartEtcd` (`pkg/embedw`) | Implemented |
 | [KIP-27](kip-27-bundled-cert-manager.md) | Default cert-manager v1.21.2 bundle and airgap images | Implemented |
 | [KIP-29](kip-29-rqlite-etcd-compat-backend.md) | rqlite + etcd v3 compatibility backend (epic #592) | Proposed — M0 (design + rqlite capability evidence) and M1 (etcd v3 compatibility layer, `pkg/rqlitecompat`) complete; Zig port and K8E integration open |
+| [KIP-34](kip-34-zig-first-single-process-service.md) | Zig-first single-process service; drop the k3s dependency; generic Kubernetes support | Draft — coupling inventory complete; upstream-k8s build switch is the Phase 0 critical path |
 
 ### Sandbox matrix (core)
 

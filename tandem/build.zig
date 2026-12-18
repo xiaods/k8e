@@ -4,7 +4,6 @@ pub fn build(b: *std.Build) void {
     const targets = [_][]const u8{
         "x86_64-linux-musl",
         "aarch64-linux-musl",
-        "riscv64-linux-musl",
     };
 
     const tandem_step = b.step("tandem", "Build Tandem etcd protocol compatibility layer");
