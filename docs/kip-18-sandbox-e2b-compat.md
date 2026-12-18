@@ -700,7 +700,9 @@ the same reason).
   watch per-watcher event ring (create/events/remove, incremental cursor);
   files stat/mkdir/move/remove/list (depth, symlink); transcript replay.
   Baseline: **44/44 on Linux** (OrbStack debian runner — the macOS sandbox
-  blocks fork tests); cross-compiles for x86_64/aarch64/riscv64-linux-musl.
+  blocks fork tests); cross-compiles for x86_64/aarch64-linux-musl (the
+  riscv64 target was removed in Sandbox 2.0 —
+  [roadmap](roadmap-sandbox-2.0.md)).
 - **e2b (Go):** existing suite against the sandboxd stub — control plane
   lifecycle, deadline registry + GC, pause/resume, idempotent create, process
   Start/Connect cross-node (attach fallback), watch trio handlers, keepalive,

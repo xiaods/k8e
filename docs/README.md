@@ -1,9 +1,11 @@
 # K8E docs
 
-Architectural decisions live as **KIPs** (K8E Improvement Proposals). Every
-content file under `docs/` has a `kip-N-*.md` filename. This index is the
-source of truth for document status; the status line inside each KIP should
-match the table below.
+Architectural decisions live as **KIPs** (K8E Improvement Proposals); KIP
+files are named `kip-N-*.md`. Roadmaps (long-range plans, e.g.
+`roadmap-*.md`) are the exception — they live outside the KIP numbering and
+are indexed under [Roadmaps](#roadmaps). This index is the source of truth
+for document status; the status line inside each KIP should match the table
+below.
 
 Status values:
 
@@ -11,6 +13,8 @@ Status values:
 |--------|---------|
 | **Implemented** | Landed in tree. Later KIPs may have evolved the design; those notes are in the KIP. |
 | **Partially implemented** | Core shipped; remainder is named in the KIP. |
+| **Proposed** | Decision recorded, not yet landed — tracking status for in-flight work. |
+| **Draft** | Direction set, content still being written; not yet a commitment. |
 | **Outdated** | Historical. Superseded or abandoned — keep for the decision trail, do not implement. |
 
 Last audited: **2026-12-18**, against the in-tree sandbox matrix, gRPC proto,

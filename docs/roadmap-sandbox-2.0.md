@@ -51,6 +51,17 @@ critical path; the Actor control plane is Zig-first from day one).
 - Do not depend on a specific cloud vendor or external control plane
 - No longer support the E2B protocol and SDK (no compatibility considered)
 
+> **Supersedes Implemented KIPs (flagged per the domain convention):** the
+> E2B removal contradicts [KIP-18](kip-18-sandbox-e2b-compat.md)
+> (E2B-compatible HTTP/Connect API),
+> [KIP-31](kip-31-sandbox-e2b-template-semantics.md) (E2B template
+> semantics) and [KIP-32](kip-32-sandbox-e2b-wildcard-domain.md)
+> (E2B access modes) — currently Implemented / Accepted. 2.0 drops the
+> E2B protocol/SDK by owner decision (issue #687); those KIPs flip to
+> **Outdated** in the index when the E2B removal lands. The native gRPC
+> surface, the gateway mTLS auth, and the KIP-24 expose proxy are
+> unaffected.
+
 ## Self-hosted local-first deployment features
 
 2.0 promotes Self-hosted / Local-first to a first-class feature:
