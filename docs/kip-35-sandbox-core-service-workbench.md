@@ -221,8 +221,8 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   the workbench into pi; pin the image's Node to the loopx floor
   (≥ 24.21.0 — NodeSource LTS is a floating minor) and record an image
   size budget (pi + loopx + Node growth vs the warm-pool TTFI targets)
-- Core service skeleton (Zig): config, SQLite state, HTTP API surface that
-  the CLI targets and the fleet index + workbench proxy
+- Core service skeleton (Zig): config, SQLite state, gRPC `SandboxService`
+  contract for the CLI, and HTTP for the fleet index + workbench proxy
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
