@@ -15,7 +15,7 @@ distribution. Four decisions define the product form factor:
 2. **A web workbench is the primary frontend** — create/manage sandboxes,
    talk to them, and arrange tasks from one screen.
 3. **Every sandbox ships with an embedded agent**: the **pi agent**
-   auto-starts on sandbox boot with **loopx** skills mounted. Anything said
+   auto-starts on sandbox boot with **loopx** skills baked in. Anything said
    to a sandbox is routed into its pi session; loopx governs goal → todo →
    verify execution inside the sandbox.
 4. **Two deployment modes**:
@@ -102,7 +102,7 @@ lives — inside the sandbox, local-first.
 ### D3 — embedded pi + loopx in every sandbox
 
 The sandbox image ships (or bootstraps) the pi agent; on first boot the
-sandbox auto-starts pi with loopx skills mounted, and starts the **LoopX
+sandbox auto-starts pi with loopx skills baked in, and starts the **LoopX
 Workbench** (D2) that manages the agent processes inside the sandbox.
 sandboxd (Zig, PID 1, :2024) remains the in-sandbox supervisor: it starts
 pi and the workbench, mounts/updates the loopx skills, and exposes the
@@ -115,13 +115,17 @@ Provisioning facts (audited against the local installs, 2026-12-18):
   carries Node.
 - **loopx** — PyPI package `loopx` (v2.4.x), requires Node.js 24.21.0+;
   skills install with `loopx workflow-skills --install`. The sandbox image
-  already carries Python 3.11.
+  already carries Python 3.11. **Skills are baked into the image** (owner
+  decision 2026-12-18): the image build runs the skills install, so every
+  sandbox boots with the loopx skills present — no runtime mount, no
+  sandboxd update path. Skills update with the image (rebuild/pull), which
+  keeps first-boot offline-friendly.
 
 So the image gain is two package installs plus an entrypoint contract:
-`pip install loopx` + `loopx workflow-skills --install` + pi install, then
-sandboxd starts a pi session on boot (model API credentials injected by the
-core service at session creation — same secret-ref path the CLI uses
-today).
+`pip install loopx` + `loopx workflow-skills --install` (at build time) +
+pi install, then sandboxd starts a pi session on boot (model API
+credentials injected by the core service at session creation — same
+secret-ref path the CLI uses today).
 
 Conversation flow: workbench/CLI/MCP → core service → sandboxd → pi session
 → loopx skills govern execution. Task results and verification evidence flow
@@ -179,8 +183,9 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 2. **pi provisioning**: baked into the sandbox image (bigger image, offline-
    friendly) vs bootstrap download at first start (needs egress)? Default
    lean: baked, with an update path.
-3. **loopx skills mount**: baked into the image vs mounted/updated by
-   sandboxd from the core service?
+3. ~~**loopx skills mount**~~ — **resolved 2026-12-18: baked into the
+   sandbox image** (build-time `loopx workflow-skills --install`); skills
+   update with the image, no runtime mount.
 4. **Conversation transport**: the workbench proxies conversation into pi
    (workbench → pi in-sandbox); the core service only fronts workbench
    HTTP. Confirmed lean: no separate core-service chat transport — the
@@ -196,9 +201,9 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Spike A: standalone Worker — launch a gVisor sandbox via containerd
   (`runsc`) with no Kubernetes, drive it through the existing
   SessionExecutor seam
-- Spike B: sandbox image with pi + loopx — auto-start pi, skills mount,
-  workbench up, a scripted conversation round-trip through the workbench
-  into pi
+- Spike B: sandbox image with pi + loopx — build-time skills install,
+  auto-start pi, workbench up, a scripted conversation round-trip through
+  the workbench into pi
 - Core service skeleton (Zig): config, SQLite state, HTTP API surface that
   the CLI targets and the fleet index + workbench proxy
 
