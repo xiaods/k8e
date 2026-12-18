@@ -39,9 +39,5 @@ func List() []crd.CRD {
 			WithSchemaFromStruct(v1alpha1.SandboxTemplate{}).
 			WithColumn("Runtime", ".spec.runtimeClass").
 			WithColumn("Image", ".spec.image"),
-		crd.NamespacedType("SandboxTemplateBuild.k8e.sh/v1alpha1").
-			WithSchemaFromStruct(v1alpha1.SandboxTemplateBuild{}).
-			WithColumn("Template", ".spec.templateRef").
-			WithColumn("Phase", ".status.phase"),
 	}
 }

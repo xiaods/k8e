@@ -1,15 +1,15 @@
 // Package langrun is the single place that knows how Python and TypeScript
 // code runs inside a K8E sandbox.
 //
-// KIP-33 re-scopes the E2B compatibility surface (KIP-18) to the two official
-// SDKs K8E supports — the Python SDK and the TypeScript/JavaScript SDK — and
-// adds an agent-side hook that intercepts python/typescript invocations on the
-// agent's own machine and routes them to a remote sandbox. Both sides must
-// answer the same question — "what does this interpreter invocation become
-// inside a sandbox pod?" — so the answer lives here and is shared:
+// KIP-33 scopes the sandbox language surface to Python and
+// TypeScript/JavaScript and adds an agent-side hook that intercepts
+// python/typescript invocations on the agent's own machine and routes them
+// to a remote sandbox. Both sides must answer the same question — "what does
+// this interpreter invocation become inside a sandbox pod?" — so the answer
+// lives here and is shared:
 //
-//   - the E2B server (pkg/sandbox/e2b) classifies SDK-submitted commands and
-//     applies the workspace-redirect environment the sandbox image expects;
+//   - the gateway classifies submitted commands and applies the
+//     workspace-redirect environment the sandbox image expects;
 //   - the agent hook (pkg/sandboxcli shim/hook) plans a local argv into a
 //     sandbox exec: staging the script, mapping paths, deciding when the
 //     invocation needs a controlling terminal.
@@ -47,8 +47,8 @@ const (
 	LangPython Language = "python"
 	// LangTypeScript is the TypeScript toolchain (tsx, tsc, ts-node).
 	LangTypeScript Language = "ts"
-	// LangJavaScript is the Node toolchain (node / npm / npx); the E2B
-	// TypeScript SDK lands here because it runs on node.
+	// LangJavaScript is the Node toolchain (node / npm / npx); TypeScript
+	// tooling lands here because it runs on node.
 	LangJavaScript Language = "node"
 )
 
@@ -111,8 +111,8 @@ func EnvFor(lang Language) map[string]string {
 
 // MergeEnv applies a language environment as the base layer with the caller's
 // per-call env winning per key. Callers that set PATH take responsibility for
-// it, which is exactly the precedence the E2B SDK's commands.run(envs=…)
-// documents.
+// it, which is the documented precedence: per-call env wins per key over
+// the language base env.
 func MergeEnv(langEnv, callEnv map[string]string) map[string]string {
 	if len(langEnv) == 0 {
 		return callEnv
@@ -166,7 +166,7 @@ type Interpreter struct {
 }
 
 // interpreters is the complete list of what the agent hook intercepts and
-// what the E2B layer treats as a supported language invocation. Anything not
+// what the gateway treats as a supported language invocation. Anything not
 // here is unsupported (ruby, perl, go, rust …) and is reported honestly.
 var interpreters = []Interpreter{
 	{
@@ -244,10 +244,10 @@ func ShimNames() []string {
 	return out
 }
 
-// ── Command classification (E2B server side) ───────────────────────────────
+// ── Command classification (gateway side) ──────────────────────────────
 
 // ClassifyCommand labels a shell command string with the language of the
-// program it runs. The E2B SDKs submit `/bin/bash -l -c <command>`; the label
+// program it runs. Clients submit `/bin/bash -l -c <command>`; the label
 // drives the workspace-redirect environment (EnvFor) and the command views.
 //
 // The classification is deliberately conservative: a command is Python when
@@ -268,7 +268,7 @@ func ClassifyCommand(cmd string) Language {
 		if interp, ok := InterpreterFor(base); ok {
 			return interp.Lang
 		}
-		// `bash -lc "python3 x.py"` is the E2B SDK's own shape.
+		// `bash -lc "python3 x.py"` is the common client shape.
 		if base == "sh" || base == "bash" {
 			if lang := classifyShellWords(words); lang != LangUnknown {
 				return lang

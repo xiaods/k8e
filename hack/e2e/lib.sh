@@ -218,7 +218,6 @@ e2e_profile_flags() {
         printf '%s\n' \
             --disable-agent \
             --disable-sandbox-matrix \
-            --disable-e2b \
             --disable-cilium \
             --disable-cloud-controller \
             --egress-selector-mode disabled
@@ -226,7 +225,6 @@ e2e_profile_flags() {
     l2)
         printf '%s\n' \
             --disable-sandbox-matrix \
-            --disable-e2b \
             --disable-cilium \
             --disable-cloud-controller \
             --egress-selector-mode disabled

@@ -257,23 +257,12 @@ func coreControllers(ctx context.Context, sc *Context, config *Config) error {
 	if !config.ControlConfig.DisableSandboxMatrix {
 		// KIP-24 one-click expose: resolve the routable host IP once and share
 		// it with the sandbox stack — it pins the Cilium Gateway's LoadBalancer
-		// address (e2b-gateway.yaml %{ADVERTISE_IP}%) and doubles as the
+		// address (sandbox-gateway.yaml %{ADVERTISE_IP}%) and doubles as the
 		// default host for exposed-service URLs.
 		config.ControlConfig.SandboxConfig.AdvertiseIP = advertiseIP(&config.ControlConfig)
 		if err := sandboxmatrix.Register(ctx, sc.K8s, config.ControlConfig.Runtime.KubeConfigSupervisor, config.ControlConfig.SandboxConfig); err != nil {
 			logrus.Warnf("sandbox matrix: %v", err)
 		}
-	}
-
-	// KIP-18 final architecture: sandbox-matrix + e2b-server both embed in
-	// k8e-server; the Cilium Gateway API fronts every external port. The
-	// embedded e2b server is ON by default; it is skipped when the sandbox
-	// matrix is disabled entirely (e2b dials the sandbox gRPC gateway, which
-	// is part of sandboxmatrix.Register) or --disable-e2b is set. The Gateway
-	// API exposes :3676 (HTTPRoute) and :50051 (TCPRoute) — see
-	// manifests/sandbox-matrix/e2b-gateway.yaml.
-	if !config.ControlConfig.DisableSandboxMatrix && !config.ControlConfig.SandboxConfig.DisableE2B {
-		go runEmbeddedE2B(ctx, config.ControlConfig.SandboxConfig, config.ControlConfig.Runtime.KubeConfigSupervisor)
 	}
 
 	return nil
@@ -348,23 +337,23 @@ func stageFiles(ctx context.Context, sc *Context, controlConfig *config.Control)
 		controlConfig.Skips["sandbox-mcp/deployment.yaml"] = true
 	}
 
-	// The e2b HTTP :3676 and sandbox gRPC :50051 servers embed in the
-	// k8e-server host process; e2b-gateway.yaml bridges them into the
-	// cluster via headless Service + Endpoints. The Endpoints address must
-	// be routable from pods — Kubernetes rejects loopback Endpoint
-	// addresses, so a loopback advertise IP would silently leave the
-	// KIP-18 Gateway API with no healthy backends. If no routable host IP
-	// can be resolved, skip staging e2b-gateway.yaml and tell the operator
-	// to set --advertise-address instead of writing a broken manifest.
+	// The sandbox HTTP :3676 (KIP-24 expose proxy) and gRPC :50051 servers
+	// embed in the k8e-server host process; sandbox-gateway.yaml bridges them
+	// into the cluster via headless Service + Endpoints. The Endpoints address
+	// must be routable from pods — Kubernetes rejects loopback Endpoint
+	// addresses, so a loopback advertise IP would silently leave the Gateway
+	// API with no healthy backends. If no routable host IP can be resolved,
+	// skip staging sandbox-gateway.yaml and tell the operator to set
+	// --advertise-address instead of writing a broken manifest.
 	hostAdvertiseIP := advertiseIP(controlConfig)
 	if hostAdvertiseIP == "" {
-		logrus.Warnf("cannot resolve a routable advertise IP for the sandbox ingress; skipping manifests/sandbox-matrix/e2b-gateway.yaml (set --advertise-address <node-ip> to enable the E2B/gRPC Gateway API door)")
+		logrus.Warnf("cannot resolve a routable advertise IP for the sandbox ingress; skipping manifests/sandbox-matrix/sandbox-gateway.yaml (set --advertise-address <node-ip> to enable the sandbox Gateway API door)")
 		skip := make(map[string]bool, len(controlConfig.Skips)+1)
 		for k, v := range controlConfig.Skips {
 			skip[k] = v
 		}
-		skip["sandbox-matrix/e2b-gateway.yaml"] = true
-		skip["sandbox-matrix/e2b-gateway"] = true
+		skip["sandbox-matrix/sandbox-gateway.yaml"] = true
+		skip["sandbox-matrix/sandbox-gateway"] = true
 		if err := deploy.Stage(dataDir, templateVars, skip); err != nil {
 			return err
 		}
@@ -592,13 +581,13 @@ func printToken(httpsPort int, advertiseIP, prefix, cmd, varName string) {
 // advertiseIP resolves the host IP that cluster pods can use to reach the
 // k8e-server process: --advertise-address if set, else the apiserver bind
 // address when it is not loopback, else the default-route interface address.
-// Used to build the sandbox-grpc-gateway and e2b-server Service Endpoints
-// (the gRPC gateway and the embedded e2b server run in the k8e-server host
+// Used to build the sandbox-grpc-gateway and sandbox-http Service Endpoints
+// (the gRPC gateway and the sandbox HTTP expose proxy run in the k8e-server host
 // process, not as pods). It never returns a loopback address: Kubernetes
 // does not allow Endpoints to use 127.0.0.1/::1 (not routable from pods), so
 // a loopback value would silently break the KIP-18 Gateway API ingress.
 // Returns "" when no routable address can be determined; the caller then
-// skips staging e2b-gateway.yaml and asks for --advertise-address.
+// skips staging sandbox-gateway.yaml and asks for --advertise-address.
 func advertiseIP(cfg *config.Control) string {
 	if cfg.AdvertiseIP != "" {
 		if isRoutableAdvertiseIP(cfg.AdvertiseIP) {

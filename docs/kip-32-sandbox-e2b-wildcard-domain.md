@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-12-12 | Accepted — revised scope: Mode A wildcard Host routing + Mode B1 explicit URLs. B2/root-mounted envd and the random-token design are closed. Implementation pending. |
+| @xiaods | 2026-12-12 | Accepted — revised scope: Mode A wildcard Host routing + Mode B1 explicit URLs. B2/root-mounted envd and the random-token design are closed. Implementation pending. **Errata (2026-12-18):** removed in Sandbox 2.0 ([roadmap](roadmap-sandbox-2.0.md)) together with the whole E2B surface — no E2B protocol/SDK support. |
 
 ## Summary
 

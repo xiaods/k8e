@@ -27,7 +27,7 @@ staged or mounted.
 Set MCP_BOOTSTRAP_API_KEY (environment, never argv) to enroll with a specific
 key. Otherwise the first active key named in keys.json is used.
 
-An existing sandbox-matrix/sandbox-e2b certificate is reused unless a
+An existing sandbox-matrix/sandbox-gateway-tls certificate is reused unless a
 new public certificate pair is supplied explicitly. The existing k8e API
 Gateway exposes https://HOST/mcp. Without --apply, validates local inputs
 only. The Deployment pulls ghcr.io/xiaods/k8e-mcp:latest (published by the
@@ -107,13 +107,13 @@ fi
 
 kubectl_args=(--kubeconfig "$kubeconfig")
 kubectl "${kubectl_args[@]}" -n sandbox-matrix get secret sandbox-apikeys -o name >/dev/null
-kubectl "${kubectl_args[@]}" -n sandbox-matrix get gateway e2b -o name >/dev/null
+kubectl "${kubectl_args[@]}" -n sandbox-matrix get gateway sandbox -o name >/dev/null
 if [[ -z "$public_cert" ]]; then
-  kubectl "${kubectl_args[@]}" -n sandbox-matrix get secret sandbox-e2b -o name >/dev/null
+  kubectl "${kubectl_args[@]}" -n sandbox-matrix get secret sandbox-gateway-tls -o name >/dev/null
 fi
 kubectl "${kubectl_args[@]}" create namespace k8e-mcp --dry-run=client -o yaml | kubectl "${kubectl_args[@]}" apply -f -
 if [[ -n "$public_cert" ]]; then
-  kubectl "${kubectl_args[@]}" -n sandbox-matrix create secret tls sandbox-e2b --cert="$public_cert" --key="$public_key" --dry-run=client -o yaml | kubectl "${kubectl_args[@]}" apply --server-side --field-manager=k8e-mcp-init -f -
+  kubectl "${kubectl_args[@]}" -n sandbox-matrix create secret tls sandbox-gateway-tls --cert="$public_cert" --key="$public_key" --dry-run=client -o yaml | kubectl "${kubectl_args[@]}" apply --server-side --field-manager=k8e-mcp-init -f -
 fi
 
 # The enrollment key: MCP_BOOTSTRAP_API_KEY selects one explicitly, otherwise
@@ -160,13 +160,13 @@ if ! kubectl "${kubectl_args[@]}" -n k8e-mcp rollout status deployment/k8e-mcp -
   rollout_failure_diagnostics
   exit 1
 fi
-kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=condition=Programmed gateway/e2b --timeout=120s
-kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.listeners[?(@.name=="https")].conditions[?(@.type=="Programmed")].status}'=True gateway/e2b --timeout=120s
-kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.listeners[?(@.name=="https")].conditions[?(@.type=="ResolvedRefs")].status}'=True gateway/e2b --timeout=120s
+kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=condition=Programmed gateway/sandbox --timeout=120s
+kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.listeners[?(@.name=="https")].conditions[?(@.type=="Programmed")].status}'=True gateway/sandbox --timeout=120s
+kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.listeners[?(@.name=="https")].conditions[?(@.type=="ResolvedRefs")].status}'=True gateway/sandbox --timeout=120s
 kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}'=True httproute/k8e-mcp --timeout=120s
 kubectl "${kubectl_args[@]}" -n sandbox-matrix wait --for=jsonpath='{.status.parents[0].conditions[?(@.type=="ResolvedRefs")].status}'=True httproute/k8e-mcp --timeout=120s
 
-gateway_address="$(kubectl "${kubectl_args[@]}" -n sandbox-matrix get gateway e2b -o jsonpath='{.status.addresses[0].value}')"
+gateway_address="$(kubectl "${kubectl_args[@]}" -n sandbox-matrix get gateway sandbox -o jsonpath='{.status.addresses[0].value}')"
 endpoint_host="${hostname:-$gateway_address}"
 [[ -n "$endpoint_host" ]] || { echo "k8e API Gateway has no advertised address" >&2; exit 1; }
 endpoint_authority="$endpoint_host"
@@ -178,8 +178,8 @@ endpoint_cert="$public_cert"
 if [[ -z "$endpoint_cert" ]]; then
   endpoint_cert="$(mktemp)"
   trap 'rm -f "$endpoint_cert"' EXIT
-  kubectl "${kubectl_args[@]}" -n sandbox-matrix get secret sandbox-e2b -o jsonpath='{.data.tls\.crt}' | openssl base64 -d -A >"$endpoint_cert"
-  [[ -s "$endpoint_cert" ]] || { echo "sandbox-matrix/sandbox-e2b has no tls.crt" >&2; exit 1; }
+  kubectl "${kubectl_args[@]}" -n sandbox-matrix get secret sandbox-gateway-tls -o jsonpath='{.data.tls\.crt}' | openssl base64 -d -A >"$endpoint_cert"
+  [[ -s "$endpoint_cert" ]] || { echo "sandbox-matrix/sandbox-gateway-tls has no tls.crt" >&2; exit 1; }
 fi
 curl_args=(--silent --show-error --output /dev/null --write-out '%{http_code}' --cacert "$endpoint_cert" --connect-timeout 10 --max-time 20)
 if [[ -n "$hostname" && ( "$gateway_address" == *:* || "$gateway_address" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ) ]]; then

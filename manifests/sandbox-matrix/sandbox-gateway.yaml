@@ -1,13 +1,15 @@
-# KIP-18 e2b ingress: Cilium Gateway API fronting the k8e sandbox surfaces.
+# Sandbox Gateway API ingress: the Cilium Gateway API fronting the k8e
+# sandbox surfaces (2.0: the E2B HTTP surface is removed; the Gateway fronts
+# the sandbox gRPC gateway and the KIP-24 expose reverse proxy).
 #
-# Final architecture (KIP-18): the sandbox namespace + e2b-server BOTH embed in the
-# k8e-server host process (embedded e2b is on by default; --disable-e2b to turn off); the Cilium Gateway API is the ONLY
-# external door for every sandbox port:
+# The sandbox HTTP listener (:3676, KIP-24 expose proxy) and the sandbox gRPC
+# gateway (:50051) BOTH embed in the k8e-server host process; the Cilium
+# Gateway API is the ONLY external door for every sandbox port:
 #
-#   :80       e2b HTTP (control plane + envd + signed files) via HTTPRoute
-#             -> headless e2b-server Service/EndpointSlice -> host :3676
-#   :443      the same e2b HTTP surface over TLS, via its own HTTPRoute
-#             (needs the optional sandbox-e2b TLS secret; the :80 routes are
+#   :80       KIP-24 exposed in-pod services via HTTPRoute
+#             -> headless sandbox-http Service/EndpointSlice -> host :3676
+#   :443      the same expose surface over TLS, via its own HTTPRoute
+#             (needs the optional sandbox-gateway-tls TLS secret; the :80 routes are
 #             separate objects, so a missing secret never takes :80 down)
 #   :50051    sandbox gRPC (SandboxService) via TCPRoute (L4 passthrough)
 #             -> headless sandbox-grpc-gateway Service/EndpointSlice -> host :50051
@@ -15,22 +17,21 @@
 # The gRPC gateway speaks strong mTLS (client certs signed by the sandbox CA,
 # verified by mTLSAuthInterceptor), so the Gateway must NOT terminate its TLS:
 # the TCPRoute forwards the byte stream unchanged and existing client certs
-# keep working. The e2b HTTP surface is plain HTTP/Connect, so HTTPRoutes with
-# Gateway-terminated TLS (sandbox-e2b secret) are correct there.
+# keep working. The expose proxy is plain HTTP, so HTTPRoutes with
+# Gateway-terminated TLS (sandbox-gateway-tls secret) are correct there.
 #
 # Requires:
 #   - gateway-api-crds.yaml applied (Cilium Gateway API controller CRDs)
 #   - gatewayAPI.enabled=true in manifests/cilium.yaml
-#   - k8e server with the embedded e2b enabled (default; --disable-e2b to turn
-#     off; e2b listens on 0.0.0.0:3676 inside the host; --e2b-listen to override)
-#     and the sandbox gRPC gateway
-#     enabled (0.0.0.0:50051)
+#   - k8e server with the sandbox matrix enabled (default): the gRPC gateway
+#     (0.0.0.0:50051) and the sandbox HTTP expose proxy
+#     (0.0.0.0:3676, --sandbox-http-listen to override)
 #
 # Both host services are bridged into the cluster via headless Services,
 # because they run in the k8e-server host process, not as pods. The
 # sandbox-grpc-gateway EndpointSlice is owned by the leader-gated
 # sandboxmatrix controller (KIP-30 M3.1: one endpoint per server node's
-# routable addresses, reconciled from live cluster state); the e2b-server
+# routable addresses, reconciled from live cluster state); the sandbox-http
 # slice is staged statically from --advertise-address (KIP-21: never
 # loopback — Kubernetes does not allow loopback Endpoint addresses).
 ---
@@ -44,10 +45,10 @@ metadata:
     app.kubernetes.io/managed-by: k8e
 spec:
   # The sandbox gRPC gateway runs in the k8e-server host process on :50051,
-  # not as a pod. This headless Service + EndpointSlice makes it reachable from
-  # cluster pods (e.g. the e2b-server Deployment) by the stable DNS name
-  # sandbox-grpc-gateway.%{SANDBOX_NAMESPACE}%.svc. The EndpointSlice address points
-  # at the host's advertise IP (--advertise-address, default node-ip).
+  # not as a pod. This headless Service + EndpointSlice makes it reachable
+  # from cluster pods by the stable DNS name
+  # sandbox-grpc-gateway.%{SANDBOX_NAMESPACE}%.svc. The EndpointSlice address
+  # points at the host's advertise IP (--advertise-address, default node-ip).
   clusterIP: None
   ports:
   - name: grpc
@@ -62,34 +63,34 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: e2b-server
+  name: sandbox-http
   namespace: %{SANDBOX_NAMESPACE}%
   labels:
     app.kubernetes.io/managed-by: k8e
 spec:
-  # The E2B HTTP server runs embedded in the k8e-server host process
-  # (embedded in k8e-server, on by default; --e2b-listen to override, default
+  # The sandbox HTTP listener (KIP-24 expose reverse proxy) runs embedded in
+  # the k8e-server host process (--sandbox-http-listen to override, default
   # 0.0.0.0:3676), not as a pod. This headless Service + EndpointSlice makes
   # it reachable from the Cilium Gateway API by the stable DNS name
-  # e2b-server.%{SANDBOX_NAMESPACE}%.svc. The EndpointSlice address points at the
-  # host's advertise IP (--advertise-address, default node-ip) on the e2b
-  # listen port — substituted at stage time and never loopback.
+  # sandbox-http.%{SANDBOX_NAMESPACE}%.svc. The EndpointSlice address points
+  # at the host's advertise IP (--advertise-address, default node-ip) on the
+  # HTTP listen port — substituted at stage time and never loopback.
   clusterIP: None
   ports:
   - name: http
     port: 3676
     protocol: TCP
-# e2b-server keeps its staged EndpointSlice: it is a single host-process
-# service (embedded e2b in the k8e-server process), unlike the gRPC gateway
+# sandbox-http keeps its staged EndpointSlice: it is a single host-process
+# service (embedded in the k8e-server process), unlike the gRPC gateway
 # which HA-deploys on every server node.
 ---
 apiVersion: discovery.k8s.io/v1
 kind: EndpointSlice
 metadata:
-  name: e2b-server
+  name: sandbox-http
   namespace: %{SANDBOX_NAMESPACE}%
   labels:
-    kubernetes.io/service-name: e2b-server
+    kubernetes.io/service-name: sandbox-http
     endpointslice.kubernetes.io/managed-by: k8e
     app.kubernetes.io/managed-by: k8e
 addressType: IPv4
@@ -112,19 +113,19 @@ metadata:
 spec:
   # Exactly the host private IP: Cilium LB-IPAM only assigns Gateway
   # spec.addresses that fall inside a pool CIDR — without this /32 block the
-  # generated cilium-gateway-e2b Service stays <pending> and the Gateway
+  # generated cilium-gateway-sandbox Service stays <pending> and the Gateway
   # never reaches Programmed=True (bare-metal one-click expose, KIP-24).
   blocks:
   - cidr: "%{ADVERTISE_IP}%/32"
-  # Scope strictly to the e2b Gateway's own LoadBalancer Service.
+  # Scope strictly to the sandbox Gateway's own LoadBalancer Service.
   serviceSelector:
     matchLabels:
-      io.cilium.gateway/owning-gateway: e2b
+      io.cilium.gateway/owning-gateway: sandbox
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
 metadata:
-  name: e2b
+  name: sandbox
   annotations:
     # Optional: parametersRef to a CiliumGatewayClassConfig for host-network
     # mode. Defaults to LoadBalancer-backed listeners.
@@ -135,12 +136,12 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
-  name: e2b
+  name: sandbox
   namespace: %{SANDBOX_NAMESPACE}%
   labels:
     app.kubernetes.io/managed-by: k8e
 spec:
-  gatewayClassName: e2b
+  gatewayClassName: sandbox
   # Pin the LoadBalancer IP to the host's private IP (same value as the
   # EndpointSlice addresses below): Cilium's gateway controller assigns
   # spec.addresses to the generated LoadBalancer Service, so the Gateway is
@@ -157,16 +158,18 @@ spec:
     allowedRoutes:
       namespaces:
         from: Same
-  # TLS listener for https apiUrl: OPTIONAL. Provide a tls secret named
-  # sandbox-e2b (kubectl -n %{SANDBOX_NAMESPACE}% create secret tls sandbox-e2b
+  # TLS listener for exposed services: OPTIONAL. Provide a tls secret named
+  # sandbox-gateway-tls (kubectl -n %{SANDBOX_NAMESPACE}% create secret tls sandbox-gateway-tls
   # --cert=... --key=...); without the secret this listener reports Invalid,
-  # which does not affect the :80 http listener or attached routes.
+  # which does not affect the :80 http listener or attached routes. The
+  # leader-gated TLS mirror loop (KIP-30 M3.2) creates and maintains it from
+  # the sandbox server cert pair on default installs.
   - name: https
     port: 443
     protocol: HTTPS
     tls:
       certificateRefs:
-      - name: sandbox-e2b
+      - name: sandbox-gateway-tls
     allowedRoutes:
       namespaces:
         from: Same
@@ -180,8 +183,7 @@ spec:
     port: 50051
     protocol: TCP
     allowedRoutes:
-      kinds:
-      - kind: TCPRoute
+    - kind: TCPRoute
       namespaces:
         from: Same
 ---
@@ -194,7 +196,7 @@ metadata:
     app.kubernetes.io/managed-by: k8e
 spec:
   parentRefs:
-  - name: e2b
+  - name: sandbox
     sectionName: grpc
   rules:
   - backendRefs:
@@ -204,116 +206,53 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: e2b-control-plane
+  name: sandbox-expose
   namespace: %{SANDBOX_NAMESPACE}%
   labels:
     app.kubernetes.io/managed-by: k8e
 spec:
   # sectionName: http — attach ONLY to the :80 listener. The :443 listener
-  # stays Invalid until the optional sandbox-e2b TLS secret is created, and
+  # stays Invalid until the optional sandbox-gateway-tls TLS secret is created, and
   # an unqualified parentRef would be rejected by that listener
   # (NotAllowedByListeners), taking the whole route down with it.
   parentRefs:
-  - name: e2b
+  - name: sandbox
     sectionName: http
   rules:
-  # Control plane (root-mounted): /sandboxes, /v2/sandboxes, /health, /files.
+  # KIP-24 exposed in-pod services: /k8e/expose/<session>/<port>/.
   - matches:
     - path:
         type: PathPrefix
-        value: /
+        value: /k8e/expose
+    timeouts:
+      # The expose surface carries long-lived streams (dev servers, websockets).
+      # Envoy's default request timeout would kill those sessions mid-stream;
+      # 0s explicitly disables it.
+      request: 0s
     backendRefs:
-    - name: e2b-server
+    - name: sandbox-http
       port: 3676
 ---
-# The same control plane over TLS, as its OWN route object.
-#
-# The :443 listener needs a TLS secret (sandbox-e2b); without it the
-# listener reports Invalid and any route attached to it is rejected with
-# NotAllowedByListeners. Keeping the HTTPS route separate from the HTTP
-# one is what makes that safe: a rejected attachment fails only this route,
-# while the :80 route keeps serving. A single route with two parentRefs
-# would take the HTTP path down with it.
-#
-# With the secret present, the E2B surface is reachable over HTTPS:
-#   apiUrl     = https://<gateway>/           (control plane)
-#   sandboxUrl = https://<gateway>/e2b/envd   (envd data plane)
+# The same expose surface over TLS, as its OWN route object — see the
+# reasoning on the :80 route above for why this is not a second parentRef.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: e2b-control-plane-tls
+  name: sandbox-expose-tls
   namespace: %{SANDBOX_NAMESPACE}%
   labels:
     app.kubernetes.io/managed-by: k8e
 spec:
   parentRefs:
-  - name: e2b
+  - name: sandbox
     sectionName: https
   rules:
   - matches:
     - path:
         type: PathPrefix
-        value: /
-    backendRefs:
-    - name: e2b-server
-      port: 3676
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: e2b-envd
-  namespace: %{SANDBOX_NAMESPACE}%
-  labels:
-    app.kubernetes.io/managed-by: k8e
-spec:
-  # sectionName: http — attach ONLY to the :80 listener, same reasoning as
-  # e2b-control-plane above: an unqualified parentRef would also try to attach
-  # to the :443 listener (Invalid until the sandbox-e2b TLS secret exists) and
-  # to the :50051 TCP listener (HTTPRoute is not an allowed kind there).
-  parentRefs:
-  - name: e2b
-    sectionName: http
-  rules:
-  # envd surface + signed files: /e2b/envd, /e2b/api (alias), /files.
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /e2b
-    - path:
-        type: PathPrefix
-        value: /files
-    timeouts:
-      # The envd surface carries long-lived Connect/WebSocket streams (exec,
-      # file watch, process control). Envoy's default request timeout would
-      # kill those sessions mid-stream; 0s explicitly disables it.
-      request: 0s
-    backendRefs:
-    - name: e2b-server
-      port: 3676
----
-# The envd surface over TLS, as its OWN route object — see the reasoning on
-# e2b-control-plane-tls above for why this is not a second parentRef.
-apiVersion: gateway.networking.k8s.io/v1
-kind: HTTPRoute
-metadata:
-  name: e2b-envd-tls
-  namespace: %{SANDBOX_NAMESPACE}%
-  labels:
-    app.kubernetes.io/managed-by: k8e
-spec:
-  parentRefs:
-  - name: e2b
-    sectionName: https
-  rules:
-  - matches:
-    - path:
-        type: PathPrefix
-        value: /e2b
-    - path:
-        type: PathPrefix
-        value: /files
+        value: /k8e/expose
     timeouts:
       request: 0s
     backendRefs:
-    - name: e2b-server
+    - name: sandbox-http
       port: 3676

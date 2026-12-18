@@ -102,7 +102,7 @@ its own `mcp-bootstrap` Secret namespace copy and its own state namespace.
 
 Without `--apply`, only local input checks run. With it, the script verifies the
 existing API key Secret and the K8E API Gateway, creates the namespace, verifies
-or explicitly updates `sandbox-matrix/sandbox-e2b`, picks an enrollment key
+or explicitly updates `sandbox-matrix/sandbox-gateway-tls`, picks an enrollment key
 (`MCP_BOOTSTRAP_API_KEY` or the first active key in `keys.json`), creates
 `k8e-mcp/mcp-bootstrap` (CA + key), applies the Deployment, Service,
 ReferenceGrant and HTTPRoute, then waits for the Deployment, the Gateway's
@@ -142,7 +142,7 @@ points to the Gateway address and remains operator-managed.
 
 The HTTPRoute attaches to both the `https` and the `http` listener of the
 Gateway. The `http` attachment exists so a plain-HTTP install — one where the
-`sandbox-e2b` Secret does not exist yet and the `https` listener reports
+`sandbox-gateway-tls` Secret does not exist yet and the `https` listener reports
 Invalid — still serves `/mcp` instead of the route being
 `NotAllowedByListeners`. Prefer `https` for real clients: the `http` path
 carries the `Authorization` header in plaintext. The Deployment also tolerates

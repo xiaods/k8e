@@ -48,57 +48,27 @@ func TestSandboxTemplateDeepCopyRoundTrip(t *testing.T) {
 	}
 }
 
-// TestSandboxTemplateBuildDeepCopyRoundTrip guards the hand-extended deepcopy
-// against drift from the KIP-31 M1 build CRD fields.
-func TestSandboxTemplateBuildDeepCopyRoundTrip(t *testing.T) {
-	b := &SandboxTemplateBuild{
-		Spec: SandboxTemplateBuildSpec{
-			TemplateRef:   "my-template",
-			FromImage:     "ubuntu:22.04",
-			FromTemplate:  "base",
-			Steps:         []TemplateStep{{Type: "COPY", Args: []string{"a", "/b"}, FilesHash: "abc"}},
-			StartCmd:      "serve",
-			ReadyCmd:      "curl localhost",
-			Force:         true,
-			CPUCount:      2,
-			MemoryMB:      1024,
-			MinFreeDiskMB: 512,
-			Tags:          []string{"v1"},
-			Files:         []TemplateFile{{Hash: "abc", Source: "a", SizeBytes: 3, Staged: true}},
-		},
-		Status: SandboxTemplateBuildStatus{
-			Phase:     BuildPhaseBuilding,
-			BuildID:   "b1",
-			SessionID: "s1",
-			Error:     "",
-			StartedAt: &metav1.Time{},
-			LogLines:  4,
-		},
+// TestSandboxTemplateListDeepCopyRoundTrip guards the generated list deepcopy
+// against aliasing drift.
+func TestSandboxTemplateListDeepCopyRoundTrip(t *testing.T) {
+	mk := func() SandboxTemplate {
+		return SandboxTemplate{
+			Spec: SandboxTemplateSpec{
+				Image: "example.com/img:1",
+				Env:   map[string]string{"A": "1"},
+				Tags:  []string{"v1"},
+			},
+			Status: SandboxTemplateStatus{Phase: "Ready"},
+		}
 	}
-	cp := b.DeepCopy()
-	if !reflect.DeepEqual(b, cp) {
-		t.Fatal("deepcopy round-trip mismatch")
-	}
-	cp.Spec.Steps[0].Args[0] = "mutated"
-	cp.Spec.Tags[0] = "mutated"
-	cp.Spec.Files[0].Hash = "mutated"
-	// The timestamps are fresh allocations: mutating the copy's pointee must
-	// not reach the original (the self-copy variant aliases them).
-	cp.Status.StartedAt.Time = cp.Status.StartedAt.Add(time.Hour)
-	if b.Status.StartedAt.Time.Equal(cp.Status.StartedAt.Time) {
-		t.Fatal("StartedAt is aliased: the copy shares the original's timestamp")
-	}
-	cp.Status.StartedAt = nil
-	if b.Spec.Steps[0].Args[0] != "a" || b.Spec.Tags[0] != "v1" || b.Spec.Files[0].Hash != "abc" || b.Status.StartedAt == nil {
-		t.Fatal("deepcopy is not deep: mutation leaked into the original")
-	}
-	lst := &SandboxTemplateBuildList{Items: []SandboxTemplateBuild{*b, *b}}
+	lst := &SandboxTemplateList{Items: []SandboxTemplate{mk(), mk()}}
 	lcp := lst.DeepCopy()
 	if !reflect.DeepEqual(lst, lcp) {
 		t.Fatal("list deepcopy round-trip mismatch")
 	}
-	lcp.Items[0].Spec.TemplateRef = "mutated"
-	if lst.Items[0].Spec.TemplateRef != "my-template" {
+	lcp.Items[0].Spec.Image = "mutated"
+	lcp.Items[0].Spec.Env["A"] = "mutated"
+	if lst.Items[0].Spec.Image != "example.com/img:1" || lst.Items[0].Spec.Env["A"] != "1" {
 		t.Fatal("list deepcopy is not deep")
 	}
 }

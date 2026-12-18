@@ -1966,14 +1966,14 @@ func buildSessionCNPExposed(session *sandboxv1.SandboxSession, fqdnEnabled bool,
 				},
 			},
 		},
-		// In-cluster e2b-server (Cilium Gateway API front door) dials
+		// In-cluster HTTP path (Cilium Gateway API front door) dials
 		// sandboxd directly for the native fs/process-control ops
-		// (KIP-18 ability downshift), same as the gateway.
+		// (former KIP-18 ability downshift), same as the gateway.
 		map[string]interface{}{
 			"fromEndpoints": []interface{}{
 				map[string]interface{}{
 					"matchLabels": map[string]interface{}{
-						"app": "e2b-server",
+						"app": "sandbox-http",
 					},
 				},
 			},
@@ -1984,8 +1984,8 @@ func buildSessionCNPExposed(session *sandboxv1.SandboxSession, fqdnEnabled bool,
 			},
 		},
 	}
-	// KIP-24 exposed service ports: gateway + e2b-server (Cilium Gateway API
-	// front door) reverse-proxy into the pod for these ports.
+	// KIP-24 exposed service ports: gateway + sandbox-http (Cilium Gateway
+	// API front door) reverse-proxy into the pod for these ports.
 	for _, exposedPort := range exposedPorts {
 		ingress = append(ingress,
 			map[string]interface{}{
@@ -2003,7 +2003,7 @@ func buildSessionCNPExposed(session *sandboxv1.SandboxSession, fqdnEnabled bool,
 			map[string]interface{}{
 				"fromEndpoints": []interface{}{
 					map[string]interface{}{
-						"matchLabels": map[string]interface{}{"app": "e2b-server"},
+						"matchLabels": map[string]interface{}{"app": "sandbox-http"},
 					},
 				},
 				"toPorts": []interface{}{

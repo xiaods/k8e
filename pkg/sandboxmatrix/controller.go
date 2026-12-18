@@ -72,6 +72,7 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 		ServerCertFile:    tlsDir + "/sandbox-server.crt",
 		ServerKeyFile:     tlsDir + "/sandbox-server.key",
 		GRPCPort:          cfg.GRPCPort,
+		HTTPListen:        cfg.HTTPListen,
 		LayerStoreDir:     cfg.LayerStoreDir,
 		FQDNEnabled:       cfg.CiliumDNSProxyEnabled,
 		AdvertiseHostname: cfg.AdvertiseHostname,
@@ -82,12 +83,8 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 		// Loopback peers with no client certificate are trusted only while
 		// LocalAuth is on (default). --sandbox-disable-local-auth turns the
 		// exemption off so every peer — loopback included — must present a
-		// client certificate signed by the sandbox CA. The embedded e2b server
-		// (same host process) is ready for that: runEmbeddedE2B mints itself a
-		// client cert from the sandbox CA before dialing the gateway over
-		// loopback (embeddedGatewayClient), falling back to the cert-less
-		// client only while LocalAuth is enabled. A local k8e-sandbox-cli in
-		// local mode does NOT present a certificate, so disabling LocalAuth
+		// client certificate signed by the sandbox CA. A local k8e-sandbox-cli
+		// in local mode does NOT present a certificate, so disabling LocalAuth
 		// rejects it unless it authenticates with an API key (remote mode) —
 		// see the flag's Usage.
 		LocalAuth: !cfg.DisableLocalAuth,
@@ -100,7 +97,7 @@ func Register(ctx context.Context, k8s kubernetes.Interface, kubeconfig string, 
 
 	caps := &capacityCache{}
 	go runLeaderGated(ctx, k8s, cfg, func(leaderCtx context.Context) {
-		startLeaderReconcilers(leaderCtx, k8s, dyn, cfg, refillTrigger, orch, caps, srv)
+		startLeaderReconcilers(leaderCtx, k8s, dyn, cfg, refillTrigger, orch, caps)
 	})
 
 	logFirecrackerRuntimeSupport()
@@ -170,10 +167,10 @@ func onState(enabled bool, flag string) string {
 
 // startLeaderReconcilers launches every leader-gated reconciler loop. Extracted
 // from Register to keep its cyclomatic complexity low (SonarCloud GO-R1005).
-func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refillTrigger <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache, gw sandboxgrpc.SessionExecutor) {
+func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refillTrigger <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache) {
 	// Each reconciler is a blocking loop; start them concurrently so a
 	// leader runs all of them. The TLS mirror loop (KIP-30 M3.2) is the
-	// opt-out one: operators who manage the sandbox-e2b Secret externally
+	// opt-out one: operators who manage the sandbox-gateway-tls Secret externally
 	// (cert-manager, purchased cert) disable it.
 	go runWarmPoolReconciler(ctx, k8s, dyn, cfg, refillTrigger, orch, caps)
 	go runResettingDetector(ctx, k8s, cfg.Namespace)
@@ -193,21 +190,6 @@ func startLeaderReconcilers(ctx context.Context, k8s kubernetes.Interface, dyn d
 	if !cfg.SkipNodeRuntimeLabels {
 		go runNodeRuntimeLabelLoop(ctx, k8s)
 	}
-	// KIP-31 M1: run template builds on the leader. The build session is a
-	// real sandbox session created/executed through the gRPC gateway
-	// (SessionExecutor = *sandboxgrpc.Server).
-	go runBuildController(ctx, dyn, gw, cfg)
-}
-
-// runBuildController runs the KIP-31 M1 build loop: claim Pending
-// SandboxTemplateBuild CRDs and execute their steps in a build session.
-func runBuildController(ctx context.Context, dyn dynamic.Interface, gw sandboxgrpc.SessionExecutor, cfg config.SandboxConfig) {
-	if gw == nil {
-		return
-	}
-	c := sandboxgrpc.NewBuildController(dyn, gw, cfg.Namespace, sandboxv1.ResolveTemplateArtifactsDir(""))
-	c.SetAllowedRuntimes(cfg.AllowedRuntimes)
-	c.Run(ctx)
 }
 
 func runWarmPoolReconciler(ctx context.Context, k8s kubernetes.Interface, dyn dynamic.Interface, cfg config.SandboxConfig, refill <-chan struct{}, orch *sandboxgrpc.Orchestrator, caps *capacityCache) {

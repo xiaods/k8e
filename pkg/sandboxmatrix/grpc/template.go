@@ -37,7 +37,8 @@ var knownRuntimeClasses = map[string]struct{}{
 }
 
 // normalizeTemplateRef normalizes an incoming template reference for lookup:
-// trim, lowercase, `_` → `-`. E2B template names allow `_`; K8s object names
+// trim, lowercase, `_` → `-`. Template names may carry `_` (the e2b-alias
+// annotation preserves the original spelling); K8s object names
 // are DNS-1123 and do not, so a template created as "my-template" is reached
 // as "my_template" too (KIP-31 §3).
 func normalizeTemplateRef(ref string) string {
@@ -103,7 +104,7 @@ type resolvedTemplate struct {
 // aliases resolve to their runtime, and anything else is looked up in the
 // SandboxTemplate CRD — tenant-scoped, normalized, tagged. An unknown
 // reference is codes.NotFound with the same "template 'x' not found" dialect
-// the e2b layer has always answered (KIP-31 §3).
+// the gateway has always answered (KIP-31 §3).
 func (o *Orchestrator) resolveTemplate(ctx context.Context, ref, explicitTag, tenant string) (*resolvedTemplate, error) {
 	if strings.TrimSpace(ref) == "" {
 		if strings.TrimSpace(explicitTag) != "" {

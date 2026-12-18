@@ -45,7 +45,6 @@ func main() {
 		sandboxcli.RunCommand(),
 		sandboxcli.StatusCommand(),
 		sandboxcli.CreateCommand(),
-		sandboxcli.TemplateCommand(),
 		sandboxcli.GetCommand(),
 		sandboxcli.SessionsCommand(),
 		sandboxcli.DestroyCommand(),

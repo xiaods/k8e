@@ -32,7 +32,7 @@ const (
 	// DefaultSandboxNamespace is the single source of truth for the fallback
 	// sandbox namespace. The effective value is SandboxConfig.Namespace
 	// (--sandbox-namespace / K8E_SANDBOX_NAMESPACE); the gateway/orchestrator,
-	// the embedded e2b surface, the CLI and the server cert SANs all resolve
+	// the HTTP expose proxy, the CLI and the server cert SANs all resolve
 	// their default from here so nothing hardcodes "sandbox-matrix".
 	DefaultSandboxNamespace = "sandbox-matrix"
 )
@@ -258,29 +258,17 @@ type SandboxConfig struct {
 	// Only the elected leader runs the warm-pool/GC/idle reconcilers; the
 	// gRPC gateway runs on every node regardless.
 	LeaderElectionIdentity string
-	// DisableE2B disables the embedded E2B-compatible HTTP server (KIP-18).
-	// On by default (false = enabled): the e2b server embeds in the k8e-server
-	// process, listening on E2BListen (default 0.0.0.0:3676) and dialing the
-	// in-process gRPC gateway over loopback. External exposure is via the
-	// Cilium Gateway API (HTTPRoute/TCPRoute), never a direct host port.
-	DisableE2B bool
-	E2BListen  string
-	// E2BAPIKey is an optional extra token for the embedded E2B server
-	// (KIP-18). Official e2b SDKs require "e2b_" + hex (client-side
-	// validateApiKey); the bare token is compared after stripping "e2b_".
-	// The embedded server also loads keys from the sandbox-apikeys Secret
-	// (same store as the gRPC gateway), so this flag may be empty when keys
-	// are created with `k8e sandbox-apikey create`. Empty static key plus
-	// empty Secret rejects every control-plane request with 401.
-	E2BAPIKey string
+	// HTTPListen is the sandbox HTTP listener address (default
+	// 0.0.0.0:3676): the in-process KIP-24 expose reverse proxy that fronts
+	// exposed in-pod service ports. External exposure is via the Cilium
+	// Gateway API (HTTPRoute/TCPRoute), never a direct host port.
+	HTTPListen string
 	// DisableLocalAuth turns off the gateway's loopback exemption
 	// (--sandbox-disable-local-auth / K8E_SANDBOX_DISABLE_LOCAL_AUTH): every
 	// gRPC peer, including loopback, must then present a client certificate
-	// signed by the sandbox CA. Default false preserves LocalAuth. The
-	// embedded e2b client mints such a certificate from the sandbox CA at
-	// startup; a local k8e-sandbox-cli (which dials loopback with no client
-	// cert) is rejected while this is set unless it authenticates with an
-	// API key.
+	// signed by the sandbox CA. Default false preserves LocalAuth. A local
+	// k8e-sandbox-cli (which dials loopback with no client cert) is rejected
+	// while this is set unless it authenticates with an API key.
 	DisableLocalAuth bool
 	// AdvertiseHostname is the external DNS name (or IP) remote clients dial to reach
 	// the sandbox gRPC gateway; it is added to the gateway's server cert SANs. In AWS
@@ -308,9 +296,9 @@ type SandboxConfig struct {
 	// true for operators who manage the object externally (MetalLB-style
 	// VIP fronting, cloud LB membership).
 	SkipEndpointSliceController bool
-	// SkipTLSMirror disables the leader-gated sandbox-e2b TLS mirror loop
+	// SkipTLSMirror disables the leader-gated sandbox-gateway-tls TLS mirror loop
 	// (KIP-30 M3.2): the loop mirrors /var/lib/k8e/server/tls/sandbox-server
-	// {.crt,.key} into the sandbox-e2b Secret so the Gateway https listener is
+	// {.crt,.key} into the sandbox-gateway-tls Secret so the Gateway https listener is
 	// valid out of the box. The loop takes over only when the Secret is absent
 	// or already carries its label/field manager — a hand-created Secret
 	// (cert-manager, purchased cert, operator file) is never touched. Set to

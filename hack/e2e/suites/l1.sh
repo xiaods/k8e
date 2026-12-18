@@ -63,7 +63,7 @@ fi
 
 # --disable-sandbox-matrix keeps every manifests/sandbox-matrix/* addon out of
 # the cluster: the sandbox-matrix namespace + crds.yaml CRDs, the sandbox
-# RuntimeClasses, the default warm pool, the Cilium network policy and the e2b
+# RuntimeClasses, the default warm pool, the Cilium network policy and the sandbox
 # Gateway API bridge. The API types themselves (sandboxmatrixes.k8e.sh, ...)
 # are registered by the CRD controller at start-up and are intentionally not
 # gated by this flag.
@@ -87,7 +87,7 @@ else
     e2e_ok "--disable-sandbox-matrix keeps SandboxWarmPool objects out of the cluster"
 fi
 
-for service in sandbox-grpc-gateway e2b-server; do
+for service in sandbox-grpc-gateway sandbox-http; do
     if e2e_kubectl get service "${service}" -A --no-headers 2>/dev/null | grep -q .; then
         e2e_bad "--disable-sandbox-matrix keeps the ${service} Service out of the cluster"
     else

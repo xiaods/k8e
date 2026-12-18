@@ -242,7 +242,7 @@ k8e-sandbox-cli --profile prod run 'echo hi'
 Priority: flags → env → profile → last-connect fallback (`~/.k8e/sandbox/config.json`) → defaults. Flag/env pairs: `--endpoint`/`K8E_SANDBOX_ENDPOINT`, `--apikey`/`K8E_SANDBOX_APIKEY`, `--profile`/`K8E_SANDBOX_PROFILE`. The cert dir has **no flag**: `K8E_SANDBOX_CERT_DIR` → profile `cert_dir` → `~/.k8e/sandbox`. Other env: `K8E_SANDBOX_SESSION_ID`, `K8E_SANDBOX_TENANT`, `K8E_SANDBOX_DEVICE_NAME`, `K8E_SANDBOX_CONFIG` (profile file path).
 
 **IP-only gateways (KIP-30).** When the gateway is reached by IP rather than
-DNS, clients (curl, e2b SDK, MCP) must trust the sandbox CA explicitly. Fetch it
+DNS, clients (curl, MCP) must trust the sandbox CA explicitly. Fetch it
 with `k8e-sandbox-cli tls export-ca` (`--output -` for stdout) and point callers
 at it via `NODE_EXTRA_CA_CERTS`, `--cacert`, or a system store. The CA is also
 served as a ConfigMap (`sandbox-ca` in the `sandbox-matrix` namespace) for
@@ -318,8 +318,8 @@ k8e-sandbox-cli connect
 k8e sandbox-apikey create my-agent
 # → {"name":"my-agent","key":"<64-hex>","e2b_key":"e2b_<64-hex>",
 #    "ttl_days":30,"created_at":"…","expires_at":"…"}
-# Pass `key` (bare hex) to `connect --apikey`. Hand `e2b_key` to the official e2b
-# SDKs: they require the e2b_ prefix and the server strips it.
+# Pass `key` (bare hex) to `connect --apikey`. `e2b_key` is the same key with
+# the legacy `e2b_` prefix (the server strips the prefix; keep using `key`).
 # k8e sandbox-apikey create my-agent --ttl never   # optional non-expiring
 
 k8e-sandbox-cli connect --endpoint <server-ip>:50051 --apikey <64-hex key> --ca-file /path/to/sandbox-ca.crt
@@ -341,10 +341,6 @@ k8e-sandbox-cli connect --endpoint <server-ip>:50051 --apikey <64-hex key> --ca-
 | `k8e-sandbox-cli status` | Gateway + session probe |
 | `k8e-sandbox-cli run <code>` | Exec in sandbox (`--lang`, `--timeout` seconds — default 30, `--raw`, `--session-id`, `--tenant`, `--template`, `--background`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`, `--allowed-hosts`) |
 | `k8e-sandbox-cli create` | Manual session (`--runtime`, `--template`, `--env`, `--secret`, `--allowed-hosts`, `--manifest`, `--git-repo`/`--git-ref`/`--git-path`) |
-| `k8e-sandbox-cli template list` | List templates visible to your tenant |
-| `k8e-sandbox-cli template show <name>` | Show a template (by E2B name or alias) |
-| `k8e-sandbox-cli template build <file>` | Build a template from a JSON or Dockerfile-ish file (`--timeout` seconds) |
-| `k8e-sandbox-cli template rm <name>` | Delete a template (build records are kept) |
 | `k8e-sandbox-cli get <sid>` | Session introspection (phase, runtime, env keys) |
 | `k8e-sandbox-cli sessions` | List sessions |
 | `k8e-sandbox-cli write/read/list` | Workspace files (`write --mode`, `read --raw`); `list --since <unix-ts>` returns only files modified after that timestamp |
@@ -366,7 +362,7 @@ k8e-sandbox-cli connect --endpoint <server-ip>:50051 --apikey <64-hex key> --ca-
 | `k8e-sandbox-cli exposed` | List live exposures for the session (`--session-id`) |
 | `k8e-sandbox-cli allow-hosts <hosts...>` | Freely set the session egress allowlist, live (`--hosts` replace, `--add`, `--remove`, `--clear`; `--session-id`) |
 | `k8e-sandbox-cli benchmark` | Warm-pool latency metrics (`--pool-size`, `--iterations`) |
-| `k8e-sandbox-cli tls export-ca` | Write the sandbox gateway CA to `~/.k8e/sandbox-ca.crt` (or `--output` / `-` for stdout) so IP-only gateways / MCP / e2b clients can trust it |
+| `k8e-sandbox-cli tls export-ca` | Write the sandbox gateway CA to `~/.k8e/sandbox-ca.crt` (or `--output` / `-` for stdout) so IP-only gateways / MCP clients can trust it |
 | `k8e-sandbox-cli catalog` | Emit machine-readable command surface (SDK generation) |
 | `k8e-sandbox-cli hook install` | Route python/typescript invocations on **this machine** to the sandbox (KIP-33): shims for python3/pip/node/npm/npx/tsx on PATH |
 | `k8e-sandbox-cli hook status` | Report which interpreters the hook intercepts and the active mode (`K8E_SANDBOX_HOOK`) |
@@ -389,11 +385,11 @@ k8e-sandbox-cli exposed                # list live exposures
 k8e-sandbox-cli unexpose 8080          # tear down
 ```
 
-The exposed URL routes: Cilium Gateway API (:80/:443) -> embedded e2b HTTP
-server -> reverse proxy to `http://<podIP>:<port>`. The gateway base is
+The exposed URL routes: Cilium Gateway API (:80/:443) -> the gateway's HTTP
+expose proxy -> reverse proxy to `http://<podIP>:<port>`. The gateway base is
 configured server-side (`--sandbox-expose-base-url`, default
 `http://<advertise-hostname>`). The CNP is re-applied automatically so only
-the gateway/e2b-server can reach the exposed port.
+the gateway/sandbox-http can reach the exposed port.
 
 **Keep the service alive.** Start it with `run --background` and *no*
 `--timeout`: the run then lives until the process exits or the session is
@@ -427,25 +423,15 @@ k8e-sandbox-cli allow-hosts --clear          # fall back to cluster defaults
 
 A template is a named, reusable environment (image, runtime, env, seeded
 `/workspace`). Sessions record the template they came from — `get <sid>`
-reports it as `template`.
+reports it as `template`. (2.0 removed the E2B template-build HTTP surface;
+templates are managed as `SandboxTemplate` CRDs, e.g. `kubectl apply`.)
 
 - **Create from a template**: `create --template my-template` (or
   `run --template my-template` for auto-created sessions). `--template gvisor`
   etc. stay runtime-class aliases; `base` means the default runtime.
-- **Replace a session's template**: re-issue the E2B create with the same
+- **Replace a session's template**: re-issue the create with the same
   `metadata.name` and a different `templateID` — the old sandbox is destroyed
   and recreated under the new template (same template = idempotent reacquire).
-- **List / show**: `template list` (tenant-scoped), `template show <name>`.
-- **Build**: `template build <file>` — the file is the E2B template JSON or
-  Dockerfile-ish (`FROM`/`RUN`/`COPY`/`ENV`/`WORKDIR`/`USER`, `CMD` as the
-  start command; COPY sources are read relative to the file and uploaded).
-  The command POSTs the build, uploads COPY payloads, triggers and polls
-  until ready/error.
-- **Delete**: `template rm <name>` (build records are kept).
-
-Template commands speak HTTP to the e2b control plane (`--url` /
-`K8E_SANDBOX_E2B_URL`, default `http://127.0.0.1:3676`) with the same API
-key.
 
 ## Egress
 
