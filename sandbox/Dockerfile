@@ -23,13 +23,45 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         bash curl git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Node.js via NodeSource (LTS) — apt nodejs is too old for most agent workloads
-RUN curl -fsSL https://deb.nodesource.com/setup_lts.x | bash - \
+# Node.js via NodeSource, pinned to the 24.x line — the loopx floor is
+# >= 24.21.0 (KIP-35 D3). The check fails the build when the installed
+# minor is older than the floor, so a setup_24.x regression cannot ship.
+RUN curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && node -e "const [maj,min] = process.versions.node.split('.').map(Number); \
+        if (maj < 24 || (maj === 24 && min < 21)) { \
+            console.error('node ' + process.versions.node + ' < loopx floor 24.21.0'); \
+            process.exit(1); \
+        } \
+        console.log('node ' + process.versions.node + ' >= 24.21.0 ok');"
 
 # TypeScript runtime: tsx for direct execution, typescript for tsc compilation
 RUN npm install -g tsx typescript
+
+# Embedded agent stack (KIP-35 D3): pi + loopx are baked into the image.
+# Installed system-wide (NOT into the /workspace venv) so a runtime volume
+# mount at /workspace cannot shadow them.
+#
+# pi — npm package @earendil-works/pi-coding-agent; the agent session every
+# sandbox carries. Reached by clients over its rpc mode (newline JSON-RPC on
+# stdin/stdout); provider keys never land in the sandbox (core-service model
+# proxy, KIP-35 D1).
+RUN npm install -g @earendil-works/pi-coding-agent
+
+# loopx — PyPI package; per-sandbox workbench + goal/todo/verify control
+# plane. The absolute pip path targets the system interpreter on purpose:
+# PATH already points at the /workspace venv, which is volume-shadowed at
+# runtime.
+RUN /usr/local/bin/pip install --no-cache-dir loopx
+
+# loopx workflow skills — baked at build time (owner decision 2026-12-18):
+# the image build runs the skills install so every sandbox boots with the
+# loopx skills present; no runtime mount, no sandboxd update path. Skills
+# update with the image (rebuild/pull), keeping first-boot offline-friendly.
+# /root/.pi/agent/skills is pi's skill discovery dir; the sandbox runs as
+# root, so /root is stable across the container lifetime.
+RUN /usr/local/bin/loopx workflow-skills --install --skills-dir /root/.pi/agent/skills
 
 # Upgrade pip
 RUN pip install --no-cache-dir --upgrade pip
@@ -47,7 +79,8 @@ WORKDIR /workspace
 # Copy the arch-matched static sandboxd binary from stage 1
 COPY --from=picker /sandboxd /sandboxd
 
-EXPOSE 2024
+EXPOSE 2024 8796
 
-# sandboxd is PID 1: handles zombie reaping and signal forwarding
+# sandboxd is PID 1: handles zombie reaping and signal forwarding, and
+# supervises the embedded agent stack (pi rpc session + loopx workbench).
 ENTRYPOINT ["/sandboxd"]

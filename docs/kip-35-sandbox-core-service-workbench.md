@@ -116,11 +116,13 @@ pi and the workbench, and exposes the local exec/files/pty surface the
 core service already uses. (Skills are baked into the image — see below —
 so sandboxd carries no skills mount/update duty.)
 
-Provisioning facts (audited against the local installs, 2026-12-18):
+Provisioning facts (audited against the local installs, 2026-12-18; Spike B
+verified the image-level claims 2026-12-18):
 
 - **pi** — npm package `@earendil-works/pi-coding-agent` (launcher `pi`,
   config dir `.pi`); ships as a Node module, and the sandbox image already
-  carries Node.
+  carries Node. pi's `--mode rpc` (newline JSON-RPC on stdin/stdout) is the
+  long-lived session shape sandboxd supervises.
 - **loopx** — PyPI package `loopx` (v2.4.x), requires Node.js 24.21.0+;
   skills install with `loopx workflow-skills --install`. The sandbox image
   already carries Python 3.11. **Skills are baked into the image** (owner
@@ -128,12 +130,24 @@ Provisioning facts (audited against the local installs, 2026-12-18):
   sandbox boots with the loopx skills present — no runtime mount, no
   sandboxd update path. Skills update with the image (rebuild/pull), which
   keeps first-boot offline-friendly.
+- **loopx workbench — NOT in the PyPI package** (discovered in Spike B):
+  the workbench installs separately — git clone + npm build per the loopx
+  repo's `apps/workbench/docs/install-agent.md` (default layout
+  `~/.local/share/loopx-workbench`), and the LoopX Core it proxies is
+  another separate process (`loopx.entrypoint chat`). Plain agent sessions
+  don't need Core; goal listing does. Baking the workbench into the image
+  is deferred with the conversation-transport decision (open question 4);
+  sandboxd's workbench supervision stays best-effort until then.
 
-So the image gain is two package installs plus an entrypoint contract:
-`pip install loopx` + `loopx workflow-skills --install` (at build time) +
-pi install, then sandboxd starts a pi session on boot. pi reaches model
-providers through the core service's model-traffic proxy (D1) — the
-session gets a proxy URL + sandbox-scoped token, never a raw provider key.
+So the image gain is the pi + loopx package installs plus an entrypoint
+contract: `npm install -g @earendil-works/pi-coding-agent` + `pip install
+loopx` + `loopx workflow-skills --install` (at build time), then sandboxd
+starts a pi rpc session on boot (stdin pipe held open; the transport that
+drives it is open question 4). pi reaches model providers through the core
+service's model-traffic proxy (D1) — the session gets a proxy URL +
+sandbox-scoped token, never a raw provider key. Verified structurally in
+Spike B: the supervised session logs "No models available" on boot, i.e.
+provider credentials are absent inside the sandbox by construction.
 
 Conversation flow: workbench/CLI/MCP → core service → sandboxd → pi session
 → loopx skills govern execution. Task results and verification evidence flow
@@ -179,7 +193,7 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 | Warm pool / idle reaper / GC loops | **Keep** — re-homed into the core service (standalone: in-process; cluster: leader-elected as today) |
 | `pkg/sandboxcli` (30 commands) | **Keep** — CLI client of the core service |
 | `pkg/sandboxmcp` | **Keep** — MCP entry, same backend |
-| `pkg/sandbox/e2b` | Removed in 2.0 Phase 0 (roadmap; removal commit `21eb85ed` on `feat/sandbox-2.0-phase0`, not yet on `main`) — n/a |
+| `pkg/sandbox/e2b` | Removed in 2.0 Phase 0 (roadmap; PR #690, merged 2026-12-18) — n/a |
 | k8e k3s-derived server/agent/bootstrap | **Freeze** — cluster-mode only, upstream-k8s switch per KIP-34 |
 | Web frontend | **New** — the workbench (D2) |
 | Standalone containerd/gVisor backend | **New** — the local Worker implementation |
@@ -191,16 +205,22 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
    LoopX Workbench, one per sandbox** (see D2). Remaining derivative: the
    core service's fleet-level page is a thin index (sandbox list + links)
    until review says otherwise.
-2. **pi provisioning**: baked into the sandbox image (bigger image, offline-
-   friendly) vs bootstrap download at first start (needs egress)? Default
-   lean: baked, with an update path.
+2. ~~**pi provisioning**~~ — **resolved 2026-12-18 (Spike B): baked into
+   the sandbox image** — `npm install -g @earendil-works/pi-coding-agent`
+   at build time; image carries pi 1.10.0, Node pinned to the 24.x line
+   with a build-time ≥ 24.21.0 floor check. Update path = image
+   rebuild/pull.
 3. ~~**loopx skills mount**~~ — **resolved 2026-12-18: baked into the
    sandbox image** (build-time `loopx workflow-skills --install`); skills
    update with the image, no runtime mount.
 4. **Conversation transport**: the workbench proxies conversation into pi
    (workbench → pi in-sandbox); the core service only fronts workbench
    HTTP. Confirmed lean: no separate core-service chat transport — the
-   workbench is the conversation surface.
+   workbench is the conversation surface. Spike B note: sandboxd supervises
+   the pi rpc session (stdin pipe held open, no writer yet); the workbench
+   → pi wiring lands here, together with the workbench's in-image bake
+   (the workbench installs separately from the PyPI package — see the
+   provisioning facts in D3).
 5. ~~**Model API egress**~~ — **resolved 2026-12-18: core-service proxy for
    model traffic** (see D1). Provider keys stay in the core service;
    sandboxes get a scoped proxy token. Remaining derivative: proxy
@@ -216,13 +236,18 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   (`runsc`) with no Kubernetes, drive it through the existing
   SessionExecutor seam; settle runsc delivery (bundle vs download) and
   host prerequisites
-- Spike B: sandbox image with pi + loopx — build-time skills install,
-  auto-start pi, workbench up, a scripted conversation round-trip through
-  the workbench into pi; pin the image's Node to the loopx floor
-  (≥ 24.21.0 — NodeSource LTS is a floating minor) and record an image
-  size budget (pi + loopx + Node growth vs the warm-pool TTFI targets)
-- Core service skeleton (Zig): config, SQLite state, gRPC `SandboxService`
-  contract for the CLI, and HTTP for the fleet index + workbench proxy
+- Spike B — **delivered 2026-12-18** (image + supervision): sandbox image
+  with pi + loopx baked (Node pinned to 24.x with a ≥ 24.21.0 floor check,
+  build-time `loopx workflow-skills --install` into pi's skill dir),
+  sandboxd supervising the pi rpc session, verified end-to-end by
+  `sandbox/spike-b-verify.sh` (readiness, versions, skills, session
+  liveness, scripted rpc round-trip). Deferred: the workbench's in-image
+  bake (installs separately from the PyPI package — D3 provisioning facts)
+  and the conversation round-trip through it (open question 4). Image
+  size: 1.37GB — see Consequences.
+- Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
+  API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
+  front door land with the standalone MVP.
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
@@ -256,3 +281,8 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   to the cluster path and validating both against the same test suite.
 - **Identity**: k8e-sandbox is now a product; the k8e distribution is a
   backend option. Docs, landing surface, and naming follow.
+- **Image size**: the sandbox image with the baked agent stack is 1.37GB
+  (python:3.11-slim base + node_modules for pi/tsx/typescript + loopx +
+  skills). Warm-pool cold-start and the roadmap's TTFI/density targets
+  must budget for this; trimming (pruning pi's npm dependency tree,
+  sharing layers with the image streaming pillar) is Phase 1 work.

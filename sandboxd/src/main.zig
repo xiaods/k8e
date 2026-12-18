@@ -11,6 +11,7 @@ const processes = @import("processes.zig");
 const execctl = @import("execctl.zig");
 const watch = @import("watch.zig");
 const pty = @import("pty.zig");
+const agent = @import("agent.zig");
 
 pub fn main() !void {
     // Production runs on a page allocator: the DebugAllocator here cost ~2x
@@ -67,6 +68,7 @@ pub fn main() !void {
     }
 
     venv.ensureVenv();
+    agent.ensureSupervision();
 
     std.log.info("sandboxd listening on :2024", .{});
 

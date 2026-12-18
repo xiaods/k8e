@@ -40,7 +40,7 @@ Last audited: **2026-12-18**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-27](kip-27-bundled-cert-manager.md) | Default cert-manager v1.21.2 bundle and airgap images | Implemented |
 | [KIP-29](kip-29-rqlite-etcd-compat-backend.md) | rqlite + etcd v3 compatibility backend (epic #592) | Proposed — M0 (design + rqlite capability evidence) and M1 (etcd v3 compatibility layer, `pkg/rqlitecompat`) complete; Zig port and K8E integration open |
 | [KIP-34](kip-34-zig-first-single-process-service.md) | Zig-first single-process service; drop the k3s dependency; generic Kubernetes support | Draft — coupling inventory complete; upstream-k8s build switch is the Phase 0 critical path |
-| [KIP-35](kip-35-sandbox-core-service-workbench.md) | k8e-sandbox core service: web workbench, embedded pi+loopx agent, standalone (no k8s) + optional cluster scale-out | Draft — product direction set; spikes scoped (standalone Worker, sandbox image) |
+| [KIP-35](kip-35-sandbox-core-service-workbench.md) | k8e-sandbox core service: web workbench, embedded pi+loopx agent, standalone (no k8s) + optional cluster scale-out | Draft — Spike B delivered (sandbox image + pi/loopx supervision); core-service skeleton delivered (PR #691); Spike A (standalone Worker) open |
 
 ### Sandbox matrix (core)
 
