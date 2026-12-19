@@ -16,6 +16,14 @@ const status = @import("status.zig");
 const raw_stream = @import("stream.zig");
 const tls_record = if (build_options.tls) @import("tls_record.zig") else @import("tls_disabled.zig");
 
+/// Comptime string repetition (the `**` operator was removed in Zig 0.17).
+fn repeat(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {
+    var out: [s.len * n]u8 = undefined;
+    for (0..n) |i| out[i * s.len..][0..s.len].* = s.*;
+    return out;
+}
+
+
 // Bounds socket-write aggregation only; HTTP/2 frame boundaries remain unchanged.
 const socket_write_batch_target = 64 * 1024;
 const response_header_stack_capacity = 4;
@@ -768,7 +776,7 @@ const Impl = struct {
 fn initImpl(shared_allocator: std.mem.Allocator, coordinator: *Coordinator, options: Options) !*Impl {
     const impl = try shared_allocator.create(Impl);
     errdefer shared_allocator.destroy(impl);
-    const host = try shared_allocator.dupeZ(u8, options.host);
+    const host = try shared_allocator.dupeSentinel(u8, options.host, 0);
     errdefer shared_allocator.free(host);
     var io_threaded = std.Io.Threaded.init(shared_allocator, .{});
     errdefer io_threaded.deinit();
@@ -6245,7 +6253,7 @@ test "raw HTTP/2 bidi stream incrementally exchanges messages" {
         writable_send_failed: bool = false,
         remote_ended: bool = false,
 
-        const large_response = "0123456789abcdef" ** 4;
+        const large_response = repeat("0123456789abcdef", 4);
 
         fn onStart(context: ?*anyopaque, _: raw_stream.ServerStream, server_context: *service.ServerContext) !void {
             const self: *@This() = @ptrCast(@alignCast(context.?));

@@ -1,0 +1,71 @@
+# sandboxcore — the k8e-sandbox core service (Phase 0 skeleton)
+
+The single process that owns the sandbox lifecycle (KIP-35 D1): create,
+manage, converse, assign tasks. This directory ships the **Phase 0
+skeleton** per the [KIP-35 phased plan](https://github.com/xiaods/k8e/blob/main/docs/kip-35-sandbox-core-service-workbench.md):
+the HTTP fleet plane, the in-memory store with JSON persistence, and the
+seams the next spikes plug into.
+
+## Scope
+
+Shipped here:
+
+- **Fleet HTTP API** (`src/api.zig`) — register/list/get/delete sandboxes,
+  fleet index page, healthz. The gRPC `SandboxService` contract stays the
+  programmatic surface; this is the core service's own fleet plane.
+- **Store** (`src/state.zig`) — sandbox records with sequential ids
+  (`sb-000001`, ...), mutex-guarded, JSON round-trip tested. Pure logic:
+  no file/socket I/O, so it builds and tests on any host.
+- **Request framing** (`src/httpio.zig`) — HTTP/1.x parser mirroring
+  sandboxd's (kept as a separate copy until a shared Zig lib lands).
+- **Server** (`src/main.zig`) — raw-socket accept loop, one thread per
+  connection. Mutations are persisted **before** they are acknowledged
+  (atomic tmp + fsync + rename under a persist lock with a mutation
+  sequence, so concurrent handlers can never publish an older snapshot
+  over a newer one); a persist failure rolls the mutation back and
+  answers 500. Only a missing state file is a first boot — a corrupt or
+  unreadable one stops startup with the file untouched instead of
+  overwriting the last good snapshot with an empty registry.
+
+Not here yet (by design):
+
+- **Standalone Worker** (Spike A) — launching gVisor sandboxes via
+  containerd/`runsc`; records are `registered` until the Worker transitions
+  them.
+- **Workbench proxy** (Spike B) — `/w/{id}/` returns 501; it becomes the
+  authenticated proxy into each sandbox's embedded LoopX Workbench.
+- **Auth/mTLS, SQLite, warm pool** — gateway seam, real state backend, and
+  pooling land with the Phase 1 standalone MVP.
+
+## Build & test
+
+```bash
+cd sandboxcore
+zig build sandboxcore        # k8e-sandbox-{x86_64,aarch64}-linux-musl → ../bin
+zig build test --summary all # host unit tests (state, api, httpio)
+```
+
+Run (Linux): `../bin/k8e-sandbox-x86_64-linux-musl` — serves
+`127.0.0.1:7024`, state in `/var/lib/k8e-sandbox/state.json`
+(constants in `src/config.zig`; the skeleton is zero-config like
+sandboxd — flags/env arrive with the packaging work).
+
+## API
+
+| Method | Path | Description |
+|--------|------|-------------|
+| GET | `/` | Fleet index (HTML): sandbox list + workbench links |
+| GET | `/healthz` | `{"status":"ok","version":"..."}` |
+| POST | `/v1/sandboxes` | Register a sandbox: `{"name":"...","tenantId":"..."}` → 201 |
+| GET | `/v1/sandboxes` | List: `{"sandboxes":[...]}` |
+| GET | `/v1/sandboxes/{id}` | One record |
+| DELETE | `/v1/sandboxes/{id}` | Remove a record |
+| ANY | `/w/{id}/...` | Workbench proxy seam — 501 until Spike B |
+
+## Conventions
+
+- Linux-only binary (musl cross-compiles for x86_64 + ARM64, matching the
+  2.0 platform matrix); all logic modules are host-portable and tested.
+- CI runs `zig build test` here (see `.github/workflows/testing.yml`);
+  the repo builds Zig with 0.17.1 everywhere (CI and release), so stick
+  to the API shapes sandboxd already uses.

@@ -4,6 +4,14 @@ const demo = @import("demo_proto");
 const grpc = @import("grpc_lite");
 const grpc_pb = @import("grpc_lite_protobuf");
 
+/// Comptime string repetition (the `**` operator was removed in Zig 0.17).
+fn repeat(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {
+    var out: [s.len * n]u8 = undefined;
+    for (0..n) |i| out[i * s.len..][0..s.len].* = s.*;
+    return out;
+}
+
+
 const max_message_size = 4 * 1024 * 1024;
 const protobuf_field_overhead = 5;
 const max_payload_bytes = max_message_size - protobuf_field_overhead;
@@ -1305,7 +1313,7 @@ test "reject malformed benchmark client options" {
 test "payload patterns are stable and distinct" {
     var repeated: [16]u8 = undefined;
     fillPayload(&repeated, .repeated);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0x5a} ** 16), &repeated);
+    try std.testing.expectEqualSlices(u8, &repeat(&[_]u8{0x5a}, 16), &repeated);
 
     var first: [16]u8 = undefined;
     var second: [16]u8 = undefined;

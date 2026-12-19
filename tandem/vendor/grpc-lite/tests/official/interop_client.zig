@@ -3,12 +3,20 @@ const builtin = @import("builtin");
 const grpc = @import("grpc_lite");
 const testing = @import("grpc_testing");
 
+/// Comptime string repetition (the `**` operator was removed in Zig 0.17).
+fn repeat(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {
+    var out: [s.len * n]u8 = undefined;
+    for (0..n) |i| out[i * s.len..][0..s.len].* = s.*;
+    return out;
+}
+
+
 const large_request_size = 271828;
 const large_response_size = 314159;
 const max_rpc_timeout_ns = 60 * std.time.ns_per_s;
 const streaming_request_sizes = [_]usize{ 27182, 8, 1828, 45904 };
 const streaming_response_sizes = [_]usize{ 31415, 9, 2653, 58979 };
-const zero_streaming_body = [_]u8{0} ** streaming_request_sizes[streaming_request_sizes.len - 1];
+const zero_streaming_body = repeat(&[_]u8{0}, streaming_request_sizes[streaming_request_sizes.len - 1]);
 const special_status_message = "\t\ntest with whitespace\r\nand Unicode BMP \xE2\x98\xBA and non-BMP \xF0\x9F\x98\x88\t\n";
 
 const Config = struct {

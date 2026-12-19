@@ -1,0 +1,386 @@
+//! k8e-sandbox core service — Phase 0 skeleton (KIP-35).
+//!
+//! One process that owns the sandbox lifecycle (KIP-35 D1). This skeleton
+//! ships the shape, not the Worker: an HTTP fleet plane (register/list/
+//! get/delete sandboxes, fleet index, workbench proxy seam) over an
+//! in-memory store persisted to a JSON state file. The standalone
+//! containerd/gVisor Worker (Spike A) and the authenticated workbench
+//! proxy (Spike B) land on top of this.
+//!
+//! Commit protocol: a mutating request is persisted BEFORE it is
+//! acknowledged. Only a change recoverable from the state file may be
+//! answered with 201/200; when the persist fails, the in-memory mutation
+//! is rolled back and the client gets a 500 instead of a false success.
+//! Snapshots are published under a persist lock with a mutation sequence,
+//! so concurrent handlers can neither share the tmp file nor publish an
+//! older snapshot over a newer one. And only a missing state file is a
+//! first boot: any other load failure stops startup with the existing
+//! file untouched, so a broken restore can never be "fixed" by an empty
+//! registry overwriting the last good snapshot.
+//!
+//! Linux-only, like sandboxd: the socket loop and state-file I/O use raw
+//! std.os.linux syscalls because the std file/socket API is in flux; the
+//! repo builds with Zig 0.17.1 everywhere (CI, release, and local).
+//! Everything testable lives in host-portable modules (state.zig, api.zig,
+//! httpio.zig) and is covered by `zig build test`.
+
+const std = @import("std");
+const api = @import("api.zig");
+const config = @import("config.zig");
+const httpio = @import("httpio.zig");
+const state = @import("state.zig");
+
+/// syscallErrno decodes a raw std.os.linux syscall result into its errno,
+/// or null when the syscall succeeded. socket/bind/listen/accept4 return
+/// usize with the errno encoded as the unsigned two's-complement
+/// negation in Zig 0.17.1: narrowing the raw value before decoding hides
+/// failures (an occupied port silently bypasses the bind check) and traps
+/// in ReleaseSafe.
+fn syscallErrno(rc: anytype) ?std.posix.E {
+    const T = @TypeOf(rc);
+    const info = @typeInfo(T);
+    if (info != .int) @compileError("syscallErrno: expected int, got " ++ @typeName(T));
+    const signed: isize = if (info.int.signedness == .signed) rc else @bitCast(rc);
+    if (signed >= 0) return null;
+    return @fromBackingInt(@intCast(-signed));
+}
+
+pub fn main() !void {
+    // Production runs on a page allocator: the DebugAllocator here costs
+    // ~2x memory for a long-lived daemon (same trade-off as sandboxd).
+    // Debug builds keep the guarded allocator so CI unit tests still catch
+    // ownership bugs.
+    var gpa_state: std.heap.DebugAllocator(.{}) = undefined;
+    const allocator: std.mem.Allocator = if (std.debug.runtime_safety) blk: {
+        gpa_state = .{};
+        break :blk gpa_state.allocator();
+    } else std.heap.page_allocator;
+    defer {
+        if (std.debug.runtime_safety) _ = gpa_state.deinit();
+    }
+
+    // A response write to a peer that already hung up must not kill the
+    // daemon: SIGPIPE's default disposition terminates the process before
+    // persistStore can run. Ignore it; write() then fails with EPIPE and
+    // is logged like any other error.
+    ignoreSigpipe();
+
+    // Load persisted state. Only a missing state file is a first boot.
+    var store: state.Store = blk: {
+        const maybe_bytes = loadStateFile(allocator, config.state_dir) catch |err| {
+            std.log.err("state file {s} unreadable ({s}); refusing to start with an empty registry — fix or remove the file first", .{ config.state_dir, @errorName(err) });
+            return err;
+        };
+        if (maybe_bytes) |bytes| {
+            defer allocator.free(bytes);
+            const loaded = state.Store.fromJSON(allocator, bytes) catch |err| {
+                std.log.err("state file {s} corrupt ({s}); refusing to start and overwrite it — fix or remove the file first", .{ config.state_dir, @errorName(err) });
+                return err;
+            };
+            std.log.info("loaded {d} sandbox(es) from {s}", .{ loaded.sandboxes.items.len, config.state_dir });
+            break :blk loaded;
+        }
+        std.log.info("no state file at {s}; starting with an empty registry", .{config.state_dir});
+        break :blk state.Store.init(allocator);
+    };
+    defer store.deinit();
+
+    // Raw socket: create, bind, listen (sandboxd's proven loop), with the
+    // syscall results decoded before any narrowing.
+    const sock_rc = std.os.linux.socket(
+        std.os.linux.AF.INET,
+        std.os.linux.SOCK.STREAM | std.os.linux.SOCK.CLOEXEC,
+        0,
+    );
+    if (syscallErrno(sock_rc)) |e| {
+        std.log.err("socket failed: {s}", .{@tagName(e)});
+        return error.SocketFailed;
+    }
+    const sockfd: i32 = @intCast(sock_rc);
+    defer _ = std.os.linux.close(sockfd);
+
+    const one: i32 = 1;
+    _ = std.os.linux.setsockopt(sockfd, std.os.linux.SOL.SOCKET, std.os.linux.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
+
+    var addr = std.os.linux.sockaddr.in{
+        .family = std.os.linux.AF.INET,
+        .port = std.mem.nativeToBig(u16, config.listen_port),
+        .addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
+    };
+    const bind_rc = std.os.linux.bind(sockfd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.in));
+    if (syscallErrno(bind_rc)) |e| {
+        std.log.err("bind failed on 127.0.0.1:{d}: {s}", .{ config.listen_port, @tagName(e) });
+        return error.BindFailed;
+    }
+
+    const listen_rc = std.os.linux.listen(sockfd, 128);
+    if (syscallErrno(listen_rc)) |e| {
+        std.log.err("listen failed: {s}", .{@tagName(e)});
+        return error.ListenFailed;
+    }
+
+    std.log.info("k8e-sandbox core {s} listening on 127.0.0.1:{d} (state: {s})", .{
+        config.version, config.listen_port, config.state_dir,
+    });
+
+    while (true) {
+        var client_addr: std.os.linux.sockaddr = undefined;
+        var addr_len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr);
+        const accepted = std.os.linux.accept4(
+            sockfd,
+            &client_addr,
+            &addr_len,
+            std.os.linux.SOCK.CLOEXEC,
+        );
+        if (syscallErrno(accepted)) |e| {
+            if (e == .INTR) continue;
+            std.log.err("accept: {s}", .{@tagName(e)});
+            continue;
+        }
+        const client_fd_i32: i32 = @intCast(accepted);
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, client_fd_i32 }) catch {
+            _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
+            continue;
+        };
+        thread.detach();
+    }
+}
+
+/// ignoreSigpipe installs SIG_IGN for SIGPIPE. The default disposition
+/// terminates the process on the first write to a socket whose peer is
+/// gone, which would kill the daemon between an in-memory mutation and
+/// its persist.
+fn ignoreSigpipe() void {
+    var act = std.os.linux.Sigaction{
+        .handler = .{ .handler = std.os.linux.SIG.IGN },
+        .mask = std.os.linux.sigemptyset(),
+        .flags = 0,
+    };
+    const rc = std.os.linux.sigaction(std.os.linux.SIG.PIPE, &act, null);
+    if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
+}
+
+fn handleConn(allocator: std.mem.Allocator, store: *state.Store, client_fd: i32) void {
+    defer _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd)));
+    handleRequest(allocator, store, client_fd) catch |err| {
+        std.log.err("request error: {s}", .{@errorName(err)});
+    };
+}
+
+const persist_failed_body = "{\"error\":\"state persist failed; mutation not committed\"}";
+
+fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, client_fd: i32) !void {
+    const maybe = httpio.readRequest(allocator, client_fd) catch |err| switch (err) {
+        error.TooLarge => {
+            try writeResponse(client_fd, "413 Payload Too Large", "application/json", "{\"error\":\"request too large\"}");
+            return;
+        },
+        error.Malformed => {
+            try writeResponse(client_fd, "400 Bad Request", "application/json", "{\"error\":\"malformed request\"}");
+            return;
+        },
+        else => return err,
+    };
+    const req = maybe orelse return;
+    defer allocator.free(req.alloc);
+
+    var resp = api.route(allocator, store, req.method, req.path, req.body, nowSecs());
+    defer if (resp.owned) allocator.free(resp.body);
+
+    if (!resp.mutated) {
+        try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+        return;
+    }
+
+    // Persist BEFORE answering: a 201/200 may only acknowledge a change
+    // that is already recoverable from the state file (previously the
+    // response went first, so a crash between the two steps lost an
+    // acknowledged mutation). On failure the in-memory mutation is rolled
+    // back — memory matches the still-untouched state file — and the
+    // client gets a 500 instead of a false success.
+    switch (persistStore(allocator, store)) {
+        .committed, .current => {
+            resp.releaseRollback(allocator);
+            try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+        },
+        .failed => {
+            rollbackMutation(store, &resp);
+            try writeResponse(client_fd, "500 Internal Server Error", "application/json", persist_failed_body);
+        },
+    }
+}
+
+/// rollbackMutation undoes the in-memory mutation of a response whose
+/// snapshot could not be persisted, so the store matches the state file
+/// that is still on disk. Best effort: an allocation failure here is
+/// logged; the next successful persist re-syncs the file either way.
+fn rollbackMutation(store: *state.Store, resp: *api.Response) void {
+    switch (resp.rollback) {
+        .none => {},
+        .created_id => |id| {
+            _ = store.delete(id) catch |err| std.log.err("rollback: delete {s} failed: {s}", .{ id, @errorName(err) });
+            store.allocator.free(id);
+        },
+        .deleted_record => |rec| {
+            // restore takes ownership of the record on both paths: on
+            // failure its errdefer frees the record strings, so the id
+            // must be copied before the call — reading rec.id afterwards
+            // would be a use-after-free.
+            const id_buf = store.allocator.dupe(u8, rec.id) catch null;
+            store.restore(rec) catch |err| {
+                if (id_buf) |id| {
+                    std.log.err("rollback: restore {s} failed: {s}", .{ id, @errorName(err) });
+                    store.allocator.free(id);
+                } else {
+                    std.log.err("rollback: restore failed: {s}", .{@errorName(err)});
+                }
+            };
+        },
+    }
+    resp.rollback = .none;
+}
+
+const PersistResult = enum {
+    /// The snapshot is durable on disk.
+    committed,
+    /// A newer snapshot already covers this mutation; nothing to write.
+    current,
+    /// The snapshot could not be persisted; the mutation is NOT durable.
+    failed,
+};
+
+/// persistStore publishes the current store state as an ordered commit:
+/// render under the store mutex, then — under the persist lock, which
+/// serializes whole snapshot publications — skip stale snapshots, write
+/// tmp + fsync + rename, and only then mark the sequence durable. Rename
+/// alone orders nothing: without the sequence check two handlers could
+/// publish snapshots out of order (an older snapshot resurrecting a
+/// record deleted after it was rendered), and without the persist lock
+/// they would share one truncating tmp file.
+fn persistStore(allocator: std.mem.Allocator, store: *state.Store) PersistResult {
+    const snap = store.beginSnapshot(allocator) catch |err| {
+        std.log.err("state serialize failed: {s}", .{@errorName(err)});
+        return .failed;
+    };
+    defer allocator.free(snap.bytes);
+    store.lockPersist();
+    defer store.unlockPersist();
+    if (store.staleSnapshot(snap.seq)) return .current;
+    writeStateFile(config.state_dir, snap.bytes) catch |err| {
+        std.log.err("state persist failed: {s}", .{@errorName(err)});
+        return .failed;
+    };
+    store.markPersisted(snap.seq);
+    return .committed;
+}
+
+/// writeAll writes the whole buffer, looping over short writes and
+/// propagating errors (EPIPE once SIGPIPE is ignored, ENOSPC, ...).
+fn writeAll(fd: i32, bytes: []const u8) !void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n: isize = @bitCast(std.os.linux.write(fd, bytes[off..].ptr, bytes.len - off));
+        if (n <= 0) return error.WriteFailed;
+        off += @intCast(n);
+    }
+}
+
+/// writeResponse writes a complete HTTP/1.1 response with Connection: close.
+/// Kept out of httpio.zig so that module stays host-portable for tests
+/// (sandboxd is linux-only and writes via raw syscalls, same as here).
+fn writeResponse(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    var header_buf: [4096]u8 = undefined;
+    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
+    try writeAll(client_fd, header);
+    try writeAll(client_fd, body);
+}
+
+fn nowSecs() i64 {
+    var ts: std.os.linux.timespec = undefined;
+    _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.REALTIME, &ts);
+    return @intCast(ts.sec);
+}
+
+fn writeStateFile(dir: []const u8, bytes: []const u8) !void {
+    try makeDirs(dir);
+
+    var tmp_buf: [512]u8 = undefined;
+    const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}/state.json.tmp", .{dir}, 0);
+    const fd_raw = std.os.linux.open(tmp_path, std.os.linux.O{
+        .CREAT = true,
+        .ACCMODE = .WRONLY,
+        .TRUNC = true,
+    }, 0o644);
+    if (syscallErrno(fd_raw) != null) return error.OpenFailed;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    try writeAll(fd, bytes);
+
+    // Flush the data blocks before the rename: without fsync the rename
+    // can land while the content is still in the page cache, so a power
+    // loss after the ack persists an empty or older file.
+    if (syscallErrno(std.os.linux.fsync(fd)) != null) return error.FsyncFailed;
+
+    var final_buf: [512]u8 = undefined;
+    const final_path = try std.fmt.bufPrintSentinel(&final_buf, "{s}/state.json", .{dir}, 0);
+    const rc = std.os.linux.rename(tmp_path.ptr, final_path.ptr);
+    if (rc != 0) return error.RenameFailed;
+
+    // Make the rename itself durable (best effort: a failure here only
+    // means the name may revert on power loss, the content is safe).
+    var dir_buf: [512]u8 = undefined;
+    const dir_path = try std.fmt.bufPrintSentinel(&dir_buf, "{s}", .{dir}, 0);
+    const dir_raw = std.os.linux.open(dir_path, std.os.linux.O{ .ACCMODE = .RDONLY, .DIRECTORY = true }, 0);
+    if (syscallErrno(dir_raw)) |e| {
+        std.log.warn("state dir open for fsync failed: {s}", .{@tagName(e)});
+        return;
+    }
+    const dir_fd: i32 = @intCast(dir_raw);
+    defer _ = std.os.linux.close(dir_fd);
+    if (syscallErrno(std.os.linux.fsync(dir_fd))) |e| {
+        std.log.warn("state dir fsync failed: {s}", .{@tagName(e)});
+    }
+}
+
+/// loadStateFile reads the state file. Returns null only when the file
+/// does not exist (first boot); every other open or read error is
+/// propagated so the caller can refuse to start rather than boot an
+/// empty registry over a state file it could not read.
+fn loadStateFile(allocator: std.mem.Allocator, dir: []const u8) !?[]u8 {
+    var path_buf: [512]u8 = undefined;
+    const path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/state.json", .{dir}, 0);
+    const fd_raw = std.os.linux.open(path, std.os.linux.O{ .ACCMODE = .RDONLY }, 0);
+    if (syscallErrno(fd_raw)) |e| {
+        if (e == .NOENT) return null;
+        return error.OpenFailed;
+    }
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+
+    var list = std.array_list.Managed(u8).init(allocator);
+    errdefer list.deinit();
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n: isize = @bitCast(std.os.linux.read(fd, &buf, buf.len));
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try list.appendSlice(buf[0..@intCast(n)]);
+    }
+    return try list.toOwnedSlice();
+}
+
+/// makeDirs creates `dir` and its missing parents (best-effort per level;
+/// a real failure surfaces on the subsequent open).
+fn makeDirs(dir: []const u8) !void {
+    if (dir.len == 0 or std.mem.eql(u8, dir, "/")) return;
+    var buf: [512]u8 = undefined;
+    var i: usize = 1;
+    while (i < dir.len) : (i += 1) {
+        if (dir[i] != '/') continue;
+        const prefix = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir[0..i]}, 0);
+        _ = std.os.linux.mkdir(prefix, 0o755);
+    }
+    const full = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir}, 0);
+    _ = std.os.linux.mkdir(full, 0o755);
+}

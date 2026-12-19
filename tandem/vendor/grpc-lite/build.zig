@@ -159,10 +159,51 @@ pub fn build(b: *std.Build) void {
     grpc_lite.addIncludePath(native.cares_include);
     grpc_lite.addObjectFile(native.cares_archive);
     addCpuCycles(b, grpc_lite, cpucycles_dependency, target);
+
+    // C API translations: Zig 0.17 removed @cImport, so the native headers
+    // are translated at build time and imported as modules; src/*_c.zig
+    // re-export them under the names the sources already import.
+    const nghttp2_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/nghttp2_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    nghttp2_c.defineCMacro("_FORTIFY_SOURCE", "0");
+    nghttp2_c.addIncludePath(nghttp2_dependency.path("lib/includes"));
+    nghttp2_c.addIncludePath(native.nghttp2_include);
+    grpc_lite.addImport("nghttp2_c", nghttp2_c.createModule());
+
+    const cares_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/cares_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cares_c.defineCMacro("CARES_STATICLIB", "1");
+    cares_c.addIncludePath(cares_dependency.path("include"));
+    cares_c.addIncludePath(native.cares_include);
+    grpc_lite.addImport("cares_c", cares_c.createModule());
+
+    const cpucycles_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/cpucycles_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cpucycles_c.addIncludePath(cpucycles_dependency.path("cpucycles"));
+    grpc_lite.addImport("cpucycles_c", cpucycles_c.createModule());
+
     if (mbedtls_dependency) |dependency| {
         grpc_lite.addIncludePath(dependency.path("include"));
         grpc_lite.addIncludePath(b.path("tools"));
         grpc_lite.addObjectFile(native.mbedtls_archive.?);
+        const mbedtls_c = b.addTranslateC(.{
+            .root_source_file = b.path("src/mbedtls_c.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        mbedtls_c.defineCMacro("MBEDTLS_USER_CONFIG_FILE", "\\\"mbedtls_user_config.h\\\"");
+        mbedtls_c.addIncludePath(dependency.path("include"));
+        mbedtls_c.addIncludePath(b.path("tools"));
+        grpc_lite.addImport("mbedtls_c", mbedtls_c.createModule());
     }
     grpc_lite.addImport("xev", xev);
     grpc_lite.addImport("nanozlog", nanozlog_dependency.module("nanozlog"));
@@ -178,6 +219,14 @@ pub fn build(b: *std.Build) void {
         grpc_lite.link_libcpp = true;
         grpc_lite.omit_frame_pointer = false;
         xev.omit_frame_pointer = false;
+
+        const gperftools_c = b.addTranslateC(.{
+            .root_source_file = b.path("src/gperftools_c.h"),
+            .target = target,
+            .optimize = optimize,
+        });
+        gperftools_c.addIncludePath(dependency.path("src"));
+        grpc_lite_gperftools.?.addImport("gperftools_c", gperftools_c.createModule());
 
         grpc_lite_gperftools.?.addIncludePath(dependency.path("src"));
         applySanitizers(grpc_lite_gperftools.?, sanitizers);
@@ -243,9 +292,8 @@ pub fn build(b: *std.Build) void {
             )
         else
             null;
-        const zig_header_path = b.pathJoin(&.{ b.graph.zig_lib_directory.path.?, "zig.h" });
         const install_zig_header = b.addInstallFileWithDir(
-            .{ .cwd_relative = zig_header_path },
+            std.Build.LazyPath.zig_lib.path(b, "zig.h"),
             .header,
             "zig.h",
         );
@@ -649,7 +697,7 @@ fn addProtobufSupport(
         },
     );
     const generate_proto_step = b.step("gen-proto", "Generate Zig protobuf sources");
-    generate_proto_step.dependOn(&generate_proto.step);
+    generate_proto_step.dependOn(generate_proto.step);
 
     const generate_interop_proto = protobuf_build.RunProtocStep.create(
         protobuf_dependency.builder,
@@ -668,7 +716,7 @@ fn addProtobufSupport(
         "gen-interop-proto",
         "Generate official gRPC interop protobuf sources",
     );
-    generate_interop_proto_step.dependOn(&generate_interop_proto.step);
+    generate_interop_proto_step.dependOn(generate_interop_proto.step);
 
     const install_cpp_interop_protos = b.step(
         "install-cpp-interop-protos",
@@ -719,7 +767,7 @@ fn addProtobufSupport(
         .name = "protobuf-integration",
         .root_module = protobuf_test_module,
     });
-    protobuf_tests.step.dependOn(&generate_proto.step);
+    protobuf_tests.step.dependOn(generate_proto.step);
     const run_protobuf_tests = b.addRunArtifact(protobuf_tests);
 
     const protobuf_adapter_test_module = b.createModule(.{
@@ -737,7 +785,7 @@ fn addProtobufSupport(
         .name = "protobuf-adapter",
         .root_module = protobuf_adapter_test_module,
     });
-    protobuf_adapter_tests.step.dependOn(&generate_proto.step);
+    protobuf_adapter_tests.step.dependOn(generate_proto.step);
     const run_protobuf_adapter_tests = b.addRunArtifact(protobuf_adapter_tests);
 
     const official_proto_test_module = b.createModule(.{
@@ -751,7 +799,7 @@ fn addProtobufSupport(
         .name = "official-protobuf",
         .root_module = official_proto_test_module,
     });
-    official_proto_tests.step.dependOn(&generate_interop_proto.step);
+    official_proto_tests.step.dependOn(generate_interop_proto.step);
     const run_official_proto_tests = b.addRunArtifact(official_proto_tests);
 
     const interop_client_test_module = b.createModule(.{
@@ -768,7 +816,7 @@ fn addProtobufSupport(
         .name = "interop-client-parser",
         .root_module = interop_client_test_module,
     });
-    interop_client_tests.step.dependOn(&generate_interop_proto.step);
+    interop_client_tests.step.dependOn(generate_interop_proto.step);
     const run_interop_client_tests = b.addRunArtifact(interop_client_tests);
 
     const benchmark_server_test_module = b.createModule(.{
@@ -786,7 +834,7 @@ fn addProtobufSupport(
         .name = "benchmark-server-parser",
         .root_module = benchmark_server_test_module,
     });
-    benchmark_server_tests.step.dependOn(&generate_proto.step);
+    benchmark_server_tests.step.dependOn(generate_proto.step);
     const run_benchmark_server_tests = b.addRunArtifact(benchmark_server_tests);
 
     const benchmark_client_test_module = b.createModule(.{
@@ -804,7 +852,7 @@ fn addProtobufSupport(
         .name = "benchmark-client",
         .root_module = benchmark_client_test_module,
     });
-    benchmark_client_tests.step.dependOn(&generate_proto.step);
+    benchmark_client_tests.step.dependOn(generate_proto.step);
     const run_benchmark_client_tests = b.addRunArtifact(benchmark_client_tests);
 
     test_step.dependOn(&run_protobuf_tests.step);
@@ -817,11 +865,11 @@ fn addProtobufSupport(
     const echo_server = addExample(b, "grpc-lite-echo-server", "examples/echo_server.zig", grpc_lite);
     echo_server.root_module.addImport("grpc_lite_protobuf", grpc_lite_protobuf);
     echo_server.root_module.addImport("demo_proto", demo_proto);
-    echo_server.step.dependOn(&generate_proto.step);
+    echo_server.step.dependOn(generate_proto.step);
     const echo_client = addExample(b, "grpc-lite-echo-client", "examples/echo_client.zig", grpc_lite);
     echo_client.root_module.addImport("grpc_lite_protobuf", grpc_lite_protobuf);
     echo_client.root_module.addImport("demo_proto", demo_proto);
-    echo_client.step.dependOn(&generate_proto.step);
+    echo_client.step.dependOn(generate_proto.step);
     b.installArtifact(echo_server);
     b.installArtifact(echo_client);
 
@@ -832,7 +880,7 @@ fn addProtobufSupport(
         grpc_lite,
     );
     interop_server.root_module.addImport("grpc_testing", interop_proto);
-    interop_server.step.dependOn(&generate_interop_proto.step);
+    interop_server.step.dependOn(generate_interop_proto.step);
     const interop_client = addExample(
         b,
         "grpc-lite-interop-client",
@@ -840,7 +888,7 @@ fn addProtobufSupport(
         grpc_lite,
     );
     interop_client.root_module.addImport("grpc_testing", interop_proto);
-    interop_client.step.dependOn(&generate_interop_proto.step);
+    interop_client.step.dependOn(generate_interop_proto.step);
     b.installArtifact(interop_server);
     b.installArtifact(interop_client);
 
@@ -852,7 +900,7 @@ fn addProtobufSupport(
     );
     benchmark_server.root_module.addImport("grpc_lite_protobuf", grpc_lite_protobuf);
     benchmark_server.root_module.addImport("demo_proto", demo_proto);
-    benchmark_server.step.dependOn(&generate_proto.step);
+    benchmark_server.step.dependOn(generate_proto.step);
     const benchmark_client = addExample(
         b,
         "grpc-lite-benchmark-client",
@@ -861,7 +909,7 @@ fn addProtobufSupport(
     );
     benchmark_client.root_module.addImport("grpc_lite_protobuf", grpc_lite_protobuf);
     benchmark_client.root_module.addImport("demo_proto", demo_proto);
-    benchmark_client.step.dependOn(&generate_proto.step);
+    benchmark_client.step.dependOn(generate_proto.step);
     b.installArtifact(benchmark_server);
     b.installArtifact(benchmark_client);
 }
@@ -1040,8 +1088,12 @@ fn addNativeBuild(
         b.graph.zig_exe,
         target_triple,
     });
-    run.addFileArg(b.path("tools/gperftools_force_link.c"));
-    run.addFileArg(b.path("tools/mbedtls_user_config.h"));
+    // The native build script runs `make -C` internally, so the tool files
+    // it references must arrive as absolute paths: a relative -I/include
+    // breaks once make changes directory (Zig 0.16 passed these absolute;
+    // 0.17's addFileArg keeps them relative unless asked otherwise).
+    run.addFileArg2(b.path("tools/gperftools_force_link.c"), .{ .make_absolute = true });
+    run.addFileArg2(b.path("tools/mbedtls_user_config.h"), .{ .make_absolute = true });
     run.addArgs(&.{
         if (sanitizers.thread == true) "true" else "false",
         if (sanitizers.c == .full) "true" else "false",
@@ -1088,7 +1140,7 @@ fn addCpuCycles(
     var declarations: []const u8 = "";
     var entries: []const u8 = "";
     for (options) |option| {
-        const symbol = b.dupe(option);
+        const symbol = b.allocator.dupe(u8, option) catch @panic("OOM");
         std.mem.replaceScalar(u8, symbol, '-', '_');
         declarations = b.fmt(
             \\{s}extern long long cpucycles_ticks_{s}_setup(void);
@@ -1123,7 +1175,7 @@ fn addCpuCycles(
         .flags = &.{ "-std=gnu99", "-D_GNU_SOURCE=1", "-fwrapv", "-fvisibility=hidden" },
     });
     for (options) |option| {
-        const symbol = b.dupe(option);
+        const symbol = b.allocator.dupe(u8, option) catch @panic("OOM");
         std.mem.replaceScalar(u8, symbol, '-', '_');
         module.addCSourceFile(.{
             .file = dependency.path(b.fmt("cpucycles/{s}.c", .{option})),
