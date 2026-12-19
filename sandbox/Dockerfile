@@ -57,9 +57,12 @@ RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.10.0
 # loopx — PyPI package; per-sandbox workbench + goal/todo/verify control
 # plane. The absolute pip path targets the system interpreter on purpose:
 # PATH already points at the /workspace venv, which is volume-shadowed at
-# runtime. bookworm's system python is PEP 668 externally managed;
-# --break-system-packages is the documented escape hatch for image builds.
-RUN pip3 install --break-system-packages --no-cache-dir loopx
+# runtime. Pinned version (docker:S8544) and --only-binary (docker:S8541):
+# 2.4.3 ships a pure-Python wheel, so no setup.py is ever executed.
+# --break-system-packages is the documented PEP 668 escape hatch for image
+# builds (bookworm's system python is externally managed).
+RUN pip3 install --break-system-packages --no-cache-dir \
+        --only-binary :all: loopx==2.4.3
 
 # loopx workflow skills — baked at build time (owner decision 2026-12-18):
 # the image build runs the skills install so every sandbox boots with the
@@ -71,10 +74,10 @@ RUN /usr/local/bin/loopx workflow-skills --install --skills-dir /root/.pi/agent/
 
 # Python venv — default Python environment for all sandbox workloads.
 # PATH points to /workspace/.venv so pip install goes to the writable workspace volume.
-RUN python -m venv /workspace/.venv
+RUN python -m venv /workspace/.venv \
+    && /workspace/.venv/bin/pip install --no-cache-dir --upgrade pip==26.3.1
 ENV PATH="/workspace/.venv/bin:$PATH" \
     VIRTUAL_ENV="/workspace/.venv"
-RUN pip install --no-cache-dir --upgrade pip
 
 # /workspace is the shared agent filesystem (PVC-mounted at runtime)
 RUN mkdir -p /workspace
