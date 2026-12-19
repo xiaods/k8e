@@ -183,11 +183,16 @@ probe '
     sleep 0.05
   done
   end=$(date +%s%N)
-  end=$(date +%s%N)
   # Only report milliseconds from genuinely nanosecond-precision
   # timestamps (19 digits); a truncated date would print a fake 0 ms.
   if ! echo "$start$end" | grep -qE '^[0-9]{38}$'; then
     echo "RESULT: timestamp precision insufficient (start=[$start] end=[$end]); latency not measured" >&2
+    exit 1
+  fi
+  # A wall-clock step backwards would make the latency negative; fail
+  # loudly instead of printing a bogus number.
+  if [ "$end" -lt "$start" ]; then
+    echo "RESULT: end timestamp precedes start (start=$start end=$end); latency not measured" >&2
     exit 1
   fi
   echo "RESULT: running baseline -> next observed heartbeat = $(( (end - start) / 1000000 )) ms (ticks $saved -> $now)"
