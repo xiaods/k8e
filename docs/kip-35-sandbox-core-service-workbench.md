@@ -277,6 +277,21 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
   API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
   front door land with the standalone MVP.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3565f775412dccf927c8e9d6a3c1e49230e479e6e33e178a75369ef8db5fb50d -->
+
+- Spike C — **delivered 2026-12-18** (probe level,
+  `sandbox/spike-c-checkpoint-probe.sh`): `runsc checkpoint -image-path`
+  wrote a checkpoint image and stopped the original container. After
+  `runsc restore -detach` into a fresh container, the probe checked that
+  the heartbeat file grew from its first positive line count while the
+  restored container was running. Verification of restored file contents
+  and shell counter state remains open. The benchmark suite on a real
+  Linux host still needs to measure restore latency for the 500–800ms
+  same-node P95 target.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
@@ -305,12 +320,20 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   of the core service; the gRPC SandboxService wire contract stays.
 - **Adoption**: no Kubernetes required to run a sandbox — the k8s cluster
   becomes a scale-out choice, not an entry fee.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0763fdbe6f6fe46a1ef01b1b9cf0ba196082fe48ef68d111f3510561df66f8ed -->
+
 - **Risk**: the standalone Worker is a new execution path (containerd +
   runsc directly); mitigated by keeping the seam identical to the cluster
   path and validating both against the same test suite. Spike A recorded
   the host prerequisites (see the phased plan) and confirmed gVisor runs
   standalone on a Linux VM; the shim-path validation on a real Linux host
-  is the first Worker-implementation task.
+  is the first Worker-implementation task. Spike C observed the heartbeat
+  file grow after restore in a minimal sandbox. Restored state and
+  GB-scale restore latency still need validation.
+
+<!-- /coderabbit-ai-generated:v1 -->
 - **Identity**: k8e-sandbox is now a product; the k8e distribution is a
   backend option. Docs, landing surface, and naming follow.
 - **Image size**: the sandbox image with the baked agent stack is ~1.4GB
