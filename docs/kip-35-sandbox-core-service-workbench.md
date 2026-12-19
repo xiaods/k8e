@@ -277,6 +277,15 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
   API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
   front door land with the standalone MVP.
+- Actor/WorkerPool minimal prototype — **delivered 2026-12-19** (in the
+  core service): the pillar 1 state machine behind `/v1/workers` +
+  `/v1/actors` — Actors are the stateful scheduling unit (running ↔
+  sleeping with a checkpoint ref, Spike C's primitive), scheduled onto
+  logical Workers with finite capacity (most-free-slot policy, not
+  sticky across sleep/wake). Producing checkpoints and driving real
+  containerd/runsc Workers is the Worker implementation's job
+  (Spike-A-follow-up); the prototype proves scheduling, capacity
+  accounting, persistence, and the API surface.
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 
