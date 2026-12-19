@@ -41,7 +41,7 @@ pub fn main() !void {
         0,
     )));
     if (sockfd < 0) {
-        std.log.err("socket failed: {s}", .{@tagName(@as(std.posix.E, @enumFromInt(-sockfd)))});
+        std.log.err("socket failed: {s}", .{@tagName(@as(std.posix.E, @fromBackingInt(@intCast(-sockfd))))});
         return error.SocketFailed;
     }
     defer _ = std.os.linux.close(sockfd);
@@ -57,18 +57,25 @@ pub fn main() !void {
     };
     const bind_rc = std.os.linux.bind(sockfd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.in));
     if (bind_rc < 0) {
-        std.log.err("bind failed: {s}", .{@tagName(@as(std.posix.E, @enumFromInt(-@as(isize, @bitCast(bind_rc)))))});
+        std.log.err("bind failed: {s}", .{@tagName(@as(std.posix.E, @fromBackingInt(@intCast(-@as(isize, @bitCast(bind_rc))))))});
         return error.BindFailed;
     }
 
     const listen_rc = std.os.linux.listen(sockfd, 128);
     if (listen_rc < 0) {
-        std.log.err("listen failed: {s}", .{@tagName(@as(std.posix.E, @enumFromInt(-@as(isize, @bitCast(listen_rc)))))});
+        std.log.err("listen failed: {s}", .{@tagName(@as(std.posix.E, @fromBackingInt(@intCast(-@as(isize, @bitCast(listen_rc))))))});
         return error.ListenFailed;
     }
 
     venv.ensureVenv();
-    agent.ensureSupervision();
+    // Supervision forks and waits on the agent CLIs (a slow or wedged loopx
+    // workbench start must not delay serving); run it off the accept path so
+    // :2024 serves while the agent stack comes up.
+    if (std.Thread.spawn(.{}, agent.ensureSupervision, .{})) |t| {
+        t.detach();
+    } else |err| {
+        std.log.err("agent supervision spawn failed ({s}); agent stack not started", .{@errorName(err)});
+    }
 
     std.log.info("sandboxd listening on :2024", .{});
 
@@ -82,7 +89,7 @@ pub fn main() !void {
             std.os.linux.SOCK.CLOEXEC,
         );
         if (client_fd < 0) {
-            const err = @as(std.posix.E, @enumFromInt(-client_fd));
+            const err = @as(std.posix.E, @fromBackingInt(@intCast(-client_fd)));
             if (err == std.posix.E.INTR) continue;
             std.log.err("accept: {d}", .{client_fd});
             continue;

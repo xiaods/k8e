@@ -35,19 +35,21 @@ echo "== image size budget"
 docker images --format "{{.Repository}}:{{.Tag}} {{.Size}}" "$TAG"
 
 docker rm -f "$CONTAINER" > /dev/null 2>&1 || true
-docker run -d --name "$CONTAINER" --network host "$TAG" > /dev/null
+# No --network host: sandboxd's :2024 API has no auth, keep it container-local.
+# All checks run inside the container via docker exec.
+docker run -d --name "$CONTAINER" "$TAG" > /dev/null
 trap 'docker rm -f "$CONTAINER" > /dev/null 2>&1 || true' EXIT
 sleep 8
 
 echo "== sandboxd :2024"
-ready=$(curl -sf -X POST http://127.0.0.1:2024/ready) || fail "sandboxd /ready unreachable"
+ready=$(docker exec "$CONTAINER" curl -sf -X POST http://127.0.0.1:2024/ready) || fail "sandboxd /ready unreachable"
 echo "$ready" | grep -q '"status":"ready"' || fail "sandboxd not ready: $ready"
 pass "sandboxd ready"
 
 echo "== embedded agent stack"
 node_v=$(docker exec "$CONTAINER" node --version) || fail "node missing"
 node_v="${node_v#v}"
-node_ok=$(node -e "const [maj,min]=process.argv[1].split('.').map(Number); process.stdout.write(maj>24||(maj===24&&min>=21)?'yes':'no')" "$node_v")
+node_ok=$(docker exec "$CONTAINER" node -e "const [maj,min]=process.argv[1].split('.').map(Number); process.stdout.write(maj>24||(maj===24&&min>=21)?'yes':'no')" "$node_v")
 [ "$node_ok" = "yes" ] || fail "node $node_v < loopx floor 24.21.0"
 pass "node $node_v >= 24.21.0"
 
@@ -66,8 +68,8 @@ echo "$procs" | grep "^pi " > /dev/null || fail "pi rpc session not supervised b
 pass "pi rpc session alive (sandboxd-supervised)"
 
 echo "== scripted pi rpc round-trip"
-reply=$(docker exec "$CONTAINER" sh -c '(printf "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"; sleep 3) | pi --mode rpc 2>/dev/null | head -1')
-echo "$reply" | grep -q '"id":1' || fail "pi rpc round-trip failed: $reply"
+reply=$(docker exec "$CONTAINER" sh -c '(printf "{\"jsonrpc\":\"2.0\",\"id\":\"verify\",\"type\":\"get_state\"}\n"; sleep 3) | pi --mode rpc 2>/dev/null | head -1')
+echo "$reply" | grep -q '"id":"verify"' || fail "pi rpc round-trip failed: $reply"
 pass "pi rpc responded: $reply"
 
 echo

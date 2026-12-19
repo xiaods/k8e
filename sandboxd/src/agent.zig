@@ -9,7 +9,8 @@
 //!  - a pi rpc session (`pi --mode rpc`) — the agent conversation process:
 //!    newline JSON-RPC on stdin/stdout. sandboxd holds the stdin pipe open
 //!    with no writer yet; the conversation transport that drives it is open
-//!    question 4 in KIP-35 and lands with the workbench round-trip.
+//!    question 4 in KIP-35 and lands with the workbench round-trip. An exit
+//!    watcher reaps the child when it dies and closes the pipe write end.
 //!
 //! Both are skipped (debug log, no error) when the binary is absent, so
 //! images without the agent stack keep booting unchanged.
@@ -21,10 +22,27 @@ const pi_bin = "/usr/bin/pi"; // NodeSource npm prefix is /usr, not /usr/local
 const pi_session_log = "/workspace/.pi-session.log";
 const workbench_port: u16 = 8796;
 
-/// Write end of the pi session's stdin pipe. Never written and never
-/// closed: pi idles at its RPC loop until a transport lands, and a closed
-/// stdin would end the session.
-var pi_stdin_write_fd: i32 = -1;
+/// Write end of the pi session's stdin pipe. Never written; closed only by
+/// the exit watcher below once pi has been reaped (a closed stdin is what
+/// would end a still-running session). Atomic: the watcher thread clears it.
+var pi_stdin_write_fd: std.atomic.Value(i32) = .init(-1);
+
+/// Reap the pi child when it exits and release its stdin pipe. The SIGCHLD
+/// handler deliberately leaves children waitable (main.zig), so this fork
+/// site owns its own wait4; automatic restart is out of scope.
+fn piExitWatcher(pid: i32) void {
+    var status: u32 = 0;
+    const rc = std.os.linux.syscall4(
+        .wait4,
+        @as(usize, @bitCast(@as(isize, @intCast(pid)))),
+        @intFromPtr(&status),
+        0,
+        0,
+    );
+    if (@as(isize, @bitCast(rc)) < 0) return; // already reaped elsewhere
+    const fd = pi_stdin_write_fd.swap(-1, .seq_cst);
+    if (fd >= 0) _ = std.os.linux.close(fd);
+}
 
 const child_envp = [_:null]?[*:0]const u8{
     "PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -51,7 +69,7 @@ fn ensureWorkbench() void {
     }
 
     var port_buf: [8]u8 = undefined;
-    const port = std.fmt.bufPrintZ(&port_buf, "{d}", .{workbench_port}) catch unreachable;
+    const port = std.fmt.bufPrintSentinel(&port_buf, "{d}", .{workbench_port}, 0) catch unreachable;
 
     const pid = std.os.linux.fork();
     if (pid == 0) {
@@ -72,7 +90,7 @@ fn ensurePiSession() void {
         std.log.debug("pi not present; rpc session supervision skipped", .{});
         return;
     }
-    if (pi_stdin_write_fd >= 0) return; // already spawned
+    if (pi_stdin_write_fd.load(.seq_cst) >= 0) return; // already spawned
 
     var fds: [2]i32 = undefined;
     const rc = std.os.linux.pipe2(&fds, std.os.linux.O{ .CLOEXEC = true });
@@ -105,6 +123,9 @@ fn ensurePiSession() void {
 
     // Parent: keep the write end open (never written), close the read end.
     _ = std.os.linux.close(fds[0]);
-    pi_stdin_write_fd = fds[1];
+    pi_stdin_write_fd.store(fds[1], .seq_cst);
+    if (std.Thread.spawn(.{}, piExitWatcher, .{@as(i32, @intCast(pid))})) |t| {
+        t.detach();
+    } else |_| {}
     std.log.info("pi rpc session spawned (pid {d}); transport pending KIP-35 open question 4", .{pid});
 }
