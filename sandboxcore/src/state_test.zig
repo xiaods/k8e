@@ -226,3 +226,238 @@ test "restoring a stale counter continues above the highest restored ID" {
     defer testing.allocator.free(id);
     try testing.expectEqualStrings("sb-000043", id);
 }
+
+// ── Actor/Worker scheduling (roadmap pillar 1, minimal prototype) ──
+
+test "createWorker assigns sequential ids and records capacity" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w1 = try store.createWorker(2, 100);
+    defer testing.allocator.free(w1);
+    const w2 = try store.createWorker(4, 200);
+    defer testing.allocator.free(w2);
+
+    try testing.expectEqualStrings("wk-000001", w1);
+    try testing.expectEqualStrings("wk-000002", w2);
+
+    const record = (try store.getWorkerJSON(testing.allocator, w1)).?;
+    defer testing.allocator.free(record);
+    try testing.expectEqualStrings(
+        "{\"id\":\"wk-000001\",\"status\":\"ready\",\"capacity\":2,\"running\":0,\"createdAt\":100}",
+        record,
+    );
+}
+
+test "scheduleActor fills the emptiest worker and respects capacity" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w1 = try store.createWorker(2, 1);
+    defer testing.allocator.free(w1);
+    const w2 = try store.createWorker(1, 1);
+    defer testing.allocator.free(w2);
+
+    // First Actor goes to w2 (1 free of 1 beats 2 free of 2? No: most-free
+    // wins, so w1 with 2 free slots is picked first).
+    const a1 = try store.scheduleActor("t", "a1", 10);
+    defer {
+        testing.allocator.free(a1.id);
+        testing.allocator.free(a1.worker_id);
+    }
+    try testing.expectEqualStrings("wk-000001", a1.worker_id);
+
+    // w1 now has 1 free, w2 has 1 free — tie: first (w1) wins.
+    const a2 = try store.scheduleActor("t", "a2", 11);
+    defer {
+        testing.allocator.free(a2.id);
+        testing.allocator.free(a2.worker_id);
+    }
+    try testing.expectEqualStrings("wk-000001", a2.worker_id);
+
+    // w1 full; only w2 has room.
+    const a3 = try store.scheduleActor("t", "a3", 12);
+    defer {
+        testing.allocator.free(a3.id);
+        testing.allocator.free(a3.worker_id);
+    }
+    try testing.expectEqualStrings("wk-000002", a3.worker_id);
+
+    // Both full.
+    try testing.expectError(error.NoCapacity, store.scheduleActor("t", "a4", 13));
+}
+
+test "sleep frees the Worker slot and records the checkpoint path" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w = try store.createWorker(1, 1);
+    defer testing.allocator.free(w);
+    const a = try store.scheduleActor("t", "x", 5);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+
+    // Worker full: a second Actor cannot schedule.
+    try testing.expectError(error.NoCapacity, store.scheduleActor("t", "y", 6));
+
+    // Sleep releases the slot and records the checkpoint path.
+    try testing.expect(try store.sleepActor(a.id, 7));
+    const record = (try store.getActorJSON(testing.allocator, a.id)).?;
+    defer testing.allocator.free(record);
+    try testing.expect(std.mem.indexOf(u8, record, "\"status\":\"sleeping\"") != null);
+    try testing.expect(std.mem.indexOf(u8, record, "\"checkpointRef\":\"/var/lib/k8e-sandbox/checkpoints/ac-000001.state\"") != null);
+    try testing.expect(std.mem.indexOf(u8, record, "\"workerId\":\"wk-000001\"") != null);
+
+    // The freed slot is reusable.
+    const b = try store.scheduleActor("t", "y", 8);
+    defer {
+        testing.allocator.free(b.id);
+        testing.allocator.free(b.worker_id);
+    }
+    try testing.expectEqualStrings("wk-000001", b.worker_id);
+}
+
+test "sleep is idempotent-rejected and wake reschedules onto any Worker" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w1 = try store.createWorker(1, 1);
+    defer testing.allocator.free(w1);
+    const w2 = try store.createWorker(1, 1);
+    defer testing.allocator.free(w2);
+
+    const a = try store.scheduleActor("t", "a", 1);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+    try testing.expect(try store.sleepActor(a.id, 2));
+    // Sleeping again is rejected (already sleeping).
+    try testing.expect(!try store.sleepActor(a.id, 3));
+
+    // Fill w1; the wake must land on w2 (any Worker with room).
+    const b = try store.scheduleActor("t", "b", 4);
+    defer {
+        testing.allocator.free(b.id);
+        testing.allocator.free(b.worker_id);
+    }
+    try testing.expectEqualStrings("wk-000001", b.worker_id);
+
+    try testing.expect(try store.wakeActor(a.id, 5));
+    const record = (try store.getActorJSON(testing.allocator, a.id)).?;
+    defer testing.allocator.free(record);
+    try testing.expect(std.mem.indexOf(u8, record, "\"status\":\"running\"") != null);
+    try testing.expect(std.mem.indexOf(u8, record, "\"workerId\":\"wk-000002\"") != null);
+    try testing.expect(std.mem.indexOf(u8, record, "\"checkpointRef\":\"\"") != null);
+
+    // Waking again is rejected (already running).
+    try testing.expect(!try store.wakeActor(a.id, 6));
+}
+
+test "wake with no capacity returns NoCapacity" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w = try store.createWorker(1, 1);
+    defer testing.allocator.free(w);
+    const a = try store.scheduleActor("t", "a", 1);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+    try testing.expect(try store.sleepActor(a.id, 2));
+
+    // Fill the Worker's single slot with another Actor.
+    const b = try store.scheduleActor("t", "b", 3);
+    defer {
+        testing.allocator.free(b.id);
+        testing.allocator.free(b.worker_id);
+    }
+
+    try testing.expectError(error.NoCapacity, store.wakeActor(a.id, 4));
+}
+
+test "deleteWorker rejects assigned Workers and removes free ones" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w1 = try store.createWorker(1, 1);
+    defer testing.allocator.free(w1);
+    const w2 = try store.createWorker(1, 1);
+    defer testing.allocator.free(w2);
+
+    const a = try store.scheduleActor("t", "a", 1);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+
+    // w1 hosts the running Actor.
+    try testing.expectError(error.WorkerHasActors, store.deleteWorker(w1));
+    // w2 is free.
+    try testing.expect(try store.deleteWorker(w2));
+    try testing.expect((try store.getWorkerJSON(testing.allocator, w2)) == null);
+    try testing.expect(!try store.deleteActor("ac-999999"));
+}
+
+test "deleteActor removes the record" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w = try store.createWorker(1, 1);
+    defer testing.allocator.free(w);
+    const a = try store.scheduleActor("t", "a", 1);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+
+    try testing.expect(try store.deleteActor(a.id));
+    try testing.expect((try store.getActorJSON(testing.allocator, a.id)) == null);
+    try testing.expect(!try store.deleteActor(a.id));
+}
+
+test "state round-trip preserves Workers and Actors with id counters" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w = try store.createWorker(3, 1);
+    defer testing.allocator.free(w);
+    const a = try store.scheduleActor("t", "actor", 2);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+    try testing.expect(try store.sleepActor(a.id, 3));
+
+    const bytes = try store.toJSON(testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    var restored = try state.Store.fromJSON(testing.allocator, bytes);
+    defer restored.deinit();
+
+    try testing.expectEqual(@as(u64, 2), restored.next_worker_id);
+    try testing.expectEqual(@as(u64, 2), restored.next_actor_id);
+
+    const wrec = (try restored.getWorkerJSON(testing.allocator, w)).?;
+    defer testing.allocator.free(wrec);
+    try testing.expect(std.mem.indexOf(u8, wrec, "\"capacity\":3") != null);
+
+    const arec = (try restored.getActorJSON(testing.allocator, a.id)).?;
+    defer testing.allocator.free(arec);
+    try testing.expect(std.mem.indexOf(u8, arec, "\"status\":\"sleeping\"") != null);
+    try testing.expect(std.mem.indexOf(u8, arec, "\"checkpointRef\":\"/var/lib/k8e-sandbox/checkpoints/ac-000001.state\"") != null);
+
+    // The restored store continues both id sequences.
+    const w2 = try restored.createWorker(1, 10);
+    defer testing.allocator.free(w2);
+    try testing.expectEqualStrings("wk-000002", w2);
+    const a2 = try restored.scheduleActor("t", "b", 11);
+    defer {
+        testing.allocator.free(a2.id);
+        testing.allocator.free(a2.worker_id);
+    }
+    try testing.expectEqualStrings("ac-000002", a2.id);
+}
