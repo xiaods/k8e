@@ -46,7 +46,7 @@ fn piExitWatcher(pid: i32) void {
 
 const child_envp = [_:null]?[*:0]const u8{
     "PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME=/root",
+    "HOME=/home/node",
     "VIRTUAL_ENV=/workspace/.venv",
 };
 

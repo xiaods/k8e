@@ -68,9 +68,8 @@ RUN pip3 install --break-system-packages --no-cache-dir \
 # the image build runs the skills install so every sandbox boots with the
 # loopx skills present; no runtime mount, no sandboxd update path. Skills
 # update with the image (rebuild/pull), keeping first-boot offline-friendly.
-# /root/.pi/agent/skills is pi's skill discovery dir; the sandbox runs as
-# root, so /root is stable across the container lifetime.
-RUN /usr/local/bin/loopx workflow-skills --install --skills-dir /root/.pi/agent/skills
+# /home/node/.pi/agent/skills is pi's skill discovery dir ($HOME-based).
+RUN /usr/local/bin/loopx workflow-skills --install --skills-dir /home/node/.pi/agent/skills
 
 # Python venv — default Python environment for all sandbox workloads.
 # PATH points to /workspace/.venv so pip install goes to the writable workspace volume.
@@ -79,9 +78,15 @@ RUN python -m venv /workspace/.venv \
 ENV PATH="/workspace/.venv/bin:$PATH" \
     VIRTUAL_ENV="/workspace/.venv"
 
-# /workspace is the shared agent filesystem (PVC-mounted at runtime)
-RUN mkdir -p /workspace
+# Run as the image's built-in non-root `node` user (uid 1000; docker:S6471).
+# Isolation is still enforced by the RuntimeClass boundary; this removes
+# the in-container root default. /workspace is chowned so the PVC mount at
+# runtime is writable by the sandbox user.
+RUN mkdir -p /workspace \
+    && chown -R node:node /workspace /home/node
 WORKDIR /workspace
+
+USER node
 
 # Copy the arch-matched static sandboxd binary from stage 1
 COPY --from=picker /sandboxd /sandboxd

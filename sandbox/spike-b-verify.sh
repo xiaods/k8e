@@ -59,8 +59,8 @@ pass "pi installed: $(docker exec "$CONTAINER" pi --version 2>/dev/null | head -
 docker exec "$CONTAINER" loopx --version > /dev/null || fail "loopx missing"
 pass "loopx installed: $(docker exec "$CONTAINER" loopx --version 2>/dev/null | head -1)"
 
-docker exec "$CONTAINER" test -d /root/.pi/agent/skills/loopx || fail "loopx workflow skills not baked"
-pass "loopx workflow skills baked (/root/.pi/agent/skills)"
+docker exec "$CONTAINER" test -d /home/node/.pi/agent/skills/loopx || fail "loopx workflow skills not baked"
+pass "loopx workflow skills baked (/home/node/.pi/agent/skills)"
 
 echo "== pi rpc session supervision"
 procs=$(docker exec "$CONTAINER" sh -c 'for p in /proc/[0-9]*/cmdline; do tr "\0" " " < "$p"; echo; done') || fail "cannot list container processes"
