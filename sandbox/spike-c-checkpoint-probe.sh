@@ -14,12 +14,11 @@
 #   5. `runsc restore -detach ...` into a NEW container from the same
 #      bundle; poll until the heartbeat produces a POST-restore tick
 #      (pre-restore ticks can exist in the saved image — the measured
-#      delta is restore-request -> post-restore-heartbeat latency)
+#      delta is from the first running baseline to the next observed tick)
 #
 # Findings recorded in docs/kip-35-sandbox-core-service-workbench.md.
-# NOTE: the latency number from this probe is for a minimal sandbox
-# (~300KB memory image). Real Agent sandboxes carry GBs; the P95 target
-# needs the benchmark suite on a real Linux host.
+# The timing below excludes restore startup. Measuring the P95 restore
+# target requires the benchmark suite on a real Linux host.
 
 set -euo pipefail
 
@@ -29,13 +28,28 @@ IMG="${IMG:-alpine:latest}"
 
 command -v docker >/dev/null || { echo "docker not available" >&2; exit 1; }
 
-docker rm -f "$PROBE" > /dev/null 2>&1 || true
-docker run -d --name "$PROBE" --privileged --network host \
-  -v spikec-containerd:/var/lib/containerd \
-  "$IMG" sleep 3600 > /dev/null
-trap 'docker rm -f "$PROBE" > /dev/null 2>&1 || true' EXIT
+container_names=$(docker container ls -a --format '{{.Names}}')
+if grep -Fxq -- "$PROBE" <<< "$container_names"; then
+  echo "container $PROBE already exists; choose a different PROBE name" >&2
+  exit 1
+fi
 
-probe() { docker exec "$PROBE" sh -ec "$1"; }
+probe_id=""
+rootfs_id=""
+scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/spikec-rootfs.XXXXXXXX")
+cleanup() {
+  if [ -n "$rootfs_id" ]; then docker rm -f "$rootfs_id" > /dev/null 2>&1 || true; fi
+  if [ -n "$probe_id" ]; then docker rm -f "$probe_id" > /dev/null 2>&1 || true; fi
+  rm -rf -- "$scratch_dir"
+}
+trap cleanup EXIT
+
+probe_id=$(docker create --name "$PROBE" --privileged --network host \
+  -v spikec-containerd:/var/lib/containerd \
+  "$IMG" sleep 3600)
+docker start "$probe_id" > /dev/null
+
+probe() { docker exec "$probe_id" sh -ec "$1"; }
 
 echo "== installing containerd + gVisor (arch detected inside the VM)"
 probe '
@@ -61,10 +75,9 @@ probe '
 '
 
 echo "== heartbeat sandbox bundle"
-docker create --name spikec-rootfs busybox:latest > /dev/null 2>&1 || true
-docker export spikec-rootfs -o /tmp/spikec-rootfs.tar
-docker rm spikec-rootfs > /dev/null 2>&1 || true
-docker cp /tmp/spikec-rootfs.tar "$PROBE":/tmp/rootfs.tar
+rootfs_id=$(docker create --name "${scratch_dir##*/}" busybox:latest)
+docker export "$rootfs_id" -o "$scratch_dir/rootfs.tar"
+docker cp "$scratch_dir/rootfs.tar" "$probe_id":/tmp/rootfs.tar
 probe '
   mkdir -p /bundle/rootfs && tar -xf /tmp/rootfs.tar -C /bundle/rootfs
   cat > /bundle/config.json << EOF
@@ -109,7 +122,6 @@ probe '
     if [ -n "$ticks" ] && [ "$ticks" -gt 0 ] 2>/dev/null; then break; fi
     sleep 0.5
   done
-  echo "$ticks" > /tmp/ticks-before
   echo "heartbeat ticks before checkpoint: $ticks"
 '
 
@@ -146,19 +158,20 @@ echo "== restore (Actor resume on a fresh container) + latency"
 probe '
   echo $$ > /sys/fs/cgroup/init/cgroup.procs
   cd /bundle
-  before=$(cat /tmp/ticks-before)
-  # Baseline safety: hb-1 may append one more tick between the baseline
-  # read and the checkpoint freeze, so a pre-checkpoint write can exist
-  # in the restored file. Record the count AFTER restore completes
-  # (checkpoint has stopped hb-1, so the number is now stable), then
-  # require a heartbeat produced AFTER restore to prove resumption.
+  # Sample the count while hb-2 is running, then require it to grow.
+  # The initial count may already include ticks saved in the checkpoint.
   runsc restore -detach -image-path /tmp/ckpt -bundle /bundle hb-2 > /tmp/restore.log 2>&1 &
   for i in $(seq 1 200); do
     now=$(runsc exec hb-2 /bin/sh -c "wc -l < /tmp/heartbeat" 2>/dev/null || echo 0)
-    if [ "$now" -gt 0 ] 2>/dev/null && runsc list 2>/dev/null | grep -q "^hb-2 running"; then break; fi
+    st=$(runsc list 2>/dev/null | awk "\$1 == \"hb-2\" {print \$3}")
+    if [ "$st" = "running" ] && [ "$now" -gt 0 ] 2>/dev/null; then break; fi
     sleep 0.05
   done
-  [ "$now" -gt 0 ] 2>/dev/null || { echo "restore did not start hb-2" >&2; cat /tmp/restore.log >&2; exit 1; }
+  if [ "$st" != "running" ] || ! [ "$now" -gt 0 ] 2>/dev/null; then
+    echo "restore did not get hb-2 running with a positive heartbeat count" >&2
+    cat /tmp/restore.log >&2
+    exit 1
+  fi
   start=$(date +%s%N)
   saved=$now
   for i in $(seq 1 200); do
@@ -167,12 +180,9 @@ probe '
     sleep 0.05
   done
   end=$(date +%s%N)
-  echo "RESULT: restore-request -> post-restore heartbeat = $(( (end - start) / 1000000 )) ms (saved ticks $saved -> $now)"
-  [ "$now" -gt "$saved" ] || { echo "state continuity FAILED: no post-restore tick" >&2; exit 1; }
+  echo "RESULT: running baseline -> next observed heartbeat = $(( (end - start) / 1000000 )) ms (ticks $saved -> $now)"
+  [ "$now" -gt "$saved" ] || { echo "heartbeat FAILED: no post-restore tick" >&2; exit 1; }
 '
 
 echo
-echo "Spike C probe PASSED: checkpoint/restore is state-continuous (a"
-echo "post-restore heartbeat tick was produced). Restore latency printed"
-echo "above; the sub-second P95 target needs the benchmark suite on a real"
-echo "Linux host (roadmap pillar 2)."
+echo "Spike C probe PASSED: the heartbeat file grew after restore."
