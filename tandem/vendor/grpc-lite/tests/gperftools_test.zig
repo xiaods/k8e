@@ -14,11 +14,7 @@ test "CPU profiler is available" {
     if (!perf.has_cpu_profiler) return error.SkipZigTest;
     const pid = std.os.linux.getpid();
     var cpu_path_buffer: [128]u8 = undefined;
-    const cpu_profile = try std.fmt.bufPrintZ(
-        &cpu_path_buffer,
-        "/tmp/grpc-lite-gperftools-test-{d}.prof",
-        .{pid},
-    );
+    const cpu_profile = try std.fmt.bufPrintSentinel(&cpu_path_buffer, "/tmp/grpc-lite-gperftools-test-{d}.prof", .{pid}, 0);
     std.Io.Dir.deleteFileAbsolute(std.testing.io, cpu_profile) catch {};
     defer std.Io.Dir.deleteFileAbsolute(std.testing.io, cpu_profile) catch {};
 
@@ -38,11 +34,7 @@ test "heap profiler is available with tcmalloc" {
 
     const pid = std.os.linux.getpid();
     var heap_prefix_buffer: [128]u8 = undefined;
-    const heap_prefix = try std.fmt.bufPrintZ(
-        &heap_prefix_buffer,
-        "/tmp/grpc-lite-gperftools-test-{d}-heap",
-        .{pid},
-    );
+    const heap_prefix = try std.fmt.bufPrintSentinel(&heap_prefix_buffer, "/tmp/grpc-lite-gperftools-test-{d}-heap", .{pid}, 0);
     var heap_path_buffer: [160]u8 = undefined;
     const heap_profile = try std.fmt.bufPrint(
         &heap_path_buffer,

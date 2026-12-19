@@ -1,0 +1,228 @@
+const std = @import("std");
+const testing = std.testing;
+const state = @import("state.zig");
+
+test "create assigns sequential ids and records fields" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const id1 = try store.create("alpha", "tenant-a", 1000);
+    defer testing.allocator.free(id1);
+    const id2 = try store.create("beta", "tenant-b", 2000);
+    defer testing.allocator.free(id2);
+
+    try testing.expectEqualStrings("sb-000001", id1);
+    try testing.expectEqualStrings("sb-000002", id2);
+
+    const record = (try store.getJSON(testing.allocator, id1)).?;
+    defer testing.allocator.free(record);
+    try testing.expectEqualStrings(
+        "{\"id\":\"sb-000001\",\"name\":\"alpha\",\"tenantId\":\"tenant-a\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":1000}",
+        record,
+    );
+}
+
+test "get returns null for unknown id" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const record = try store.getJSON(testing.allocator, "sb-999999");
+    try testing.expect(record == null);
+}
+
+test "delete removes the record exactly once" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("x", "", 5);
+    defer testing.allocator.free(id);
+
+    try testing.expect(try store.delete(id));
+    try testing.expect(!try store.delete(id));
+    try testing.expect((try store.getJSON(testing.allocator, id)) == null);
+}
+
+test "listJSON renders the collection" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("only", "t", 7);
+    defer testing.allocator.free(id);
+
+    const list = try store.listJSON(testing.allocator);
+    defer testing.allocator.free(list);
+    try testing.expectEqualStrings(
+        "{\"sandboxes\":[{\"id\":\"sb-000001\",\"name\":\"only\",\"tenantId\":\"t\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":7}]}",
+        list,
+    );
+}
+
+test "JSON escapes quotes and control characters in names" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("a\"b\\c\nd", "", 1);
+    defer testing.allocator.free(id);
+
+    const record = (try store.getJSON(testing.allocator, id)).?;
+    defer testing.allocator.free(record);
+    try testing.expectEqualStrings(
+        "{\"id\":\"sb-000001\",\"name\":\"a\\\"b\\\\c\\nd\",\"tenantId\":\"\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":1}",
+        record,
+    );
+
+    // The escaped form must round-trip through the JSON parser.
+    const state_bytes = try std.fmt.allocPrint(testing.allocator, "{{\"nextId\":2,\"sandboxes\":[{s}]}}", .{record});
+    defer testing.allocator.free(state_bytes);
+    var restored = try state.Store.fromJSON(testing.allocator, state_bytes);
+    defer restored.deinit();
+    const again = (try restored.getJSON(testing.allocator, id)).?;
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(record, again);
+}
+
+test "toJSON/fromJSON round-trips state including the id counter" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id1 = try store.create("one", "t1", 10);
+    defer testing.allocator.free(id1);
+    const id2 = try store.create("two", "t2", 20);
+    defer testing.allocator.free(id2);
+    _ = try store.delete(id1);
+
+    const bytes = try store.toJSON(testing.allocator);
+    defer testing.allocator.free(bytes);
+
+    var restored = try state.Store.fromJSON(testing.allocator, bytes);
+    defer restored.deinit();
+
+    try testing.expectEqual(@as(u64, 3), restored.next_id);
+    try testing.expect((try restored.getJSON(testing.allocator, id1)) == null);
+    const record = (try restored.getJSON(testing.allocator, id2)).?;
+    defer testing.allocator.free(record);
+    try testing.expectEqualStrings(
+        "{\"id\":\"sb-000002\",\"name\":\"two\",\"tenantId\":\"t2\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":20}",
+        record,
+    );
+
+    // The restored store continues the id sequence without reuse.
+    const id3 = try restored.create("three", "", 30);
+    defer testing.allocator.free(id3);
+    try testing.expectEqualStrings("sb-000003", id3);
+}
+
+test "fromJSON tolerates unknown fields and empty state" {
+    var empty = try state.Store.fromJSON(testing.allocator, "{}");
+    defer empty.deinit();
+    try testing.expectEqual(@as(u64, 1), empty.next_id);
+
+    const bytes = "{\"nextId\":9,\"sandboxes\":[{\"id\":\"sb-000004\",\"name\":\"legacy\",\"tenantId\":\"t\",\"status\":\"running\",\"runtime\":\"kata\",\"createdAt\":99,\"extraField\":true}]}";
+    var restored = try state.Store.fromJSON(testing.allocator, bytes);
+    defer restored.deinit();
+    try testing.expectEqual(@as(u64, 9), restored.next_id);
+    const record = (try restored.getJSON(testing.allocator, "sb-000004")).?;
+    defer testing.allocator.free(record);
+    try testing.expectEqualStrings(
+        "{\"id\":\"sb-000004\",\"name\":\"legacy\",\"tenantId\":\"t\",\"status\":\"running\",\"runtime\":\"kata\",\"createdAt\":99}",
+        record,
+    );
+}
+
+test "fromJSON rejects malformed state" {
+    try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, "{not json"));
+}
+
+test "fromJSON raises next_id past every restored id" {
+    // A stale or hand-edited counter must not cause id reuse: the restored
+    // store continues past the highest sequential id it actually holds.
+    const stale = "{\"nextId\":1,\"sandboxes\":[{\"id\":\"sb-000005\",\"name\":\"x\",\"tenantId\":\"\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":1}]}";
+    var restored = try state.Store.fromJSON(testing.allocator, stale);
+    defer restored.deinit();
+    try testing.expectEqual(@as(u64, 6), restored.next_id);
+    const id = try restored.create("next", "", 2);
+    defer testing.allocator.free(id);
+    try testing.expectEqualStrings("sb-000006", id);
+
+    // A larger persisted counter still wins (deleted ids are not reused).
+    const ahead = "{\"nextId\":9,\"sandboxes\":[{\"id\":\"sb-000004\",\"name\":\"y\",\"tenantId\":\"\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":1}]}";
+    var restored2 = try state.Store.fromJSON(testing.allocator, ahead);
+    defer restored2.deinit();
+    try testing.expectEqual(@as(u64, 9), restored2.next_id);
+}
+
+test "getCopy and restore round-trip a record" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("snap", "t", 8);
+    defer testing.allocator.free(id);
+
+    const copy = (try store.getCopy(id)).?;
+    try testing.expect(try store.delete(id));
+    try testing.expect((try store.getJSON(testing.allocator, id)) == null);
+
+    try store.restore(copy);
+    const again = (try store.getJSON(testing.allocator, id)).?;
+    defer testing.allocator.free(again);
+    try testing.expectEqualStrings(
+        "{\"id\":\"sb-000001\",\"name\":\"snap\",\"tenantId\":\"t\",\"status\":\"registered\",\"runtime\":\"gvisor\",\"createdAt\":8}",
+        again,
+    );
+}
+
+test "snapshot sequence is monotonic and stale snapshots are detected" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const id = try store.create("a", "", 1);
+    defer testing.allocator.free(id);
+
+    const snap1 = try store.beginSnapshot(testing.allocator);
+    defer testing.allocator.free(snap1.bytes);
+    try testing.expectEqual(@as(u64, 1), snap1.seq);
+
+    _ = try store.delete(id);
+    const snap2 = try store.beginSnapshot(testing.allocator);
+    defer testing.allocator.free(snap2.bytes);
+    try testing.expectEqual(@as(u64, 2), snap2.seq);
+
+    // Publishing seq 2 first makes the older seq 1 snapshot stale: writing
+    // it would resurrect the record deleted after it was rendered.
+    try testing.expect(!store.staleSnapshot(snap2.seq));
+    store.markPersisted(snap2.seq);
+    try testing.expect(store.staleSnapshot(snap1.seq));
+    try testing.expect(store.staleSnapshot(snap2.seq));
+}
+
+test "listHTML renders the fleet index with workbench links" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("web", "t", 3);
+    defer testing.allocator.free(id);
+
+    const html = try store.listHTML(testing.allocator);
+    defer testing.allocator.free(html);
+    try testing.expect(std.mem.indexOf(u8, html, "<h1>k8e-sandbox core</h1>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<td>web</td>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<a href=\"/w/sb-000001/\">workbench</a>") != null);
+}
+
+test "listHTML escapes html-sensitive characters" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const id = try store.create("<b>&amp;", "", 1);
+    defer testing.allocator.free(id);
+
+    const html = try store.listHTML(testing.allocator);
+    defer testing.allocator.free(html);
+    try testing.expect(std.mem.indexOf(u8, html, "<td>&lt;b&gt;&amp;amp;</td>") != null);
+    try testing.expect(std.mem.indexOf(u8, html, "<b>&amp;</b>") == null);
+}
+
+test "restoring a stale counter continues above the highest restored ID" {
+    const bytes =
+        \\{"nextId":2,"sandboxes":[{"id":"sb-000042","name":"first","status":"registered"},
+        \\{"id":"sb-000002","name":"second","status":"registered"}]}
+    ;
+    var store = try state.Store.fromJSON(testing.allocator, bytes);
+    defer store.deinit();
+
+    const id = try store.create("new", "", 1);
+    defer testing.allocator.free(id);
+    try testing.expectEqualStrings("sb-000043", id);
+}

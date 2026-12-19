@@ -11,7 +11,10 @@ const PKG_CRI_DOCKERD = "github.com/Mirantis/cri-dockerd";
 const PKG_ETCD = "go.etcd.io/etcd";
 
 fn buildRoot(b: *std.Build) []const u8 {
-    return b.build_root.path orelse ".";
+    // Zig 0.17 no longer exposes the build root as a string at configure
+    // time; the build script always runs with cwd = build root in this
+    // repo's flows (make / CI invoke `zig build` from the repository root).
+    return std.process.currentPathAlloc(b.graph.io, b.graph.arena) catch ".";
 }
 
 pub fn build(b: *std.Build) !void {
@@ -313,6 +316,29 @@ pub fn build(b: *std.Build) !void {
     all_step.dependOn(cni_step);
     all_step.dependOn(sandboxd_step);
     try addSandboxCLIBuild(b, all_step, vi);
+
+    // sandboxcore: k8e-sandbox core service skeleton (KIP-35 Phase 0, Zig).
+    // Standalone step — joins `all` when the standalone Worker (Spike A)
+    // wires real lifecycle transitions behind it.
+    const sandboxcore_step = b.step("sandboxcore", "Build k8e-sandbox core service (Zig)");
+    const sandboxcore_targets = [_][]const u8{ "x86_64-linux-musl", "aarch64-linux-musl" };
+    for (sandboxcore_targets) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable;
+        const sandboxcore_target = b.resolveTargetQuery(query);
+        const sandboxcore_mod = b.createModule(.{
+            .root_source_file = b.path("sandboxcore/src/main.zig"),
+            .target = sandboxcore_target,
+            .optimize = .ReleaseSafe,
+        });
+        const sandboxcore_exe = b.addExecutable(.{
+            .name = b.fmt("k8e-sandbox-{s}", .{triple}),
+            .root_module = sandboxcore_mod,
+        });
+        const sandboxcore_install = b.addInstallArtifact(sandboxcore_exe, .{
+            .dest_dir = .{ .override = .{ .custom = "bin" } },
+        });
+        sandboxcore_step.dependOn(&sandboxcore_install.step);
+    }
     // hcsshim is Windows-only; only include on Windows hosts
     if (builtin.os.tag == .windows) {
         all_step.dependOn(hcsshim_step);
@@ -418,14 +444,22 @@ fn addSandboxCLIBuild(b: *std.Build, all_step: *std.Build.Step, v: VersionInfo) 
 
     for (cli_targets) |t| {
         const out_name = b.fmt("k8e-sandbox-cli-{s}-{s}{s}", .{ t.goos, t.goarch, t.ext });
-        const out_path = b.getInstallPath(.bin, out_name);
+        // Honor the configured install prefix (--prefix / DESTDIR, default
+        // <build root>/zig-out), as getInstallPath(.bin, …) did before
+        // Zig 0.17 removed it.
+        const out_path = b.graph.path(.install_prefix, b.fmt("bin/{s}", .{out_name}));
 
         const go_build = b.addSystemCommand(&[_][]const u8{
-            "go",                "build",
-            "-ldflags",          ldflags,
-            "-o",                out_path,
-            "./cmd/sandboxcli/",
+            "go",       "build",
+            "-ldflags", ldflags,
+            "-o",
         });
+        // The output path is resolved at make time from the configured
+        // install prefix; passing it as a Run file argument keeps the
+        // dependency edges. "-o" precedes it, the package path follows.
+        go_build.addFileArg(out_path);
+        go_build.addArg("--");
+        go_build.addArg("./cmd/sandboxcli/");
         go_build.setEnvironmentVariable("GOOS", t.goos);
         go_build.setEnvironmentVariable("GOARCH", t.goarch);
         go_build.setEnvironmentVariable("CGO_ENABLED", "0");

@@ -1,23 +1,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const Io = std.Io;
-
 // This step stays local so loading grpc-lite's build script does not import the
 // optional zig-protobuf build package.
+//
+// Zig 0.17 removed custom build steps (Step.makeFn and friends), so the old
+// RunProtocStep became a thin wrapper over std.Build.Step.Run. When the
+// optional protoc binary package is not declared in build.zig.zon, the step
+// fails at make time with a clear message — the same behavior the old
+// make-time getProtocPath lookup had (error.FailedToConvertProtobuf).
 /// A protoc invocation backed by zig-protobuf's bootstrapped generator.
 pub const RunProtocStep = struct {
-    step: std.Build.Step,
-    source_files: []std.Build.LazyPath,
-    include_directories: []std.Build.LazyPath,
-    destination_directory: std.Build.LazyPath,
-    generator: *std.Build.Step.Compile,
-    generator_bin: std.Build.LazyPath,
-    protoc_override_bin: ?std.Build.LazyPath = null,
-    preserve_unknown_fields: bool = false,
-    verbose: bool = false,
-
-    pub const base_id = .protoc;
+    step: *std.Build.Step,
 
     pub const Options = struct {
         source_files: []const std.Build.LazyPath,
@@ -28,8 +22,6 @@ pub const RunProtocStep = struct {
         preserve_unknown_fields: bool = false,
     };
 
-    pub const StepErr = error{FailedToConvertProtobuf};
-
     pub fn create(
         owner: *std.Build,
         target: std.Build.ResolvedTarget,
@@ -37,83 +29,43 @@ pub const RunProtocStep = struct {
     ) *RunProtocStep {
         const self = owner.allocator.create(RunProtocStep) catch @panic("OOM");
         const generator = options.generator orelse buildGenerator(owner, target);
-        self.* = .{
-            .step = std.Build.Step.init(.{
-                .id = .check_file,
-                .name = "run protoc",
-                .owner = owner,
-                .makeFn = make,
-            }),
-            .source_files = dupeLazyPaths(owner, options.source_files),
-            .include_directories = dupeLazyPaths(owner, options.include_directories),
-            .destination_directory = options.destination_directory.dupe(owner),
-            .generator = generator,
-            .generator_bin = generator.getEmittedBin(),
-            .protoc_override_bin = options.protoc,
-            .preserve_unknown_fields = options.preserve_unknown_fields,
-        };
-        self.step.dependOn(&generator.step);
+
+        const protoc_path: ?std.Build.LazyPath = options.protoc orelse protocDependencyPath(owner);
+
+        if (protoc_path) |protoc| {
+            const run = std.Build.Step.Run.create(owner, "run protoc");
+            // argv[0]: the protoc binary (resolved lazily at make time).
+            run.addFileArg(protoc);
+            run.addPrefixedFileArg("--plugin=protoc-gen-zig=", generator.getEmittedBin());
+            if (options.preserve_unknown_fields) {
+                run.addPrefixedDirectoryArg("--zig_out=preserve_unknown_fields=true:", options.destination_directory);
+            } else {
+                run.addPrefixedDirectoryArg("--zig_out=", options.destination_directory);
+            }
+            for (options.include_directories) |directory| {
+                run.addPrefixedDirectoryArg("-I", directory);
+            }
+            for (options.source_files) |source| {
+                run.addFileArg(source);
+            }
+            run.step.dependOn(&generator.step);
+            // Format the generated sources after protoc finishes.
+            const fmt = owner.addSystemCommand(&.{ owner.graph.zig_exe, "fmt" });
+            fmt.addDirectoryArg(options.destination_directory);
+            fmt.step.dependOn(&run.step);
+            self.* = .{ .step = &run.step };
+        } else {
+            const fail = owner.addFail(
+                "protoc binary package not declared in build.zig.zon; cannot generate protobuf sources",
+            );
+            fail.step.dependOn(&generator.step);
+            self.* = .{ .step = &fail.step };
+        }
         return self;
     }
 
-    pub fn createWithGenerator(
-        owner: *std.Build,
-        generator: *std.Build.Step.Compile,
-        options: Options,
-    ) *RunProtocStep {
-        return create(owner, generator.root_module.resolved_target.?, .{
-            .source_files = options.source_files,
-            .include_directories = options.include_directories,
-            .destination_directory = options.destination_directory,
-            .generator = generator,
-            .protoc = options.protoc,
-            .preserve_unknown_fields = options.preserve_unknown_fields,
-        });
-    }
-
     pub fn setName(self: *RunProtocStep, name: []const u8) void {
-        self.step.name = name;
-    }
-
-    fn make(step: *std.Build.Step, make_options: std.Build.Step.MakeOptions) anyerror!void {
-        const b = step.owner;
-        const self: *RunProtocStep = @fieldParentPtr("step", step);
-        const destination = self.destination_directory.getPath2(b, step);
-
-        var argv: std.ArrayList([]const u8) = .empty;
-        const protoc_path = if (self.protoc_override_bin) |path|
-            path.getPath2(b, step)
-        else
-            try getProtocPath(self.generator.step.owner, step);
-        try argv.append(b.allocator, protoc_path);
-        try argv.append(b.allocator, b.fmt(
-            "--plugin=protoc-gen-zig={s}",
-            .{self.generator_bin.getPath2(b, step)},
-        ));
-        try argv.append(b.allocator, if (self.preserve_unknown_fields)
-            b.fmt("--zig_out=preserve_unknown_fields=true:{s}", .{destination})
-        else
-            b.fmt("--zig_out={s}", .{destination}));
-        if (!pathExists(b.graph.io, destination)) {
-            try Io.Dir.cwd().createDir(b.graph.io, destination, .default_dir);
-        }
-        for (self.include_directories) |directory| {
-            try argv.appendSlice(b.allocator, &.{ "-I", directory.getPath2(b, step) });
-        }
-        for (self.source_files) |source| {
-            try argv.append(b.allocator, source.getPath2(b, step));
-        }
-        if (self.verbose) {
-            std.debug.print("Running protoc:", .{});
-            for (argv.items) |arg| std.debug.print(" {s}", .{arg});
-            std.debug.print("\n", .{});
-        }
-        _ = try step.captureChildProcess(b.allocator, make_options.progress_node, argv.items);
-
-        argv = .empty;
-        try argv.appendSlice(b.allocator, &.{ b.graph.zig_exe, "fmt", destination });
-        step.result_failed_command = null;
-        _ = try step.captureChildProcess(b.allocator, make_options.progress_node, argv.items);
+        self.step.name = self.step.owner.graph.dupeString(name);
     }
 };
 
@@ -136,23 +88,28 @@ fn buildGenerator(
     return generator;
 }
 
-fn getProtocPath(owner: *std.Build, step: *std.Build.Step) ![]const u8 {
-    const dependency = owner.lazyDependency(protocDependencyName(), .{}) orelse
-        return error.FailedToConvertProtobuf;
-    const relative_path = if (builtin.os.tag == .windows) "bin/protoc.exe" else "bin/protoc";
-    const path = dependency.path(relative_path).getPath2(owner, step);
-    if (!pathExists(step.owner.graph.io, path)) return error.FailedToConvertProtobuf;
-    return path;
+/// protocDependencyPath resolves the protoc binary from the optional
+/// per-platform binary package, or null when it is not declared (the
+/// packages are absent from build.zig.zon by default).
+fn protocDependencyPath(owner: *std.Build) ?std.Build.LazyPath {
+    const name = comptime protocDependencyName();
+    for (owner.available_deps) |available| {
+        if (std.mem.eql(u8, available[0], name)) {
+            const dependency = owner.lazyDependency(name, .{}) orelse return null;
+            return dependency.path(if (builtin.os.tag == .windows) "bin/protoc.exe" else "bin/protoc");
+        }
+    }
+    return null;
 }
 
 fn protocDependencyName() []const u8 {
     if (builtin.os.tag == .windows) return "protoc-win64";
-    const os = switch (builtin.os.tag) {
+    const os: []const u8 = switch (builtin.os.tag) {
         .linux => "linux",
         .macos => "osx",
         else => @panic("protoc is unavailable for this host OS"),
     };
-    const arch = switch (builtin.cpu.arch) {
+    const arch: []const u8 = switch (builtin.cpu.arch) {
         .powerpcle, .powerpc64le => "ppcle",
         .x86_64 => "x86_64",
         .x86 => "x86_32",
@@ -161,15 +118,4 @@ fn protocDependencyName() []const u8 {
         else => @panic("protoc is unavailable for this host architecture"),
     };
     return std.fmt.comptimePrint("protoc-{s}-{s}", .{ os, arch });
-}
-
-fn dupeLazyPaths(b: *std.Build, paths: []const std.Build.LazyPath) []std.Build.LazyPath {
-    const copies = b.allocator.alloc(std.Build.LazyPath, paths.len) catch @panic("OOM");
-    for (copies, paths) |*copy, path| copy.* = path.dupe(b);
-    return copies;
-}
-
-fn pathExists(io: Io, path: []const u8) bool {
-    Io.Dir.cwd().access(io, path, .{}) catch return false;
-    return true;
 }

@@ -1,0 +1,46 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const targets = [_][]const u8{
+        "x86_64-linux-musl",
+        "aarch64-linux-musl",
+    };
+
+    const core_step = b.step("sandboxcore", "Build k8e-sandbox core service");
+
+    for (targets) |triple| {
+        const query = std.Target.Query.parse(.{ .arch_os_abi = triple }) catch unreachable;
+        const target = b.resolveTargetQuery(query);
+        const mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        });
+        const exe = b.addExecutable(.{
+            .name = b.fmt("k8e-sandbox-{s}", .{triple}),
+            .root_module = mod,
+        });
+        const install = b.addInstallArtifact(exe, .{
+            .dest_dir = .{ .override = .{ .custom = "../../bin" } },
+        });
+        core_step.dependOn(&install.step);
+    }
+
+    b.default_step = core_step;
+
+    // Tests (native target only)
+    const test_step = b.step("test", "Run unit tests");
+    const native = b.standardTargetOptions(.{});
+
+    const state_mod = b.createModule(.{ .root_source_file = b.path("src/state_test.zig"), .target = native });
+    const state_tests = b.addTest(.{ .root_module = state_mod });
+    test_step.dependOn(&b.addRunArtifact(state_tests).step);
+
+    const api_mod = b.createModule(.{ .root_source_file = b.path("src/api_test.zig"), .target = native });
+    const api_tests = b.addTest(.{ .root_module = api_mod });
+    test_step.dependOn(&b.addRunArtifact(api_tests).step);
+
+    const httpio_mod = b.createModule(.{ .root_source_file = b.path("src/httpio_test.zig"), .target = native });
+    const httpio_tests = b.addTest(.{ .root_module = httpio_mod });
+    test_step.dependOn(&b.addRunArtifact(httpio_tests).step);
+}

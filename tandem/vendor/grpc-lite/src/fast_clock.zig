@@ -2,10 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const options = @import("grpc_lite_options");
 
-const c = @cImport({
-    @cInclude("cpucycles.h");
-    @cInclude("stdio.h");
-});
+const c = @import("cpucycles_c");
 
 const Backend = enum(u8) {
     uninitialized,

@@ -19,6 +19,18 @@ const version = @import("version.zig");
 const Runtime = @import("runtime.zig").Runtime;
 const tls_record = if (build_options.tls) @import("tls_record.zig") else @import("tls_disabled.zig");
 
+/// Comptime string repetition (the `**` operator was removed in Zig 0.17).
+/// Returns a pointer to a comptime-known array so call sites can use
+/// `.ptr`/`.len` and pass the value where `[]const u8` is expected.
+fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const out = comptime blk: {
+        var tmp: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(tmp[i * s.len ..][0..s.len], s);
+        break :blk tmp;
+    };
+    return &out;
+}
+
 // Bounds socket-write aggregation only; HTTP/2 frame boundaries remain unchanged.
 const socket_write_batch_target = 64 * 1024;
 const request_header_stack_capacity = 10;
@@ -262,7 +274,7 @@ pub const Channel = struct {
             if (impl.tls_config) |config| config.destroy();
         };
 
-        const host = try impl.allocator.dupeZ(u8, parsed.host);
+        const host = try impl.allocator.dupeSentinel(u8, parsed.host, 0);
         errdefer impl.allocator.free(host);
         const authority = try impl.allocator.dupe(u8, target);
         errdefer impl.allocator.free(authority);
@@ -4609,14 +4621,14 @@ test "initial grpc-status requires trailers-only END_STREAM" {
 
     client_stream.resetHeaderBlock(.response);
     try client_stream.block_metadata.append("x-invalid", "present");
-    client_stream.block_grpc_status = @intFromEnum(status.Code.ok);
+    client_stream.block_grpc_status = @backingInt(status.Code.ok);
     try std.testing.expect(!try finishClientHeaderBlock(client_stream, false));
     try std.testing.expectEqual(@as(usize, 0), client_stream.initial_metadata.items().len);
     try std.testing.expectEqual(@as(usize, 0), client_stream.trailing_metadata.items().len);
 
     client_stream.resetHeaderBlock(.response);
     try client_stream.block_metadata.append("x-trailers-only", "present");
-    client_stream.block_grpc_status = @intFromEnum(status.Code.ok);
+    client_stream.block_grpc_status = @backingInt(status.Code.ok);
     try std.testing.expect(try finishClientHeaderBlock(client_stream, true));
     try std.testing.expectEqualStrings(
         "present",
@@ -5255,7 +5267,7 @@ test "unary response header quota crossing records allocation-free local outcome
     try operation.block_metadata.append("x-before", "discarded");
     var native_frame: c.nghttp2_frame = undefined;
     native_frame.hd.stream_id = operation.stream_id;
-    const encoded_unicode_message = "%E2%98%83" ** 4;
+    const encoded_unicode_message = repeat("%E2%98%83", 4);
     try std.testing.expectEqual(
         @as(c_int, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE),
         onHeader(
@@ -5405,7 +5417,7 @@ test "streaming response header quota terminalizes once and closes sends" {
     client_stream.resetHeaderBlock(.response);
     var native_frame: c.nghttp2_frame = undefined;
     native_frame.hd.stream_id = client_stream.stream_id;
-    const large_value = "x" ** 33;
+    const large_value = repeat("x", 33);
     try std.testing.expectEqual(
         @as(c_int, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE),
         onHeader(
@@ -5572,7 +5584,7 @@ test "pending streaming cancellation wins over response header quota" {
 
     var native_frame: c.nghttp2_frame = undefined;
     native_frame.hd.stream_id = client_stream.stream_id;
-    const large_value = "x" ** 33;
+    const large_value = repeat("x", 33);
     try std.testing.expectEqual(
         @as(c_int, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE),
         onHeader(
@@ -5717,8 +5729,8 @@ test "raw nghttp2 peer covers response header boundaries isolation and HPACK reu
     try std.testing.expectEqual(@as(usize, 0), peer_state.closes);
 
     // These trailers-only responses total exactly 300 and 301 charged bytes.
-    const exact_boundary_value = "b" ** 112;
-    const over_boundary_value = "b" ** 113;
+    const exact_boundary_value = repeat("b", 112);
+    const over_boundary_value = repeat("b", 113);
     const exact_headers = [_]c.nghttp2_nv{
         nativeHeader(":status", "200"),
         nativeHeader("content-type", "application/grpc"),
@@ -5777,7 +5789,7 @@ test "raw nghttp2 peer covers response header boundaries isolation and HPACK reu
 
     // The preceding fields total 266 bytes. The large field is completed in a
     // CONTINUATION callback and crosses the configured 300-byte limit there.
-    const large_value = "x" ** (20 * 1024);
+    const large_value = repeat("x", 20 * 1024);
     const rejected_headers = [_]c.nghttp2_nv{
         nativeHeader(":status", "200"),
         nativeHeader("content-type", "application/grpc"),
@@ -5893,7 +5905,7 @@ test "client session advertises the default and reconnect response header list s
     operation.resetHeaderBlock(.response);
     var native_frame: c.nghttp2_frame = undefined;
     native_frame.hd.stream_id = operation.stream_id;
-    const oversized_value = "x" ** 91;
+    const oversized_value = repeat("x", 91);
     try std.testing.expectEqual(
         @as(c_int, c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE),
         onHeader(
@@ -5975,12 +5987,12 @@ test "response headers with grpc-status are trailers-only metadata" {
 
     operation.resetHeaderBlock(.response);
     try operation.block_metadata.append("x-trailers-only", "present");
-    operation.block_grpc_status = @intFromEnum(status.Code.not_found);
+    operation.block_grpc_status = @backingInt(status.Code.not_found);
     try std.testing.expect(try operation.finishHeaderBlock(true));
 
     try std.testing.expectEqual(@as(usize, 0), operation.initial_metadata.items().len);
     try std.testing.expectEqualStrings("present", operation.trailing_metadata.getFirst("x-trailers-only").?);
-    try std.testing.expectEqual(@as(?u32, @intFromEnum(status.Code.not_found)), operation.grpc_status);
+    try std.testing.expectEqual(@as(?u32, @backingInt(status.Code.not_found)), operation.grpc_status);
 }
 
 test "channel connection refusal cleans up startup resources" {
@@ -6183,7 +6195,7 @@ test "malformed response metadata fails one call and preserves the channel" {
 test "oversized response metadata is block atomic and preserves channel reuse" {
     const server = @import("server.zig");
     const service = @import("service.zig");
-    const large_value = "x" ** 2048;
+    const large_value = repeat("x", 2048);
 
     const Handler = struct {
         calls: std.atomic.Value(usize) = .init(0),
@@ -7968,79 +7980,88 @@ test "TLS channel replaces a server-idle connection for a later RPC" {
     };
     var diagnostics: Diagnostics = .{ .started_ns = nowNs() };
     // Registered before transport teardown so callbacks cannot outlive the capture.
-    errdefer |err| diagnostics.dump(err);
-    const logger: event_logger.Logger = .{ .context = &diagnostics, .callback = Diagnostics.log };
-    logger.write(.debug, "test: initializing server", .{});
+    // Zig 0.17 removed errdefer error capture; run the scenario in a
+    // helper so a failure can still dump the event log with its error.
+    const scenario = struct {
+        fn run(d: *Diagnostics) !void {
+            const logger: event_logger.Logger = .{ .context = d, .callback = Diagnostics.log };
+            logger.write(.debug, "test: initializing server", .{});
 
-    const Handler = struct {
-        fn handle(
-            _: *@This(),
-            allocator: std.mem.Allocator,
-            _: *service.ServerContext,
-            request: []const u8,
-        ) !service.UnaryResponse {
-            return service.UnaryResponse.ok(allocator, request);
+            const Handler = struct {
+                fn handle(
+                    _: *@This(),
+                    allocator: std.mem.Allocator,
+                    _: *service.ServerContext,
+                    request: []const u8,
+                ) !service.UnaryResponse {
+                    return service.UnaryResponse.ok(allocator, request);
+                }
+            };
+
+            var handler = Handler{};
+            var test_server = try server.Server.init(std.testing.allocator, .{
+                .logger = logger,
+                .connection_idle_timeout_ns = std.time.ns_per_s,
+                .write_high_watermark_bytes = 16,
+                .write_low_watermark_bytes = 8,
+                .tls = .{
+                    .certificate_chain_pem = certificate,
+                    .private_key_pem = private_key,
+                },
+            });
+            defer test_server.deinit();
+            try test_server.registerUnary(
+                "/test.Tls/Unary",
+                service.UnaryHandler.bind(Handler, &handler, Handler.handle),
+            );
+            try test_server.start();
+
+            var runtime = try Runtime.init();
+            defer runtime.deinit();
+            var target_buffer: [32]u8 = undefined;
+            const target = try std.fmt.bufPrint(&target_buffer, "localhost:{d}", .{try test_server.port()});
+            logger.write(.debug, "test: initializing channel", .{});
+            var channel = try Channel.init(std.testing.allocator, target, .{
+                .runtime = &runtime,
+                .logger = logger,
+                .tls = .{ .ca_certificates_pem = certificate },
+            });
+            defer channel.deinit();
+
+            const first_generation = channel.impl.connection_generation.load(.monotonic);
+            logger.write(.debug, "test: first RPC start generation={d}", .{first_generation});
+            var first = try channel.callUnary(std.testing.allocator, "/test.Tls/Unary", "first", .{});
+            defer first.deinit();
+            logger.write(.debug, "test: first RPC status={s} message={s} generation={d}", .{
+                @tagName(first.status.code), first.status.message, channel.impl.connection_generation.load(.monotonic),
+            });
+            try std.testing.expect(first.status.isOk());
+            // A fixed sleep can span several idle replacements and race the next close.
+            // Generation advances before the TLS handshake, so also wait for admission.
+            const replacement_deadline = nowNs() +| 5 * std.time.ns_per_s;
+            while (true) {
+                channel.impl.mutex.lockUncancelable(syncIo());
+                const replacement_ready = channel.impl.connection_generation.load(.monotonic) > first_generation and
+                    channel.impl.accepting_streams;
+                channel.impl.mutex.unlock(syncIo());
+                if (replacement_ready) break;
+                try std.testing.expect(nowNs() < replacement_deadline);
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            logger.write(.debug, "test: second RPC start generation={d}", .{channel.impl.connection_generation.load(.monotonic)});
+            var second = try channel.callUnary(std.testing.allocator, "/test.Tls/Unary", "second", .{});
+            defer second.deinit();
+            logger.write(.debug, "test: second RPC status={s} message={s} payload_len={d} generation={d}", .{
+                @tagName(second.status.code), second.status.message, second.payload.len, channel.impl.connection_generation.load(.monotonic),
+            });
+            try std.testing.expect(second.status.isOk());
+            try std.testing.expectEqualStrings("second", second.payload);
         }
     };
-
-    var handler = Handler{};
-    var test_server = try server.Server.init(std.testing.allocator, .{
-        .logger = logger,
-        .connection_idle_timeout_ns = std.time.ns_per_s,
-        .write_high_watermark_bytes = 16,
-        .write_low_watermark_bytes = 8,
-        .tls = .{
-            .certificate_chain_pem = certificate,
-            .private_key_pem = private_key,
-        },
-    });
-    defer test_server.deinit();
-    try test_server.registerUnary(
-        "/test.Tls/Unary",
-        service.UnaryHandler.bind(Handler, &handler, Handler.handle),
-    );
-    try test_server.start();
-
-    var runtime = try Runtime.init();
-    defer runtime.deinit();
-    var target_buffer: [32]u8 = undefined;
-    const target = try std.fmt.bufPrint(&target_buffer, "localhost:{d}", .{try test_server.port()});
-    logger.write(.debug, "test: initializing channel", .{});
-    var channel = try Channel.init(std.testing.allocator, target, .{
-        .runtime = &runtime,
-        .logger = logger,
-        .tls = .{ .ca_certificates_pem = certificate },
-    });
-    defer channel.deinit();
-
-    const first_generation = channel.impl.connection_generation.load(.monotonic);
-    logger.write(.debug, "test: first RPC start generation={d}", .{first_generation});
-    var first = try channel.callUnary(std.testing.allocator, "/test.Tls/Unary", "first", .{});
-    defer first.deinit();
-    logger.write(.debug, "test: first RPC status={s} message={s} generation={d}", .{
-        @tagName(first.status.code), first.status.message, channel.impl.connection_generation.load(.monotonic),
-    });
-    try std.testing.expect(first.status.isOk());
-    // A fixed sleep can span several idle replacements and race the next close.
-    // Generation advances before the TLS handshake, so also wait for admission.
-    const replacement_deadline = nowNs() +| 5 * std.time.ns_per_s;
-    while (true) {
-        channel.impl.mutex.lockUncancelable(syncIo());
-        const replacement_ready = channel.impl.connection_generation.load(.monotonic) > first_generation and
-            channel.impl.accepting_streams;
-        channel.impl.mutex.unlock(syncIo());
-        if (replacement_ready) break;
-        try std.testing.expect(nowNs() < replacement_deadline);
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    logger.write(.debug, "test: second RPC start generation={d}", .{channel.impl.connection_generation.load(.monotonic)});
-    var second = try channel.callUnary(std.testing.allocator, "/test.Tls/Unary", "second", .{});
-    defer second.deinit();
-    logger.write(.debug, "test: second RPC status={s} message={s} payload_len={d} generation={d}", .{
-        @tagName(second.status.code), second.status.message, second.payload.len, channel.impl.connection_generation.load(.monotonic),
-    });
-    try std.testing.expect(second.status.isOk());
-    try std.testing.expectEqualStrings("second", second.payload);
+    scenario.run(&diagnostics) catch |err| {
+        diagnostics.dump(err);
+        return err;
+    };
 }
 
 test "TLS channel initialization times out against a silent peer" {
