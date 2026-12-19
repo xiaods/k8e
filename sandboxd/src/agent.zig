@@ -19,7 +19,7 @@ const std = @import("std");
 
 const loopx_bin = "/usr/local/bin/loopx";
 const pi_bin = "/usr/local/bin/pi"; // node:24 image npm prefix is /usr/local
-const pi_session_log = "/workspace/.pi-session.log";
+const pi_session_log = "/var/log/sandboxd/pi-session.log";
 const workbench_port: u16 = 8796;
 
 /// Write end of the pi session's stdin pipe. Never written; closed only by

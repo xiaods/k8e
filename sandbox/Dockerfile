@@ -82,7 +82,11 @@ ENV PATH="/workspace/.venv/bin:$PATH" \
 # Isolation is still enforced by the RuntimeClass boundary; this removes
 # the in-container root default. /workspace is chowned so the PVC mount at
 # runtime is writable by the sandbox user.
-RUN mkdir -p /workspace \
+# pi-session log lives in /var/log/sandboxd — daemon-owned, outside the
+# /workspace user namespace so a retained workspace can never shadow or
+# be overwritten by agent boot output.
+RUN mkdir -p /var/log/sandboxd \
+    && chown node:node /var/log/sandboxd \
     && chown -R node:node /workspace /home/node
 WORKDIR /workspace
 

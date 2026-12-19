@@ -21,7 +21,8 @@
 set -euo pipefail
 
 TAG="${1:-k8e-sandbox:spike-b}"
-CONTAINER="spike-b-verify"
+# Per-run container name: overlapping invocations must not share a container.
+CONTAINER="spike-b-verify-$$"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 pass() { echo "ok: $*"; }
@@ -34,7 +35,7 @@ echo "== building $TAG (context: repo root)"
 IMG_ID=$(docker build -q -f sandbox/Dockerfile -t "$TAG" .) || fail "image build failed"
 
 echo "== image size budget"
-docker images --format "{{.Repository}}:{{.Tag}} {{.Size}}" "$TAG"
+docker image inspect "$IMG_ID" --format "{{.RepoTags}} {{.Size}} bytes"
 
 docker rm -f "$CONTAINER" > /dev/null 2>&1 || true
 # No --network host: sandboxd's :2024 API has no auth, keep it container-local.
