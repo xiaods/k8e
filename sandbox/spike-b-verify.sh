@@ -29,7 +29,9 @@ pass() { echo "ok: $*"; }
 command -v docker >/dev/null || fail "docker not available"
 
 echo "== building $TAG (context: repo root)"
-docker build -f sandbox/Dockerfile -t "$TAG" . > /dev/null
+# -q prints the built image's ID; run that exact image so a concurrent
+# build reassigning the tag between build and run cannot swap images.
+IMG_ID=$(docker build -q -f sandbox/Dockerfile -t "$TAG" .) || fail "image build failed"
 
 echo "== image size budget"
 docker images --format "{{.Repository}}:{{.Tag}} {{.Size}}" "$TAG"
@@ -37,7 +39,7 @@ docker images --format "{{.Repository}}:{{.Tag}} {{.Size}}" "$TAG"
 docker rm -f "$CONTAINER" > /dev/null 2>&1 || true
 # No --network host: sandboxd's :2024 API has no auth, keep it container-local.
 # All checks run inside the container via docker exec.
-docker run -d --name "$CONTAINER" "$TAG" > /dev/null
+docker run -d --name "$CONTAINER" "$IMG_ID" > /dev/null
 trap 'docker rm -f "$CONTAINER" > /dev/null 2>&1 || true' EXIT
 sleep 8
 

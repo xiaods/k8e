@@ -244,8 +244,12 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   liveness, scripted rpc round-trip). Deferred: the workbench's in-image
   bake (installs separately from the PyPI package — D3 provisioning facts)
   and the conversation round-trip through it (open question 4). Image
-  size: ~1.4GB — see Consequences. Runs as the non-root `sandbox` user
-  (uid 1000).
+  size: ~1.4GB — see Consequences. Runs as the non-root `node` user
+  (uid 1000; the `sandbox` user was replaced by the base image's built-in
+  one). Transition note: workspace PVCs written by the root-era image
+  keep root ownership; until the warm-pool resume path migrates or
+  re-provisions such claims (Phase 1), a resumed root-era workspace may
+  hold files the non-root daemon cannot overwrite or delete.
 - Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
   API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
   front door land with the standalone MVP.
