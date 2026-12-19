@@ -58,7 +58,10 @@ probe '
     aarch64) GV_ARCH=aarch64 ;;
     *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
   esac
-  apk add --no-cache containerd containerd-ctr curl zstd iproute2 iptables > /dev/null
+  apk add --no-cache containerd containerd-ctr curl zstd iproute2 iptables coreutils > /dev/null
+  # coreutils GNU date is required for %N (nanoseconds): busybox date
+  # lacks it, which would make the restore-latency measurement bogus.
+  date +%s%N | grep -qE '^[0-9]{19}$' || { echo "date lacks nanosecond precision" >&2; exit 1; }
   curl -fsSL "https://github.com/gvisor/gvisor/releases/download/'"$GV_VERSION"'/gvisor-$GV_ARCH.tar.zstd" -o /tmp/gvisor.tar.zstd
   cd /tmp && zstd -d -f gvisor.tar.zstd && tar -xf gvisor.tar
   mv runsc containerd-shim-runsc-v1 /usr/local/bin/
@@ -180,6 +183,13 @@ probe '
     sleep 0.05
   done
   end=$(date +%s%N)
+  end=$(date +%s%N)
+  # Only report milliseconds from genuinely nanosecond-precision
+  # timestamps (19 digits); a truncated date would print a fake 0 ms.
+  if ! echo "$start$end" | grep -qE '^[0-9]{38}$'; then
+    echo "RESULT: timestamp precision insufficient (start=[$start] end=[$end]); latency not measured" >&2
+    exit 1
+  fi
   echo "RESULT: running baseline -> next observed heartbeat = $(( (end - start) / 1000000 )) ms (ticks $saved -> $now)"
   [ "$now" -gt "$saved" ] || { echo "heartbeat FAILED: no post-restore tick" >&2; exit 1; }
 '
