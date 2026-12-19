@@ -281,8 +281,9 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   to the cluster path and validating both against the same test suite.
 - **Identity**: k8e-sandbox is now a product; the k8e distribution is a
   backend option. Docs, landing surface, and naming follow.
-- **Image size**: the sandbox image with the baked agent stack is 1.37GB
-  (python:3.11-slim base + node_modules for pi/tsx/typescript + loopx +
-  skills). Warm-pool cold-start and the roadmap's TTFI/density targets
-  must budget for this; trimming (pruning pi's npm dependency tree,
-  sharing layers with the image streaming pillar) is Phase 1 work.
+- **Image size**: the sandbox image with the baked agent stack is ~1.4GB
+  (node:24-bookworm-slim base, python3.11 from Debian sources, node_modules
+  for pi/tsx/typescript + loopx + skills). Warm-pool cold-start and the
+  roadmap's TTFI/density targets must budget for this; trimming (pruning
+  pi's npm dependency tree, sharing layers with the image streaming pillar)
+  is Phase 1 work.

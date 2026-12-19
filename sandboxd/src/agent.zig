@@ -18,7 +18,7 @@
 const std = @import("std");
 
 const loopx_bin = "/usr/local/bin/loopx";
-const pi_bin = "/usr/bin/pi"; // NodeSource npm prefix is /usr, not /usr/local
+const pi_bin = "/usr/local/bin/pi"; // node:24 image npm prefix is /usr/local
 const pi_session_log = "/workspace/.pi-session.log";
 const workbench_port: u16 = 8796;
 

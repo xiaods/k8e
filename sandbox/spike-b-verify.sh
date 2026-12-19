@@ -50,7 +50,7 @@ echo "== embedded agent stack"
 node_v=$(docker exec "$CONTAINER" node --version) || fail "node missing"
 node_v="${node_v#v}"
 node_ok=$(docker exec "$CONTAINER" node -e "const [maj,min]=process.argv[1].split('.').map(Number); process.stdout.write(maj>24||(maj===24&&min>=21)?'yes':'no')" "$node_v")
-[ "$node_ok" = "yes" ] || fail "node $node_v < loopx floor 24.21.0"
+[[ "$node_ok" == "yes" ]] || fail "node $node_v < loopx floor 24.21.0"
 pass "node $node_v >= 24.21.0"
 
 docker exec "$CONTAINER" pi --version > /dev/null || fail "pi missing"
