@@ -254,9 +254,12 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
     discovered.
   - the containerd-shim path (`ctr run --runtime io.containerd.runsc.v1`)
     is flaky inside the nested probe environment (docker-in-docker
-    cgroup/stdio quirks); validate it on a real Linux host via
-    `hack/e2e` before wiring the Worker. `runsc do` is reliable and was
-    the end-to-end proof.
+    cgroup/stdio quirks); validate it on a real Linux host before wiring
+    the Worker. `runsc do` is reliable and was the end-to-end proof.
+    Note: the existing `hack/e2e` L2 suite exercises kubelet → containerd
+    → runc, NOT `io.containerd.runsc.v1` — a passing L2 run does not
+    validate the host shim path. A dedicated host-side shim check (or a
+    runsc-runtime E2E suite) is prerequisite work for the Worker gate.
 - Spike B — **delivered 2026-12-18** (image + supervision): sandbox image
   with pi + loopx baked (Node pinned to 24.x with a ≥ 24.21.0 floor check,
   build-time `loopx workflow-skills --install` into pi's skill dir),

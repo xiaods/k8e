@@ -34,13 +34,30 @@ IMG="${IMG:-alpine:latest}"
 
 command -v docker >/dev/null || { echo "docker not available" >&2; exit 1; }
 
-docker rm -f "$PROBE" > /dev/null 2>&1 || true
-docker run -d --name "$PROBE" --privileged --network host \
-  -v spikea-containerd:/var/lib/containerd \
-  "$IMG" sleep 3600 > /dev/null
-trap 'docker rm -f "$PROBE" > /dev/null 2>&1 || true' EXIT
+# Refuse to touch a container this probe did not create.
+if docker container inspect "$PROBE" > /dev/null 2>&1; then
+  echo "container '$PROBE' already exists; choose another PROBE name" >&2
+  exit 1
+fi
 
-probe() { docker exec "$PROBE" sh -c "$1"; }
+# Dedicated volume (derived from PROBE) and a dedicated bridge network:
+# two overlapping runs get separate containerd stores (bbolt takes an
+# exclusive lock on meta.db), and runsc's host-side networking changes
+# (ip_forward etc.) stay inside the probe's own namespace instead of the
+# Docker host's.
+VOL="$PROBE-containerd"
+NET="$PROBE-net"
+docker volume create "$VOL" > /dev/null
+docker network create "$NET" > /dev/null 2>&1 || true
+
+docker run -d --name "$PROBE" --privileged --network "$NET" \
+  -v "$VOL":/var/lib/containerd \
+  "$IMG" sleep 3600 > /dev/null
+trap 'docker rm -f "$PROBE" > /dev/null 2>&1 || true; docker network rm "$NET" > /dev/null 2>&1 || true' EXIT
+
+# probe() runs its argument with errexit so a failed pull/ctr does not
+# let the following commands report a false PASSED.
+probe() { docker exec "$PROBE" sh -ec "$1"; }
 
 echo "== installing containerd + gVisor (arch detected inside the VM)"
 probe '
