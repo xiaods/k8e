@@ -232,10 +232,34 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 ### Phase 0 (2026 Q4 – 2027 Q1) — decision + spikes
 
 - This KIP + roadmap refresh (this change)
-- Spike A: standalone Worker — launch a gVisor sandbox via containerd
-  (`runsc`) with no Kubernetes, drive it through the existing
-  SessionExecutor seam; settle runsc delivery (bundle vs download) and
-  host prerequisites
+- Spike A — **delivered 2026-12-18** (probe level,
+  `sandbox/spike-a-standalone-probe.sh`): gVisor sandboxes run standalone
+  (no Kubernetes) via containerd + runsc. Findings:
+  - **runsc delivery = download, not bundle**: the GitHub release tarball
+    (`gvisor-<arch>.tar.zstd`, ~180MB per arch) carries runsc +
+    `containerd-shim-runsc-v1` + `gvisor-bin/`; install = extract to
+    /usr/local/bin. Airgap = download once, stage locally.
+  - **host prerequisites**: arch-matched build (x86_64 binaries on ARM
+    hosts under Rosetta die on `pidfd_open` — ENOSYS); cgroup v2
+    delegation with no internal processes in the sandbox host cgroup
+    (automatic on systemd hosts; nested containers need the
+    park-processes dance the probe encodes); iproute2 + iptables on the
+    host for runsc networking; containerd state on a non-overlay backing
+    (nested-container quirk only).
+  - **seam correction**: this KIP previously said "drive it through the
+    existing SessionExecutor seam" — no such type exists in the tree; the
+    cluster seam is the sandboxmatrix orchestrator (client-go → Pods).
+    The standalone Worker seam (what the core service calls instead of
+    the orchestrator) is defined with the Worker implementation, not
+    discovered.
+  - the containerd-shim path (`ctr run --runtime io.containerd.runsc.v1`)
+    is flaky inside the nested probe environment (docker-in-docker
+    cgroup/stdio quirks); validate it on a real Linux host before wiring
+    the Worker. `runsc do` is reliable and was the end-to-end proof.
+    Note: the existing `hack/e2e` L2 suite exercises kubelet → containerd
+    → runc, NOT `io.containerd.runsc.v1` — a passing L2 run does not
+    validate the host shim path. A dedicated host-side shim check (or a
+    runsc-runtime E2E suite) is prerequisite work for the Worker gate.
 - Spike B — **delivered 2026-12-18** (image + supervision): sandbox image
   with pi + loopx baked (Node pinned to 24.x with a ≥ 24.21.0 floor check,
   build-time `loopx workflow-skills --install` into pi's skill dir),
@@ -282,8 +306,11 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - **Adoption**: no Kubernetes required to run a sandbox — the k8s cluster
   becomes a scale-out choice, not an entry fee.
 - **Risk**: the standalone Worker is a new execution path (containerd +
-  runsc directly); mitigated by keeping the SessionExecutor seam identical
-  to the cluster path and validating both against the same test suite.
+  runsc directly); mitigated by keeping the seam identical to the cluster
+  path and validating both against the same test suite. Spike A recorded
+  the host prerequisites (see the phased plan) and confirmed gVisor runs
+  standalone on a Linux VM; the shim-path validation on a real Linux host
+  is the first Worker-implementation task.
 - **Identity**: k8e-sandbox is now a product; the k8e distribution is a
   backend option. Docs, landing surface, and naming follow.
 - **Image size**: the sandbox image with the baked agent stack is ~1.4GB
