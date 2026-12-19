@@ -60,7 +60,25 @@ sandboxd — flags/env arrive with the packaging work).
 | GET | `/v1/sandboxes` | List: `{"sandboxes":[...]}` |
 | GET | `/v1/sandboxes/{id}` | One record |
 | DELETE | `/v1/sandboxes/{id}` | Remove a record |
+| POST | `/v1/workers` | Register a Worker: `{"capacity":N}` → 201 |
+| GET | `/v1/workers` | List Workers with live utilization (`running`) |
+| GET | `/v1/workers/{id}` | One Worker |
+| DELETE | `/v1/workers/{id}` | Remove a Worker — 409 while Actors are assigned |
+| POST | `/v1/actors` | Schedule an Actor: `{"name":"...","tenantId":"..."}` → 201 (503 when every Worker is full) |
+| GET | `/v1/actors` | List: `{"actors":[...]}` |
+| GET | `/v1/actors/{id}` | One Actor |
+| POST | `/v1/actors/{id}/sleep` | running → sleeping: releases the Worker slot, records the checkpoint path (509/409 semantics: 409 when not running) |
+| POST | `/v1/actors/{id}/wake` | sleeping → running: re-schedules onto any Worker with room (503 when none) |
+| DELETE | `/v1/actors/{id}` | Remove an Actor |
 | ANY | `/w/{id}/...` | Workbench proxy seam — 501 until Spike B |
+
+The Actor/Worker surface is the roadmap pillar 1 minimal prototype: the
+core service holds Actor state (running/sleeping + checkpoint ref) and
+schedules onto logical Workers with finite capacity. Sleeping Actors
+release their Worker slot and resume on ANY Worker with room — the
+assignment is not sticky. Producing the checkpoint file is the real
+Worker's job (runsc checkpoint, Spike C); the prototype records the
+canonical path.
 
 ## Conventions
 

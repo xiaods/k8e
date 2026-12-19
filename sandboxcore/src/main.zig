@@ -42,7 +42,12 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     if (info != .int) @compileError("syscallErrno: expected int, got " ++ @typeName(T));
     const signed: isize = if (info.int.signedness == .signed) rc else @bitCast(rc);
     if (signed >= 0) return null;
-    return @fromBackingInt(@intCast(-signed));
+    // @enumFromInt (not the 0.17-only @fromBackingInt): this file must
+    // compile with the CI toolchain (0.16.0) as well. The backing int is
+    // spelled out because @intCast cannot infer it through @enumFromInt.
+    const Errno = std.posix.E;
+    const Backing = @typeInfo(Errno).@"enum".tag_type;
+    return @fromBackingInt(@intCast(@as(Backing, @intCast(-signed))));
 }
 
 pub fn main() !void {

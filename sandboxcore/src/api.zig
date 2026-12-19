@@ -15,7 +15,22 @@
 //!   GET    /v1/sandboxes        list sandboxes
 //!   GET    /v1/sandboxes/{id}   one sandbox
 //!   DELETE /v1/sandboxes/{id}   remove a sandbox
+//!   POST   /v1/workers          register a Worker {"capacity":N}
+//!   GET    /v1/workers          list Workers (with live utilization)
+//!   GET    /v1/workers/{id}     one Worker
+//!   DELETE /v1/workers/{id}     remove a Worker (409 while Actors assigned)
+//!   POST   /v1/actors           schedule an Actor {"name","tenantId"}
+//!   GET    /v1/actors           list Actors
+//!   GET    /v1/actors/{id}      one Actor
+//!   POST   /v1/actors/{id}/sleep  running -> sleeping (checkpoint recorded)
+//!   POST   /v1/actors/{id}/wake   sleeping -> running (any Worker with room)
+//!   DELETE /v1/actors/{id}      remove an Actor
 //!   ANY    /w/{id}/...          workbench proxy seam — 501 until Spike B
+//!
+//! Actor/Worker mutations set rollback = .none: on a persist failure the
+//! client still gets a 500, and the in-memory state converges with the
+//! next successful full-snapshot write. Strict per-record undo (like the
+//! sandbox routes) is Phase 1 polish.
 //!
 //! Route bodies are allocated with `allocator` and must be freed by the
 //! caller (Response.owned marks the static ones that must not be freed).
@@ -154,6 +169,69 @@ pub fn route(
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
+    if (std.mem.eql(u8, path, "/v1/workers")) {
+        if (std.mem.eql(u8, method, "POST")) return createWorker(allocator, store, body, now_secs);
+        if (std.mem.eql(u8, method, "GET")) {
+            const list = store.listWorkersJSON(allocator) catch return oom();
+            return json("200 OK", list);
+        }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.startsWith(u8, path, "/v1/workers/")) {
+        const id = path["/v1/workers/".len..];
+        if (id.len == 0 or std.mem.indexOfScalar(u8, id, '/') != null) return notFound(allocator);
+        if (std.mem.eql(u8, method, "GET")) {
+            if (store.getWorkerJSON(allocator, id) catch return oom()) |record| return json("200 OK", record);
+            return notFound(allocator);
+        }
+        if (std.mem.eql(u8, method, "DELETE")) {
+            const deleted = store.deleteWorker(id) catch |err| switch (err) {
+                error.WorkerHasActors => return errorResponse(allocator, "409 Conflict", "worker has running actors; sleep or delete them first"),
+            };
+            if (!deleted) return notFound(allocator);
+            const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{id}) catch return oom();
+            var resp = json("200 OK", msg);
+            resp.mutated = true;
+            return resp;
+        }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.eql(u8, path, "/v1/actors")) {
+        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, body, now_secs);
+        if (std.mem.eql(u8, method, "GET")) {
+            const list = store.listActorsJSON(allocator) catch return oom();
+            return json("200 OK", list);
+        }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.startsWith(u8, path, "/v1/actors/")) {
+        const sub = path["/v1/actors/".len..];
+        if (sub.len == 0) return notFound(allocator);
+        if (std.mem.endsWith(u8, sub, "/sleep") and std.mem.eql(u8, method, "POST")) {
+            return sleepActor(allocator, store, sub[0 .. sub.len - "/sleep".len], now_secs);
+        }
+        if (std.mem.endsWith(u8, sub, "/wake") and std.mem.eql(u8, method, "POST")) {
+            return wakeActor(allocator, store, sub[0 .. sub.len - "/wake".len], now_secs);
+        }
+        if (std.mem.indexOfScalar(u8, sub, '/') != null) return notFound(allocator);
+        if (std.mem.eql(u8, method, "GET")) {
+            if (store.getActorJSON(allocator, sub) catch return oom()) |record| return json("200 OK", record);
+            return notFound(allocator);
+        }
+        if (std.mem.eql(u8, method, "DELETE")) {
+            const deleted = store.deleteActor(sub) catch return oom();
+            if (!deleted) return notFound(allocator);
+            const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{sub}) catch return oom();
+            var resp = json("200 OK", msg);
+            resp.mutated = true;
+            return resp;
+        }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
     // Workbench proxy seam (KIP-35 D2): each sandbox's embedded LoopX
     // Workbench becomes reachable at /w/{id}/ once Spike B wires the
     // authenticated proxy through the core service.
@@ -216,5 +294,117 @@ fn createSandbox(
     var resp = json("201 Created", record);
     resp.mutated = true;
     resp.rollback = .{ .created_id = id };
+    return resp;
+}
+
+const WorkerRequest = struct {
+    capacity: u32 = 1,
+};
+
+fn createWorker(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    var req: WorkerRequest = .{};
+    if (body.len > 0) {
+        const parsed = std.json.parseFromSlice(WorkerRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+        };
+        defer parsed.deinit();
+        req = parsed.value;
+    }
+    if (req.capacity == 0) {
+        return errorResponse(allocator, "400 Bad Request", "capacity must be >= 1");
+    }
+
+    const id = store.createWorker(req.capacity, now_secs) catch return oom();
+    defer allocator.free(id);
+    const record = (store.getWorkerJSON(allocator, id) catch {
+        _ = store.deleteWorker(id) catch {};
+        return oom();
+    }) orelse {
+        _ = store.deleteWorker(id) catch {};
+        return oom();
+    };
+    var resp = json("201 Created", record);
+    resp.mutated = true;
+    return resp;
+}
+
+const ActorRequest = struct {
+    name: []const u8 = "",
+    tenantId: []const u8 = "",
+};
+
+fn createActor(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    var req: ActorRequest = .{};
+    if (body.len > 0) {
+        const parsed = std.json.parseFromSlice(ActorRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+            return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+        };
+        defer parsed.deinit();
+        req = parsed.value;
+    }
+    if (req.name.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name is required");
+    }
+
+    const scheduled = store.scheduleActor(req.tenantId, req.name, now_secs) catch |err| switch (err) {
+        error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
+        else => return oom(),
+    };
+    defer {
+        allocator.free(scheduled.id);
+        allocator.free(scheduled.worker_id);
+    }
+    const record = (store.getActorJSON(allocator, scheduled.id) catch {
+        _ = store.deleteActor(scheduled.id) catch {};
+        return oom();
+    }) orelse {
+        _ = store.deleteActor(scheduled.id) catch {};
+        return oom();
+    };
+    var resp = json("201 Created", record);
+    resp.mutated = true;
+    return resp;
+}
+
+fn sleepActor(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    id: []const u8,
+    now_secs: i64,
+) Response {
+    if (id.len == 0) return notFound(allocator);
+    const slept = store.sleepActor(id, now_secs) catch return oom();
+    if (!slept) return errorResponse(allocator, "409 Conflict", "actor is not running");
+    const record = (store.getActorJSON(allocator, id) catch return oom()) orelse return notFound(allocator);
+    var resp = json("200 OK", record);
+    resp.mutated = true;
+    return resp;
+}
+
+fn wakeActor(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    id: []const u8,
+    now_secs: i64,
+) Response {
+    if (id.len == 0) return notFound(allocator);
+    const woke = store.wakeActor(id, now_secs) catch |err| switch (err) {
+        error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
+        else => return oom(),
+    };
+    if (!woke) return errorResponse(allocator, "409 Conflict", "actor is not sleeping");
+    const record = (store.getActorJSON(allocator, id) catch return oom()) orelse return notFound(allocator);
+    var resp = json("200 OK", record);
+    resp.mutated = true;
     return resp;
 }
