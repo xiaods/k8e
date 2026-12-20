@@ -202,7 +202,12 @@ func (c *Controller) GetClient(ctx context.Context, etcdS3 *config.EtcdS3) (*Cli
 	var creds *credentials.Credentials
 	if len(etcdS3.AccessKey) == 0 && len(etcdS3.SecretKey) == 0 {
 		creds = credentials.NewIAM("") // for running on ec2 instance
-		if _, err := creds.Get(); err != nil {
+		// Get() is deprecated: it ignores the HTTP client (proxy/TLS) this
+		// client is configured with. Pass the matching CredContext so IAM
+		// credential retrieval uses the same transport.
+		if _, err := creds.GetWithContext(&credentials.CredContext{
+			Client: &http.Client{Transport: tr},
+		}); err != nil {
 			return nil, errors.Wrap(err, "failed to get IAM credentials")
 		}
 	} else {
@@ -412,7 +417,8 @@ func (c *Client) SnapshotRetention(ctx context.Context, retention int, prefix st
 	})
 
 	deleted := []string{}
-	for _, df := range snapshotFiles[retention:] {
+	for i := retention; i < len(snapshotFiles); i++ {
+		df := &snapshotFiles[i]
 		logrus.Infof("Removing S3 snapshot: s3://%s/%s", c.etcdS3.Bucket, df.Key)
 
 		key := path.Base(df.Key)
