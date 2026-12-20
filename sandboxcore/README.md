@@ -82,6 +82,23 @@ assignment is not sticky. Producing the checkpoint file is the real
 Worker's job (runsc checkpoint, Spike C); the prototype records the
 canonical path.
 
+## Stress benchmark
+
+`zig build stress` (ReleaseFast) runs the control-plane baseline: a
+mixed Actor lifecycle (schedule → snapshot → sleep → snapshot → wake →
+snapshot → delete → snapshot) under 4 threads against a ~1.3k-actor
+population, then a growth ramp snapshotting every 500 creates.
+
+Baseline (aarch64 Linux VM, 2026-12-19):
+
+- ~3.6k lifecycles/s (11.7k store mutations/s) at ~1.3k actors
+- avg mutation 0.24 ms + avg snapshot render 0.10 ms per mutation
+- snapshot render grows **linearly** with store size: 0.15 ms @ 1k
+  actors → 1.44 ms @ 10.5k (~150 KB per 1k actors) — at the roadmap's
+  100k-1M registered sessions the per-mutation snapshot would cost
+  15-150 ms, which is why pillar 3's dedicated incremental control plane
+  exists. These numbers are its baseline.
+
 ## Conventions
 
 - Linux-only binary (musl cross-compiles for x86_64 + ARM64, matching the
