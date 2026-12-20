@@ -102,17 +102,18 @@ Work required to call it generic:
 3. ~~**k3s patch overlay**~~ — **resolved 2026-12-19: the patch-by-patch
    audit is complete** — [kip-34-patch-audit.md](kip-34-patch-audit.md).
    60 commits across the seven k3s forks go.mod replaces; the
-   load-bearing overlay to carry is 14 patches (6 kubernetes — 4
+   load-bearing overlay to carry is 15 patches (6 kubernetes — 4
    admission/CSI/capabilities behaviors + 2 apiserver embedding hooks
-   the executor already calls; 3 containerd registry-mirror; 2 etcd —
+   the executor already calls; 3 containerd registry-mirror; 3 etcd —
    crash fix + ErrNotify/ErrMemberRemoved exports both embedded-etcd
-   paths require; 1 cri-tools embeddable for the crictl command; 2
+   paths require + callOpts default the AddressKey write path relies
+   on; 1 cri-tools embeddable for the crictl command; 2
    klog/v2 — panic-on-fatal + logger-once, load-bearing for the
    executor's defer-recover embedding pattern); the rest is k3s process
    embedding, release tooling, and dependency alignment that the
    upstream switch drops — all pending evaluations resolved (klog/v2
-   carried; klog v1, etcd callOpts, containerd snapshotter dropped with
-   in-tree evidence).
+   and etcd callOpts carried; klog v1, containerd snapshotter dropped
+   with in-tree evidence).
 
 ## Phased plan (aligned with roadmap 2.0)
 

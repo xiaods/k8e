@@ -125,11 +125,11 @@ story is load-bearing); snapshotter bundling decided at the Worker.
 |-------|----------------|-----|
 | Export errorc channel accessor and ErrMemberRemoved/ErrMemberNotFound | **keep** (required) | **required, not evaluative**: k8e already calls `Server.ErrNotify()` in both embedded-etcd paths and checks `rafthttp.ErrMemberRemoved` on member removal (`pkg/etcd/etcd.go:982-983,1101`). Upstream v3.7.1 exports neither, so a direct switch cannot compile — carry this patch or provide an equivalent accessor |
 | avoid panic after member is removed | **keep** (or upstream) | crash fix on member removal — worth carrying or upstreaming |
-| Set default Client.callOpts in NewCtxClient | **drop** | resolved: one-line change (`client/v3/client.go`: `callOpts: defaultCallOpts` in NewCtxClient). k8e's data path uses `clientv3.New()` (`pkg/etcdstorage/client.go:46`) which sets callOpts upstream; the direct `NewCtxClient` calls (`pkg/etcd/etcd.go:789`) serve status/member maintenance RPCs only — small payloads where callOpts differences are immaterial |
+| Set default Client.callOpts in NewCtxClient | **keep** | resolved: one-line change (`client/v3/client.go`: `callOpts: defaultCallOpts` in NewCtxClient). Carried, not dropped: the direct `NewCtxClient` client is not limited to status/member RPCs — `getClient` stores it as `e.client` (`pkg/etcd/etcd.go:554`) and `watchEndpoints` writes the apiserver `AddressKey` through it (`pkg/etcd/apiaddresses_controller.go:74`). `defaultCallOpts` includes wait-for-ready; dropping it makes that `Put` fail immediately on a transient connection failure (logged, retried only at the next Endpoints event) instead of waiting for readiness. `NewSimpleResolver` supplies no wait-for-ready setting (its state sets only addresses, `pkg/etcd/resolver.go:34-36`), and the data path's `clientv3.New()` (`pkg/etcdstorage/client.go:46`) is a different client that does not cover this write path |
 | Adding tag.sh script to add new version tags | **drop** | release tooling |
 
-**Carry as overlay: 2 patches** (crash fix + the error-interface exports;
-callOpts default dropped).
+**Carry as overlay: 3 patches** (crash fix + the error-interface exports
++ the callOpts default; +1 drop).
 
 ## k3s-io/cri-dockerd (16 patches, 300+ files)
 
@@ -184,16 +184,17 @@ k8e imports it for the embedded `crictl` command
 
 ## Recommendation for the upstream switch (KIP-34 D2)
 
-1. The overlay to carry is **14 patches total**
+1. The overlay to carry is **15 patches total**
    (6 kubernetes — 4 behaviors + 2 apiserver embedding hooks k8e
-   already calls; 3 containerd registry-mirror; 2 etcd — crash fix +
-   ErrNotify/ErrMemberRemoved exports; 1 cri-tools embeddable; 2
-   klog/v2 — panic-on-fatal + logger-once embedding semantics), all
-   small diffs. The 2026-12-19 evaluation closure moved the two
-   klog/v2 patches from evaluate to keep (+2) and resolved the rest as
-   drop: klog v1 fatal-semantics (no in-tree Fatal callers), etcd
-   callOpts default (data path uses clientv3.New), containerd
-   snapshotter bundling (Worker picks its own).
+   already calls; 3 containerd registry-mirror; 3 etcd — crash fix +
+   ErrNotify/ErrMemberRemoved exports + callOpts default; 1 cri-tools
+   embeddable; 2 klog/v2 — panic-on-fatal + logger-once embedding
+   semantics), all small diffs. The 2026-12-19 evaluation closure moved
+   the two klog/v2 patches from evaluate to keep (+2) and kept the etcd
+   callOpts default (+1: the AddressKey write path goes through the
+   `NewCtxClient` client and relies on its wait-for-ready default);
+   the rest resolved as drop: klog v1 fatal-semantics (no in-tree Fatal
+   callers), containerd snapshotter bundling (Worker picks its own).
 2. The registry-mirror trio is the only cluster of load-bearing
    containerd behavior — it must land before airgap installs work on
    upstream containerd.
@@ -211,15 +212,16 @@ k8e imports it for the embedded `crictl` command
 6. Everything else is k3s-specific process embedding and release
    tooling — dropped by the upstream switch with no k8e impact. The
    pending evaluations from the original audit are all resolved
-   (2026-12-19): the klog/v2 pair is carried (embedding semantics),
-   klog v1 / etcd callOpts / containerd snapshotter are dropped with
-   the evidence above; the only switch-time re-checks left are the
-   containerd CRI store metadata v2 equivalence (upstream v2.3.5+) and
-   the cri-dockerd conntrack fixes (k8e tracks upstream cri-dockerd).
+   (2026-12-19): the klog/v2 pair and the etcd callOpts default are
+   carried (embedding/write-path semantics), klog v1 / containerd
+   snapshotter are dropped with the evidence above; the only
+   switch-time re-checks left are the containerd CRI store metadata
+   v2 equivalence (upstream v2.3.5+) and the cri-dockerd conntrack
+   fixes (k8e tracks upstream cri-dockerd).
 
 ## Follow-ups
 
-- [ ] Carry the 14-patch overlay as a reviewed patch series against
+- [ ] Carry the 15-patch overlay as a reviewed patch series against
       upstream tags (the switch PR).
 - [ ] Verify the containerd CRI store metadata v2 equivalence at the
       switch (upstream v2.3.5+).
