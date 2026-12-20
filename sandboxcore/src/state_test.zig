@@ -146,6 +146,28 @@ test "fromJSON raises next_id past every restored id" {
     try testing.expectEqual(@as(u64, 9), restored2.next_id);
 }
 
+test "restore recovers counters only from sequential ids in each collection" {
+    const bytes =
+        \\{"sandboxes":[
+        \\  {"id":"sb-000042","name":"x","status":"registered"},
+        \\  {"id":"legacy-900","name":"x","status":"registered"},
+        \\  {"id":"sb-18446744073709551615","name":"x","status":"registered"}
+        \\],"workers":[
+        \\  {"id":"wk-000043"},{"id":"ac-900"},{"id":"wk-18446744073709551616"}
+        \\],"actors":[
+        \\  {"id":"ac-000044"},{"id":"wk-900"},{"id":"ac-18446744073709551615"}
+        \\]}
+    ;
+    var restored = try state.Store.fromJSON(testing.allocator, bytes);
+    defer restored.deinit();
+    try testing.expectEqual(@as(u64, 43), restored.next_id);
+    try testing.expectEqual(@as(u64, 44), restored.next_worker_id);
+    try testing.expectEqual(@as(u64, 45), restored.next_actor_id);
+    try testing.expectEqual(@as(usize, 3), restored.sandboxes.items.len);
+    try testing.expectEqual(@as(usize, 3), restored.workers.items.len);
+    try testing.expectEqual(@as(usize, 3), restored.actors.items.len);
+}
+
 test "getCopy and restore round-trip a record" {
     var store = state.Store.init(testing.allocator);
     defer store.deinit();
@@ -303,7 +325,7 @@ test "sleep frees the Worker slot and records the checkpoint path" {
     try testing.expectError(error.NoCapacity, store.scheduleActor("t", "y", 6));
 
     // Sleep releases the slot and records the checkpoint path.
-    try testing.expect(try store.sleepActor(a.id, 7));
+    try testing.expectEqual(.transitioned, try store.sleepActor(a.id, 7));
     const record = (try store.getActorJSON(testing.allocator, a.id)).?;
     defer testing.allocator.free(record);
     try testing.expect(std.mem.indexOf(u8, record, "\"status\":\"sleeping\"") != null);
@@ -333,9 +355,9 @@ test "sleep is idempotent-rejected and wake reschedules onto any Worker" {
         testing.allocator.free(a.id);
         testing.allocator.free(a.worker_id);
     }
-    try testing.expect(try store.sleepActor(a.id, 2));
+    try testing.expectEqual(.transitioned, try store.sleepActor(a.id, 2));
     // Sleeping again is rejected (already sleeping).
-    try testing.expect(!try store.sleepActor(a.id, 3));
+    try testing.expectEqual(.wrong_state, try store.sleepActor(a.id, 3));
 
     // Fill w1; the wake must land on w2 (any Worker with room).
     const b = try store.scheduleActor("t", "b", 4);
@@ -345,7 +367,7 @@ test "sleep is idempotent-rejected and wake reschedules onto any Worker" {
     }
     try testing.expectEqualStrings("wk-000001", b.worker_id);
 
-    try testing.expect(try store.wakeActor(a.id, 5));
+    try testing.expectEqual(.transitioned, try store.wakeActor(a.id, 5));
     const record = (try store.getActorJSON(testing.allocator, a.id)).?;
     defer testing.allocator.free(record);
     try testing.expect(std.mem.indexOf(u8, record, "\"status\":\"running\"") != null);
@@ -353,7 +375,11 @@ test "sleep is idempotent-rejected and wake reschedules onto any Worker" {
     try testing.expect(std.mem.indexOf(u8, record, "\"checkpointRef\":\"\"") != null);
 
     // Waking again is rejected (already running).
-    try testing.expect(!try store.wakeActor(a.id, 6));
+    try testing.expectEqual(.wrong_state, try store.wakeActor(a.id, 6));
+
+    try testing.expect(try store.deleteActor(a.id));
+    try testing.expectEqual(.missing, try store.sleepActor(a.id, 7));
+    try testing.expectEqual(.missing, try store.wakeActor(a.id, 7));
 }
 
 test "wake with no capacity returns NoCapacity" {
@@ -367,7 +393,7 @@ test "wake with no capacity returns NoCapacity" {
         testing.allocator.free(a.id);
         testing.allocator.free(a.worker_id);
     }
-    try testing.expect(try store.sleepActor(a.id, 2));
+    try testing.expectEqual(.transitioned, try store.sleepActor(a.id, 2));
 
     // Fill the Worker's single slot with another Actor.
     const b = try store.scheduleActor("t", "b", 3);
@@ -430,7 +456,7 @@ test "state round-trip preserves Workers and Actors with id counters" {
         testing.allocator.free(a.id);
         testing.allocator.free(a.worker_id);
     }
-    try testing.expect(try store.sleepActor(a.id, 3));
+    try testing.expectEqual(.transitioned, try store.sleepActor(a.id, 3));
 
     const bytes = try store.toJSON(testing.allocator);
     defer testing.allocator.free(bytes);
@@ -516,8 +542,8 @@ test "sleep and wake keep records intact when their allocations fail" {
         // and hold its pre-transition state (no dangling fields, no
         // double free at deinit).
         var sleeping = false;
-        if (store.sleepActor(scheduled.id, 3)) |ok| {
-            try testing.expect(ok);
+        if (store.sleepActor(scheduled.id, 3)) |outcome| {
+            try testing.expectEqual(.transitioned, outcome);
             sleeping = true;
         } else |_| {}
         {
@@ -532,8 +558,8 @@ test "sleep and wake keep records intact when their allocations fail" {
         if (!sleeping) continue;
 
         var woke = false;
-        if (store.wakeActor(scheduled.id, 4)) |ok| {
-            try testing.expect(ok);
+        if (store.wakeActor(scheduled.id, 4)) |outcome| {
+            try testing.expectEqual(.transitioned, outcome);
             woke = true;
         } else |_| {}
         {

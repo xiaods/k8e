@@ -339,12 +339,14 @@ fn createWorker(
 
     const id = store.createWorker(req.capacity, now_secs) catch return oom();
     defer allocator.free(id);
-    const record = (store.getWorkerJSON(allocator, id) catch {
-        _ = store.deleteWorker(id) catch {};
-        return oom();
-    }) orelse {
-        _ = store.deleteWorker(id) catch {};
-        return oom();
+    const record = (store.getWorkerJSON(allocator, id) catch null) orelse {
+        var resp = oom();
+        // Cleanup can fail if an Actor was assigned before we could undo
+        // the create. Persist the Worker that remains in the store.
+        _ = store.deleteWorker(id) catch {
+            resp.mutated = true;
+        };
+        return resp;
     };
     var resp = json("201 Created", record);
     resp.mutated = true;
@@ -407,9 +409,11 @@ fn sleepActor(
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
-    if (!store.hasActor(id)) return notFound(allocator);
-    const slept = store.sleepActor(id, now_secs) catch return oom();
-    if (!slept) return errorResponse(allocator, "409 Conflict", "actor is not running");
+    switch (store.sleepActor(id, now_secs) catch return oom()) {
+        .missing => return notFound(allocator),
+        .wrong_state => return errorResponse(allocator, "409 Conflict", "actor is not running"),
+        .transitioned => {},
+    }
     const maybe_record = store.getActorJSON(allocator, id) catch {
         // The sleep committed but rendering failed: report it as mutated
         // so the caller still persists the successful transition instead
@@ -431,12 +435,15 @@ fn wakeActor(
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
-    if (!store.hasActor(id)) return notFound(allocator);
-    const woke = store.wakeActor(id, now_secs) catch |err| switch (err) {
+    const outcome = store.wakeActor(id, now_secs) catch |err| switch (err) {
         error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
         else => return oom(),
     };
-    if (!woke) return errorResponse(allocator, "409 Conflict", "actor is not sleeping");
+    switch (outcome) {
+        .missing => return notFound(allocator),
+        .wrong_state => return errorResponse(allocator, "409 Conflict", "actor is not sleeping"),
+        .transitioned => {},
+    }
     const maybe_record = store.getActorJSON(allocator, id) catch {
         // The wake committed but rendering failed: report it as mutated
         // so the caller still persists the successful transition.

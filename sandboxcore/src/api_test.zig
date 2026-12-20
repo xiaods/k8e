@@ -246,6 +246,28 @@ test "worker lifecycle: create, list, delete, 409 while assigned" {
     try testing.expect(deleted.mutated);
 }
 
+test "worker create render failure reports whether cleanup left a Worker" {
+    // Seed an assignment to make cleanup fail deterministically, as it
+    // would if an Actor were scheduled between creation and cleanup.
+    for ([_]bool{ false, true }) |assigned| {
+        const bytes = if (assigned)
+            "{\"actors\":[{\"id\":\"ac-000001\",\"workerId\":\"wk-000001\"}]}"
+        else
+            "{}";
+        var store = try state.Store.fromJSON(testing.allocator, bytes);
+        defer store.deinit();
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+
+        var resp = api.route(failing.allocator(), &store, "POST", "/v1/workers", "", 1);
+        defer freeResp(&resp);
+        try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+        try testing.expectEqual(assigned, resp.mutated);
+        const record = try store.getWorkerJSON(testing.allocator, "wk-000001");
+        defer if (record) |body| testing.allocator.free(body);
+        try testing.expectEqual(assigned, record != null);
+    }
+}
+
 test "actor lifecycle: schedule, 503 when full, sleep/wake, transitions" {
     var h = Harness.init();
     defer h.deinit();

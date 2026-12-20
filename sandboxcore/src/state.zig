@@ -49,6 +49,8 @@ pub const worker_ready = "ready";
 pub const actor_running = "running";
 pub const actor_sleeping = "sleeping";
 
+pub const ActorTransition = enum { missing, wrong_state, transitioned };
+
 /// Worker is a logical sandbox runtime with finite capacity for running
 /// Actors (roadmap pillar 1: the WorkerPool is warm compute; Actors hold
 /// state). The real containerd/runsc Worker lands with the Spike-A
@@ -448,14 +450,13 @@ pub const Store = struct {
 
     /// sleepActor transitions a running Actor to sleeping: it releases its
     /// Worker slot and records the canonical checkpoint path (the Worker
-    /// produces the file — runsc checkpoint, Spike C). Returns false when
-    /// the Actor is unknown or already sleeping.
-    pub fn sleepActor(self: *Store, id: []const u8, now_secs: i64) !bool {
+    /// produces the file — runsc checkpoint, Spike C).
+    pub fn sleepActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.actors.items) |*rec| {
             if (std.mem.eql(u8, rec.id, id)) {
-                if (!std.mem.eql(u8, rec.status, actor_running)) return false;
+                if (!std.mem.eql(u8, rec.status, actor_running)) return .wrong_state;
                 // Prepare both replacement fields before freeing the old
                 // ones: a failure mid-transition must leave the record
                 // fully intact (the route keeps the store on error).
@@ -469,28 +470,27 @@ pub const Store = struct {
                 rec.status = status_dup;
                 rec.last_transition_at = now_secs;
                 self.mutations += 1;
-                return true;
+                return .transitioned;
             }
         }
-        return false;
+        return .missing;
     }
 
     /// wakeActor transitions a sleeping Actor back to running, scheduling
     /// it onto any Worker with free capacity (not necessarily the previous
-    /// one). error.NoCapacity when every Worker is full; false when the
-    /// Actor is unknown or already running.
-    pub fn wakeActor(self: *Store, id: []const u8, now_secs: i64) !bool {
+    /// one). error.NoCapacity when no Worker has room.
+    pub fn wakeActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
         self.mutex.lock();
         defer self.mutex.unlock();
         var target: ?*Actor = null;
         for (self.actors.items) |*rec| {
             if (std.mem.eql(u8, rec.id, id)) {
-                if (!std.mem.eql(u8, rec.status, actor_sleeping)) return false;
+                if (!std.mem.eql(u8, rec.status, actor_sleeping)) return .wrong_state;
                 target = rec;
                 break;
             }
         }
-        const rec = target orelse return false;
+        const rec = target orelse return .missing;
 
         var best: ?*Worker = null;
         var best_free: u32 = 0;
@@ -523,7 +523,7 @@ pub const Store = struct {
         rec.checkpoint_ref = ckpt_dup;
         rec.last_transition_at = now_secs;
         self.mutations += 1;
-        return true;
+        return .transitioned;
     }
 
     /// deleteActor removes an Actor by id; returns false when absent.
@@ -600,20 +600,6 @@ pub const Store = struct {
             }
         }
         return null;
-    }
-
-    /// hasActor reports whether an Actor with this id exists. The
-    /// sleep/wake routes use it to answer 404 for an absent id before
-    /// mapping a wrong-state rejection to 409. A concurrent delete between
-    /// this check and the transition still yields a non-success status,
-    /// so the check does not need to be race-free.
-    pub fn hasActor(self: *Store, id: []const u8) bool {
-        self.mutex.lock();
-        defer self.mutex.unlock();
-        for (self.actors.items) |rec| {
-            if (std.mem.eql(u8, rec.id, id)) return true;
-        }
-        return false;
     }
 
     /// listJSON renders the sandbox collection (`{"sandboxes":[...]}`).
@@ -773,11 +759,7 @@ pub const Store = struct {
             // hand-edited or legacy file), so create() can never reuse an
             // id a caller still holds. A larger persisted counter wins,
             // preserving ids of records deleted before the restart.
-            if (sequentialIdNumber(rec.id)) |n| {
-                // A sequential id at the top of the u64 range cannot have a
-                // successor — the state is inconsistent, refuse to load.
-                min_next = @max(min_next, std.math.add(u64, n, 1) catch return error.MalformedState);
-            }
+            min_next = @max(min_next, sequentialIdSuccessor(rec.id, "sb-") orelse 1);
         }
         store.next_id = @max(@max(1, parsed.value.nextId), min_next);
 
@@ -803,9 +785,7 @@ pub const Store = struct {
                 freeWorkerFields(store.allocator, owned);
                 return err;
             };
-            if (sequentialIdNumber(rec.id)) |n| {
-                min_next_w = @max(min_next_w, std.math.add(u64, n, 1) catch return error.MalformedState);
-            }
+            min_next_w = @max(min_next_w, sequentialIdSuccessor(rec.id, "wk-") orelse 1);
         }
         store.next_worker_id = @max(@max(1, parsed.value.nextWorkerId), min_next_w);
 
@@ -816,23 +796,24 @@ pub const Store = struct {
                 freeActorFields(store.allocator, owned);
                 return err;
             };
-            if (sequentialIdNumber(rec.id)) |n| {
-                min_next_a = @max(min_next_a, std.math.add(u64, n, 1) catch return error.MalformedState);
-            }
+            min_next_a = @max(min_next_a, sequentialIdSuccessor(rec.id, "ac-") orelse 1);
         }
         store.next_actor_id = @max(@max(1, parsed.value.nextActorId), min_next_a);
         return store;
     }
 };
 
-/// sequentialIdNumber extracts N from a `<prefix>-NNNNNN` sequential id
-/// (sb-/wk-/ac-), or null for ids outside the sequential space
-/// (legacy/hand-written records).
-fn sequentialIdNumber(id: []const u8) ?u64 {
-    const dash = std.mem.indexOfScalar(u8, id, '-') orelse return null;
-    const digits = id[dash + 1 ..];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+/// Returns the next number after a sequential id in this collection.
+/// Keep legacy ids and suffixes without a representable successor as
+/// records, but leave them out of counter recovery.
+fn sequentialIdSuccessor(id: []const u8, prefix: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, id, prefix)) return null;
+    const digits = id[prefix.len..];
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) return null;
+    }
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.add(u64, n, 1) catch null;
 }
 
 /// appendWorkerJSON renders one Worker with its live running-Actor count.
