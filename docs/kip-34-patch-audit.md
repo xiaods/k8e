@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-12-19 | Audit complete — classification below; carries the thin-overlay proposal for KIP-34 D2. |
+| @xiaods | 2026-12-20 | Audit complete (2026-12-19); 2026-12-20 removal decision supersedes the overlay proposal — retained as evidence, not carried. See the revised Recommendation below. |
 
 This audit answers KIP-34 open question 3: *which k3s behaviors are
 load-bearing for k8e?* It enumerates every patch the k3s-io forks carry
@@ -10,6 +10,12 @@ on top of the upstream releases k8e's `go.mod` replaces, and classifies
 each as **keep** (carry in the thin overlay), **drop** (k3s-specific, not
 needed), or **reimplement/track** (version alignment that upstream
 tracking handles differently).
+
+**Navigation:** the 2026-12-20 owner decision removes the embedded
+control plane rather than carrying the overlay this audit proposed. The
+classification below is preserved as the evidence for that decision;
+see [Recommendation — revised for the removal decision](#recommendation--revised-for-the-2026-12-20-removal-decision-kip-34-d2)
+for what still applies to the kept surface.
 
 Method: GitHub compare API between the upstream tag and the k3s tag for
 each fork (2026-12-19). Commit subjects are the patch units; file lists
@@ -93,15 +99,16 @@ cost — revisit only if the <100MB budget is threatened.
 |-------|------|------------------|
 | Add the ability to add extra admission plugins | `pkg/kubeapiserver/options/admission.go` | k8e stages admission configuration for the sandbox layer |
 | Add ability to disable proxy hostname check | kube-proxy | kube-proxy behind k8e's gateway/Service topology |
-| Fix CSI initialization conflict | `pkg/volume/csi/csi_plugin.go` | CSI volume path |
-| Fix CSI node plugin registration (capabilities) | `pkg/capabilities/capabilities.go` | node capability set for the k8e agent |
+| Fix CSI initialization conflict (capabilities) | `pkg/volume/csi/csi_plugin.go`, `pkg/capabilities/capabilities.go` | CSI volume init + node capability set for the k8e agent (one commit — earlier versions of this audit double-counted it as two rows) |
 | Add stopCh to apiserver & context to kubelet commands | process embedding | **required**: k8e's embedded executor reads `apiapp.StartupConfig` and calls `NewAPIServerCommand(ctx.Done())` (`pkg/daemons/executor/embed.go:98,103`) — without this patch the embedded apiserver cannot be driven |
 | Notify startup to grab a hold of handler and authenticator | process embedding | **required**: the control plane consumes the startup handler/authenticator via `waitForAPIServerHandlers` → `executor.APIServerHandlers` (`pkg/daemons/control/server.go`) |
 
-**Carry as overlay: 6 patches** (all small: the largest is +11/−1).
-The first four are behaviors; the last two are the apiserver embedding
-hooks k8e already calls and must be carried (or replaced by equivalent
-upstream-facing seams) for the switch build to compile.
+**Carry as overlay: 5 patches** (all small: the largest is +11/−1).
+The first three are behaviors; the last two are the apiserver embedding
+hooks the executor called (moot under the 2026-12-20 removal decision —
+the embedded executor is deleted). Earlier revisions of this audit
+listed 6 by double-counting the single CSI/capabilities commit; the
+k3s tag compare (25 commits) confirms one commit, not two.
 
 ## k3s-io/containerd (8 patches, 300+ files)
 
@@ -182,11 +189,23 @@ k8e imports it for the embedded `crictl` command
 
 **Carry as overlay: 1 patch.**
 
-## Recommendation for the upstream switch (KIP-34 D2)
+## Recommendation — revised for the 2026-12-20 removal decision (KIP-34 D2)
 
-1. The overlay to carry is **15 patches total**
-   (6 kubernetes — 4 behaviors + 2 apiserver embedding hooks k8e
-   already calls; 3 containerd registry-mirror; 3 etcd — crash fix +
+**The 14-patch overlay below is the *replace* path. It is NOT carried.**
+The owner decided to remove the embedded Kubernetes control plane
+instead of swapping k3s forks for upstream: standalone (`sandboxcore`,
+Zig, local SQLite) is the default; cluster mode is an optional install
+of `pkg/sandboxmatrix` onto an existing conformant cluster. This audit
+is retained as evidence for that decision — its main finding is that
+the k3s patch surface is dominated by process embedding (kubelet /
+apiserver as goroutines in one binary) and release tooling, i.e. the
+exact weight 2.0 removes.
+
+The original replace-path analysis, kept verbatim for traceability:
+
+1. The overlay to carry was **14 patches total**
+   (5 kubernetes — 3 behaviors + 2 apiserver embedding hooks k8e
+   called; 3 containerd registry-mirror; 3 etcd — crash fix +
    ErrNotify/ErrMemberRemoved exports + callOpts default; 1 cri-tools
    embeddable; 2 klog/v2 — panic-on-fatal + logger-once embedding
    semantics), all small diffs. The 2026-12-19 evaluation closure moved
@@ -195,38 +214,33 @@ k8e imports it for the embedded `crictl` command
    `NewCtxClient` client and relies on its wait-for-ready default);
    the rest resolved as drop: klog v1 fatal-semantics (no in-tree Fatal
    callers), containerd snapshotter bundling (Worker picks its own).
-2. The registry-mirror trio is the only cluster of load-bearing
-   containerd behavior — it must land before airgap installs work on
-   upstream containerd.
-3. The etcd error-interface exports are required, not evaluative: k8e
-   calls `Server.ErrNotify()` in both embedded-etcd paths and checks
-   `rafthttp.ErrMemberRemoved`; upstream v3.7.1 exports neither, so the
-   switch does not compile without carrying the patch (or an
-   equivalent accessor).
-4. The two apiserver embedding hooks are likewise required: the
-   executor reads `apiapp.StartupConfig`, calls
-   `NewAPIServerCommand(ctx.Done())`, and the control plane consumes
-   the startup handlers — carry both patches or replace the callers.
-5. Provider-stripping patches are optional binary-size wins, not
-   correctness.
+2. The registry-mirror trio is load-bearing containerd behavior — but
+   its consumers (embedded kubelet/containerd image path) are deleted
+   under removal, so it is moot.
+3. The etcd error-interface exports were "required" only because k8e
+   called `ErrNotify()` in both embedded-etcd paths — those paths are
+   deleted under removal, so the patch is moot.
+4. The two apiserver embedding hooks were required only for the embedded
+   executor — deleted under removal, so moot.
+5. Provider-stripping patches were optional binary-size wins, not
+   correctness — moot (no embedded control plane to strip providers
+   from).
 6. Everything else is k3s-specific process embedding and release
-   tooling — dropped by the upstream switch with no k8e impact. The
-   pending evaluations from the original audit are all resolved
-   (2026-12-19): the klog/v2 pair and the etcd callOpts default are
-   carried (embedding/write-path semantics), klog v1 / containerd
-   snapshotter are dropped with the evidence above; the only
-   switch-time re-checks left are the containerd CRI store metadata
-   v2 equivalence (upstream v2.3.5+) and the cri-dockerd conntrack
-   fixes (k8e tracks upstream cri-dockerd).
+   tooling — precisely what removal deletes.
 
-## Follow-ups
+Under removal, the audit rows that still matter for the kept surface
+are: the cri-tools "Make embeddable" patch (the embedded `crictl`
+command stays) and the klog/klog-v2 embedding semantics (if
+`sandboxcore` keeps the same defer-recover logger pattern). Everything
+else is historical context for why removal beats replacement.
 
-- [ ] Carry the 15-patch overlay as a reviewed patch series against
-      upstream tags (the switch PR).
-- [ ] Verify the containerd CRI store metadata v2 equivalence at the
-      switch (upstream v2.3.5+).
-- [ ] Carry the etcd error-interface exports (`ErrNotify` accessor,
-      `ErrMemberRemoved`/`ErrMemberNotFound`) — both embedded-etcd
-      paths depend on them.
-- [ ] Re-check cri-dockerd conntrack fixes against upstream at the
-      switch.
+## Follow-ups (execution PRs for the removal decision)
+
+- [ ] Delete the embedded control plane per KIP-34 D2 removal inventory
+      (daemons/control, executor, agent, server wiring, etcd, k3s aliases).
+- [ ] Switch cluster-mode k8s libraries (client-go/apimachinery/api) to
+      upstream tags; `pkg/sandboxmatrix` imports no `k8s.io/kubernetes`
+      control-plane code.
+- [ ] Keep the cri-tools "Make embeddable" patch equivalent (crictl stays).
+- [ ] Verify the standalone Worker's snapshotter selection (the k3s
+      snapshotter-bundle patch is not carried).
