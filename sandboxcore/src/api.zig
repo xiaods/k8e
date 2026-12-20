@@ -390,12 +390,15 @@ fn createActor(
         allocator.free(scheduled.id);
         allocator.free(scheduled.worker_id);
     }
-    const record = (store.getActorJSON(allocator, scheduled.id) catch {
-        _ = store.deleteActor(scheduled.id) catch {};
-        return oom();
-    }) orelse {
-        _ = store.deleteActor(scheduled.id) catch {};
-        return oom();
+    const record = (store.getActorJSON(allocator, scheduled.id) catch null) orelse {
+        var resp = oom();
+        // Cleanup can fail if the store is exhausted before we could undo
+        // the scheduling. Persist the Actor that remains in the store
+        // (rollback = .none) instead of letting memory and disk diverge.
+        _ = store.deleteActor(scheduled.id) catch {
+            resp.mutated = true;
+        };
+        return resp;
     };
     var resp = json("201 Created", record);
     resp.mutated = true;

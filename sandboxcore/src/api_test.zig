@@ -247,15 +247,28 @@ test "worker lifecycle: create, list, delete, 409 while assigned" {
 }
 
 test "worker create render failure reports whether cleanup left a Worker" {
-    // Seed an assignment to make cleanup fail deterministically, as it
-    // would if an Actor were scheduled between creation and cleanup.
+    // The cleanup fails when the freshly created Worker already has a
+    // running Actor assigned — reachable when an Actor is scheduled
+    // between creation and cleanup. Seed that state directly: the Actor
+    // references the id the route is about to mint (next_worker_id = 1,
+    // no Workers restored), which a snapshot could never contain (a
+    // running Actor must reference a restored Worker) but a concurrent
+    // schedule can produce in memory.
     for ([_]bool{ false, true }) |assigned| {
-        const bytes = if (assigned)
-            "{\"actors\":[{\"id\":\"ac-000001\",\"workerId\":\"wk-000001\"}]}"
-        else
-            "{}";
-        var store = try state.Store.fromJSON(testing.allocator, bytes);
+        var store = state.Store.init(testing.allocator);
         defer store.deinit();
+        if (assigned) {
+            try store.actors.append(.{
+                .id = try testing.allocator.dupe(u8, "ac-000001"),
+                .worker_id = try testing.allocator.dupe(u8, "wk-000001"),
+                .status = try testing.allocator.dupe(u8, "running"),
+                .tenant_id = try testing.allocator.dupe(u8, ""),
+                .name = try testing.allocator.dupe(u8, "seed"),
+                .checkpoint_ref = try testing.allocator.dupe(u8, ""),
+                .created_at = 1,
+                .last_transition_at = 1,
+            });
+        }
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
 
         var resp = api.route(failing.allocator(), &store, "POST", "/v1/workers", "", 1);

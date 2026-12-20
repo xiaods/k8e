@@ -155,7 +155,7 @@ test "restore recovers counters only from sequential ids in each collection" {
         \\],"workers":[
         \\  {"id":"wk-000043"},{"id":"ac-900"},{"id":"wk-18446744073709551616"}
         \\],"actors":[
-        \\  {"id":"ac-000044"},{"id":"wk-900"},{"id":"ac-18446744073709551615"}
+        \\  {"id":"ac-000044","status":"sleeping"},{"id":"wk-900","status":"sleeping"},{"id":"ac-18446744073709551615","status":"sleeping"}
         \\]}
     ;
     var restored = try state.Store.fromJSON(testing.allocator, bytes);
@@ -511,12 +511,16 @@ test "scheduleActor leaves no partial record when any allocation fails" {
                 }
                 try testing.expectEqual(before + 1, store.actors.items.len);
                 return;
-            } else |_| {
-                try testing.expectEqual(before, store.actors.items.len);
+            } else |err| switch (err) {
+                error.OutOfMemory => {}, // injected failure: retry
+                else => return err, // a logic regression must fail the test
             }
-        } else |_| {
-            try testing.expectEqual(@as(usize, 0), store.workers.items.len);
-            try testing.expectEqual(@as(usize, 0), store.actors.items.len);
+        } else |err| switch (err) {
+            error.OutOfMemory => {
+                try testing.expectEqual(@as(usize, 0), store.workers.items.len);
+                try testing.expectEqual(@as(usize, 0), store.actors.items.len);
+            },
+            else => return err,
         }
     }
 }
@@ -529,9 +533,15 @@ test "sleep and wake keep records intact when their allocations fail" {
         var store = state.Store.init(allocator);
         defer store.deinit();
 
-        const wid = store.createWorker(1, 1) catch continue;
+        const wid = store.createWorker(1, 1) catch |err| switch (err) {
+            error.OutOfMemory => continue,
+            else => return err,
+        };
         defer allocator.free(wid);
-        const scheduled = store.scheduleActor("t", "n", 2) catch continue;
+        const scheduled = store.scheduleActor("t", "n", 2) catch |err| switch (err) {
+            error.OutOfMemory => continue,
+            else => return err,
+        };
         defer {
             allocator.free(scheduled.id);
             allocator.free(scheduled.worker_id);
@@ -540,12 +550,17 @@ test "sleep and wake keep records intact when their allocations fail" {
         // Replacement fields are prepared before the old ones are freed:
         // after any failed transition the record must still be readable
         // and hold its pre-transition state (no dangling fields, no
-        // double free at deinit).
+        // double free at deinit). Non-OOM errors are logic regressions
+        // and fail the test instead of retrying forever.
         var sleeping = false;
         if (store.sleepActor(scheduled.id, 3)) |outcome| {
             try testing.expectEqual(.transitioned, outcome);
             sleeping = true;
-        } else |_| {}
+        } else |err| switch (err) {
+            // sleepActor only fails on allocation (its error set has no
+            // logic errors), so an OOM here is the injected failure.
+            error.OutOfMemory => {},
+        }
         {
             const rec = (try store.getActorJSON(testing.allocator, scheduled.id)).?;
             defer testing.allocator.free(rec);
@@ -561,7 +576,10 @@ test "sleep and wake keep records intact when their allocations fail" {
         if (store.wakeActor(scheduled.id, 4)) |outcome| {
             try testing.expectEqual(.transitioned, outcome);
             woke = true;
-        } else |_| {}
+        } else |err| switch (err) {
+            error.OutOfMemory => {},
+            else => return err,
+        }
         {
             const rec = (try store.getActorJSON(testing.allocator, scheduled.id)).?;
             defer testing.allocator.free(rec);
@@ -573,4 +591,54 @@ test "sleep and wake keep records intact when their allocations fail" {
         }
         if (woke) return;
     }
+}
+
+test "fromJSON rejects duplicate ids and running Actors without a Worker" {
+    // Duplicate Worker ids corrupt every id-addressed operation (delete
+    // removes the first, reads still find the second).
+    const dup_worker =
+        \\{"nextId":1,"workers":[
+        \\{"id":"wk-000001","status":"ready","capacity":1,"createdAt":1},
+        \\{"id":"wk-000001","status":"ready","capacity":2,"createdAt":2}
+        \\]}
+    ;
+    try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, dup_worker));
+
+    // Duplicate Actor ids: same rejection.
+    const dup_actor =
+        \\{"nextId":1,"workers":[{"id":"wk-000001","status":"ready","capacity":2,"createdAt":1}],"actors":[
+        \\{"id":"ac-000001","workerId":"wk-000001","status":"running","tenantId":"t","name":"a","checkpointRef":"","createdAt":1,"lastTransitionAt":1},
+        \\{"id":"ac-000001","workerId":"wk-000001","status":"running","tenantId":"t","name":"b","checkpointRef":"","createdAt":2,"lastTransitionAt":2}
+        \\]}
+    ;
+    try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, dup_actor));
+
+    // A running Actor must reference a restored Worker, otherwise it
+    // reports running while consuming no slot anywhere.
+    const orphan_running =
+        \\{"nextId":1,"actors":[
+        \\{"id":"ac-000001","workerId":"wk-000001","status":"running","tenantId":"t","name":"a","checkpointRef":"","createdAt":1,"lastTransitionAt":1}
+        \\]}
+    ;
+    try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, orphan_running));
+
+    // A sleeping Actor may outlive its Worker (the slot was released when
+    // it went to sleep).
+    const orphan_sleeping =
+        \\{"nextId":1,"actors":[
+        \\{"id":"ac-000001","workerId":"wk-000001","status":"sleeping","tenantId":"t","name":"a","checkpointRef":"/var/lib/k8e-sandbox/checkpoints/ac-000001.state","createdAt":1,"lastTransitionAt":1}
+        \\]}
+    ;
+    var restored = try state.Store.fromJSON(testing.allocator, orphan_sleeping);
+    defer restored.deinit();
+    try testing.expectEqual(@as(usize, 1), restored.actors.items.len);
+
+    // An id at the top of the u64 range has no representable successor:
+    // the load must succeed instead of failing with MalformedState.
+    const oversized =
+        \\{"nextId":1,"workers":[{"id":"wk-18446744073709551615","status":"ready","capacity":1,"createdAt":1}]}
+    ;
+    var restored2 = try state.Store.fromJSON(testing.allocator, oversized);
+    defer restored2.deinit();
+    try testing.expectEqual(@as(usize, 1), restored2.workers.items.len);
 }

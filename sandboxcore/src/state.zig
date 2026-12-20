@@ -396,7 +396,8 @@ pub const Store = struct {
     }
 
     /// runningActorCountLocked counts running Actors assigned to a Worker;
-    /// caller holds `mutex`.
+    /// caller holds `mutex`. Single-worker checks (deleteWorker) use this
+    /// directly; multi-worker passes build a tally instead.
     fn runningActorCountLocked(self: *Store, worker_id: []const u8) !u32 {
         var count: u32 = 0;
         for (self.actors.items) |rec| {
@@ -407,6 +408,22 @@ pub const Store = struct {
         return count;
     }
 
+    /// runningCountTally builds one worker_id -> running-Actor count map
+    /// for a pass, so scheduling and rendering look up counts instead of
+    /// rescanning the whole Actor collection per Worker. Caller holds
+    /// `mutex`; the caller owns (and must deinit) the returned map.
+    fn runningCountTally(self: *Store, allocator: std.mem.Allocator) !std.StringHashMap(u32) {
+        var tally = std.StringHashMap(u32).init(allocator);
+        errdefer tally.deinit();
+        for (self.actors.items) |rec| {
+            if (!std.mem.eql(u8, rec.status, actor_running)) continue;
+            const gop = try tally.getOrPut(rec.worker_id);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+        return tally;
+    }
+
     /// scheduleActor picks the ready Worker with the most free capacity
     /// (spread load; "resume on any available Worker" per KIP-35 D1) and
     /// registers a running Actor on it. error.NoCapacity when every
@@ -415,11 +432,15 @@ pub const Store = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
+        // One Actor scan for the whole pass: per-Worker counts come from
+        // the tally instead of rescanning the collection per Worker.
+        var tally = try self.runningCountTally(self.allocator);
+        defer tally.deinit();
         var best: ?*Worker = null;
         var best_free: u32 = 0;
         for (self.workers.items) |*w| {
             if (!std.mem.eql(u8, w.status, worker_ready)) continue;
-            const running = try self.runningActorCountLocked(w.id);
+            const running = tally.get(w.id) orelse 0;
             if (running >= w.capacity) continue;
             const free = w.capacity - running;
             if (best == null or free > best_free) {
@@ -492,11 +513,14 @@ pub const Store = struct {
         }
         const rec = target orelse return .missing;
 
+        // One Actor scan for the whole pass (see scheduleActor).
+        var tally = try self.runningCountTally(self.allocator);
+        defer tally.deinit();
         var best: ?*Worker = null;
         var best_free: u32 = 0;
         for (self.workers.items) |*w| {
             if (!std.mem.eql(u8, w.status, worker_ready)) continue;
-            const running = try self.runningActorCountLocked(w.id);
+            const running = tally.get(w.id) orelse 0;
             if (running >= w.capacity) continue;
             const free = w.capacity - running;
             if (best == null or free > best_free) {
@@ -546,12 +570,14 @@ pub const Store = struct {
     pub fn listWorkersJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
+        var tally = try self.runningCountTally(allocator);
+        defer tally.deinit();
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
         try out.appendSlice("{\"workers\":[");
         for (self.workers.items, 0..) |rec, i| {
             if (i > 0) try out.append(',');
-            try appendWorkerJSON(&out, rec, try self.runningActorCountLocked(rec.id));
+            try appendWorkerJSON(&out, rec, tally.get(rec.id) orelse 0);
         }
         try out.appendSlice("]}");
         return out.toOwnedSlice();
@@ -705,6 +731,10 @@ pub const Store = struct {
     fn renderStateJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
+        // One Actor scan for the whole snapshot instead of one per Worker
+        // (every persisted mutation pays for this render).
+        var tally = try self.runningCountTally(allocator);
+        defer tally.deinit();
         var num_buf: [32]u8 = undefined;
         const next = std.fmt.bufPrint(&num_buf, "{d}", .{self.next_id}) catch unreachable;
         var nw_buf: [32]u8 = undefined;
@@ -725,7 +755,7 @@ pub const Store = struct {
         try out.appendSlice("],\"workers\":[");
         for (self.workers.items, 0..) |rec, i| {
             if (i > 0) try out.append(',');
-            try appendWorkerJSON(&out, rec, try self.runningActorCountLocked(rec.id));
+            try appendWorkerJSON(&out, rec, tally.get(rec.id) orelse 0);
         }
         try out.appendSlice("],\"actors\":[");
         for (self.actors.items, 0..) |rec, i| {
@@ -765,6 +795,12 @@ pub const Store = struct {
 
         var min_next_w: u64 = 1;
         for (parsed.value.workers) |rec| {
+            // A snapshot with two records sharing an id corrupts every
+            // id-addressed operation (delete removes the first, reads
+            // still find the second) — reject it outright.
+            for (store.workers.items) |existing| {
+                if (std.mem.eql(u8, existing.id, rec.id)) return error.MalformedState;
+            }
             // Duplicate the fields with a scoped errdefer each: a failure
             // in the status copy must release the id copy, which neither
             // store.deinit() (the Worker was never appended) nor the
@@ -791,6 +827,23 @@ pub const Store = struct {
 
         var min_next_a: u64 = 1;
         for (parsed.value.actors) |rec| {
+            for (store.actors.items) |existing| {
+                if (std.mem.eql(u8, existing.id, rec.id)) return error.MalformedState;
+            }
+            // A running Actor must reference a restored Worker, otherwise
+            // it reports running while consuming no slot on any Worker.
+            // Sleeping Actors are exempt: their previous Worker may have
+            // been deleted after they released its slot.
+            if (std.mem.eql(u8, rec.status, actor_running)) {
+                var assigned = false;
+                for (store.workers.items) |*w| {
+                    if (std.mem.eql(u8, w.id, rec.workerId)) {
+                        assigned = true;
+                        break;
+                    }
+                }
+                if (!assigned) return error.MalformedState;
+            }
             const owned = try dupeActor(store.allocator, rec.id, rec.workerId, rec.status, rec.tenantId, rec.name, rec.checkpointRef, rec.createdAt, rec.lastTransitionAt);
             store.actors.append(owned) catch |err| {
                 freeActorFields(store.allocator, owned);
