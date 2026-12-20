@@ -102,17 +102,27 @@ release tooling — exactly the weight 2.0 drops.
 
 Removal inventory (kept surface is the sandbox layer + standalone core):
 
-| Remove | Keep |
-|--------|------|
-| `pkg/daemons/{control,executor,agent,config}`, `pkg/server`
-  control-plane wiring, `pkg/cli/server`, `pkg/etcd` + `pkg/etcdstorage`,
-  `pkg/agent`, cert-monitor/k3s-cert paths, k3s multicall aliases |
-  `pkg/sandboxmatrix` (cluster controller), `sandboxcore` + standalone
-  Worker, `sandboxd`, `pkg/sandbox`/`sandboxcli`/`sandboxmcp`/`sandboxlayer`,
-  `pkg/cert`/`generated`/`deploy` |
+**Remove:** `pkg/daemons/{control,executor,agent,config}`, `pkg/server`
+control-plane wiring, `pkg/cli/server`, `pkg/etcd` + `pkg/etcdstorage`,
+`pkg/agent`, cert-monitor/k3s-cert paths, k3s multicall aliases.
 
-The execution PRs (go.mod split, control-plane deletion, server-command
-reshape) follow as separate changes.
+**Keep:** `pkg/sandboxmatrix` (cluster controller), `sandboxcore` +
+standalone Worker, `sandboxd`, `pkg/sandbox`/`sandboxcli`/`sandboxmcp`/
+`sandboxlayer`, `pkg/cert`/`generated`/`deploy`.
+
+Before deleting the Remove set, Phase 0 must first extract or replace
+the shared dependencies the kept surface still imports:
+
+- `pkg/daemons/config.SandboxConfig` is the type of
+  `pkg/sandboxmatrix.Register`'s `cfg` argument
+  (`pkg/sandboxmatrix/controller.go`) — move the type into a kept
+  package (e.g. `pkg/sandboxmatrix/config`) and update the signature.
+- `pkg/deploy` imports `pkg/agent/util` (`pkg/deploy/controller.go`) —
+  move that helper into a kept package before removing `pkg/agent`.
+
+The execution PRs (go.mod split, shared-dependency extraction,
+control-plane deletion, server-command reshape) follow as separate
+changes.
 
 ### D3 — generic Kubernetes support
 
