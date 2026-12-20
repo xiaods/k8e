@@ -110,7 +110,7 @@ upstream-facing seams) for the switch build to compile.
 | Check registry config for docker.io when pulling from registry-1.docker.io | **keep** | registry-mirror behavior k8e airgap installs rely on (KIP-34 open question 3 names registry mirrors) |
 | Mirror repository rewrites (v1.1) | **keep** | registry mirror rewrites — same airgap story |
 | Add rewrite support to hosts.toml loader | **keep** | hosts.toml is how k8e stages mirror config |
-| Include additional snapshotter plugins | **evaluate** | k3s bundles extra snapshotters; k8e standalone needs the runsc path (Spike A), not k3s's plugin set — decide at the Worker implementation |
+| Include additional snapshotter plugins | **drop (decision recorded)** | resolved: k3s bundles extra snapshotters; k8e standalone needs the runsc path (Spike A), not k3s's plugin set — the Worker implementation selects its own snapshotter, so k3s's plugin bundle is not carried |
 | Add cri container/sandbox store metadata v2 and translations | **reimplement/track** | CRI store alignment with k3s's k8s pin; upstream containerd v2.3.4 has its own equivalent by v2.3.5+ — verify at switch time |
 | update to v0.36.3 kubernetes dependencies | **track** | dependency pin for k3s's k8s version; k8e pins upstream — drop |
 | Bump k8s to v0.37.0-rc.0 | **track** | same |
@@ -125,11 +125,11 @@ story is load-bearing); snapshotter bundling decided at the Worker.
 |-------|----------------|-----|
 | Export errorc channel accessor and ErrMemberRemoved/ErrMemberNotFound | **keep** (required) | **required, not evaluative**: k8e already calls `Server.ErrNotify()` in both embedded-etcd paths and checks `rafthttp.ErrMemberRemoved` on member removal (`pkg/etcd/etcd.go:982-983,1101`). Upstream v3.7.1 exports neither, so a direct switch cannot compile — carry this patch or provide an equivalent accessor |
 | avoid panic after member is removed | **keep** (or upstream) | crash fix on member removal — worth carrying or upstreaming |
-| Set default Client.callOpts in NewCtxClient | **evaluate** | client default change; verify k8e's etcd client behavior at switch |
+| Set default Client.callOpts in NewCtxClient | **keep** | resolved: one-line change (`client/v3/client.go`: `callOpts: defaultCallOpts` in NewCtxClient). Carried, not dropped: the direct `NewCtxClient` client is not limited to status/member RPCs — `getClient` stores it as `e.client` (`pkg/etcd/etcd.go:554`) and `watchEndpoints` writes the apiserver `AddressKey` through it (`pkg/etcd/apiaddresses_controller.go:74`). `defaultCallOpts` includes wait-for-ready; dropping it makes that `Put` fail immediately on a transient connection failure (logged, retried only at the next Endpoints event) instead of waiting for readiness. `NewSimpleResolver` supplies no wait-for-ready setting (its state sets only addresses, `pkg/etcd/resolver.go:34-36`), and the data path's `clientv3.New()` (`pkg/etcdstorage/client.go:46`) is a different client that does not cover this write path |
 | Adding tag.sh script to add new version tags | **drop** | release tooling |
 
-**Carry as overlay: 2 patches** (crash fix + the error-interface
-exports; +1 evaluate, +1 drop).
+**Carry as overlay: 3 patches** (crash fix + the error-interface exports
++ the callOpts default; +1 drop).
 
 ## k3s-io/cri-dockerd (16 patches, 300+ files)
 
@@ -154,19 +154,21 @@ completeness over go.mod's k3s replacements.
 |-------|----------------|-----|
 | klog_file: workaround stdlib.user not supporting Nano Server | **drop** | Windows Nano Server path; k8e targets Linux |
 | Merge PR #124 (backport windows user fix) | **drop** | same Windows user-resolution area |
-| Panic on fatal instead of exiting | **evaluate** | changes fatal-level semantics for embedded logging; before recommending removal, check whether the v1 callers (only `pkg/authenticator/passwordfile/passwordfile.go` in-tree) rely on the fork's panic behavior — the executor's logger setup uses klog/v2 and does not cover this evaluation |
-| Unlock and flush logs before panic | **evaluate** | companion to the panic-on-fatal change |
+| Panic on fatal instead of exiting | **drop** | resolved: the only klog-v1 caller in-tree is `pkg/authenticator/passwordfile/passwordfile.go:81` and it uses `klog.Warningf` only — no Fatal reliance anywhere |
+| Unlock and flush logs before panic | **drop** | companion to the v1 panic-on-fatal change (dropped with it) |
 
-**Carry as overlay: 0** (pending the panic-on-fatal evaluation).
+**Carry as overlay: 0.** Evaluation closed 2026-12-19: klog v1 has no in-tree
+Fatal callers, so the v1 fatal-semantics patches can go.
 
 ## k3s-io/klog/v2 (2 patches)
 
 | Patch | Classification | Why |
 |-------|----------------|-----|
-| Panic on fatal instead of exiting | **evaluate** | same fatal-semantics change as v1 |
-| Only allow setting logger once | **evaluate** | single-set assumption; verify the embedded executor's logger setup sets it exactly once |
+| Panic on fatal instead of exiting | **keep** | resolved: **load-bearing** — the executor's embedded-component goroutines use the defer-recover + logrus pattern (`pkg/daemons/executor/embed.go:68-72`: kubelet runs with `defer recover()` → `logrus.Fatalf("kubelet panic: %v")`); with upstream os.Exit-on-fatal the deferred recover never fires and the process dies without context. Embedded components (upstream k8s code) do hit klog/v2 fatal paths internally |
+| Only allow setting logger once | **keep** | resolved: carry with the panic-on-fatal cluster — the executor itself sets no logger (`logs.InitLogs()` only, `pkg/daemons/agent/agent.go:26`); each embedded component initializes its own, and first-logger-wins is the intended embedded semantics (prevents logger thrash across sequentially started components) |
 
-**Carry as overlay: 0** (pending the evaluation above).
+**Carry as overlay: 2.** Evaluation closed 2026-12-19: both klog/v2 patches
+preserve the embedding semantics the executor relies on.
 
 ## k3s-io/cri-tools (1 patch)
 
@@ -182,11 +184,17 @@ k8e imports it for the embedded `crictl` command
 
 ## Recommendation for the upstream switch (KIP-34 D2)
 
-1. The overlay to carry is **~12 patches total**
+1. The overlay to carry is **15 patches total**
    (6 kubernetes — 4 behaviors + 2 apiserver embedding hooks k8e
-   already calls; 3 containerd registry-mirror; 2 etcd — crash fix +
-   ErrNotify/ErrMemberRemoved exports; 1 cri-tools embeddable), all
-   small diffs.
+   already calls; 3 containerd registry-mirror; 3 etcd — crash fix +
+   ErrNotify/ErrMemberRemoved exports + callOpts default; 1 cri-tools
+   embeddable; 2 klog/v2 — panic-on-fatal + logger-once embedding
+   semantics), all small diffs. The 2026-12-19 evaluation closure moved
+   the two klog/v2 patches from evaluate to keep (+2) and kept the etcd
+   callOpts default (+1: the AddressKey write path goes through the
+   `NewCtxClient` client and relies on its wait-for-ready default);
+   the rest resolved as drop: klog v1 fatal-semantics (no in-tree Fatal
+   callers), containerd snapshotter bundling (Worker picks its own).
 2. The registry-mirror trio is the only cluster of load-bearing
    containerd behavior — it must land before airgap installs work on
    upstream containerd.
@@ -202,14 +210,18 @@ k8e imports it for the embedded `crictl` command
 5. Provider-stripping patches are optional binary-size wins, not
    correctness.
 6. Everything else is k3s-specific process embedding and release
-   tooling — dropped by the upstream switch with no k8e impact, except
-   the pending evaluations: containerd snapshotter bundling, the etcd
-   `Client.callOpts` default, the cri-dockerd conntrack fixes, the klog
-   panic-on-fatal semantics, and the klog/v2 single-set logger change.
+   tooling — dropped by the upstream switch with no k8e impact. The
+   pending evaluations from the original audit are all resolved
+   (2026-12-19): the klog/v2 pair and the etcd callOpts default are
+   carried (embedding/write-path semantics), klog v1 / containerd
+   snapshotter are dropped with the evidence above; the only
+   switch-time re-checks left are the containerd CRI store metadata
+   v2 equivalence (upstream v2.3.5+) and the cri-dockerd conntrack
+   fixes (k8e tracks upstream cri-dockerd).
 
 ## Follow-ups
 
-- [ ] Carry the ~12-patch overlay as a reviewed patch series against
+- [ ] Carry the 15-patch overlay as a reviewed patch series against
       upstream tags (the switch PR).
 - [ ] Verify the containerd CRI store metadata v2 equivalence at the
       switch (upstream v2.3.5+).
@@ -218,5 +230,3 @@ k8e imports it for the embedded `crictl` command
       paths depend on them.
 - [ ] Re-check cri-dockerd conntrack fixes against upstream at the
       switch.
-- [ ] Evaluate the klog/klog-v2 panic-on-fatal and single-set-logger
-      changes against the executor's logger setup.
