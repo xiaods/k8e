@@ -352,11 +352,20 @@ pub const Store = struct {
         const next_id = try std.math.add(u64, self.next_worker_id, 1);
         const id = try std.fmt.allocPrint(self.allocator, "wk-{d:0>6}", .{self.next_worker_id});
         defer self.allocator.free(id);
-        const rec = Worker{
-            .id = try self.allocator.dupe(u8, id),
-            .status = try self.allocator.dupe(u8, worker_ready),
-            .capacity = capacity,
-            .created_at = now_secs,
+        // Duplicate the fields with a scoped errdefer each: a failure in
+        // the status copy must release the id copy, which the record-level
+        // cleanup below cannot reach yet.
+        const rec = blk: {
+            const id_dup = try self.allocator.dupe(u8, id);
+            errdefer self.allocator.free(id_dup);
+            const status_dup = try self.allocator.dupe(u8, worker_ready);
+            errdefer self.allocator.free(status_dup);
+            break :blk Worker{
+                .id = id_dup,
+                .status = status_dup,
+                .capacity = capacity,
+                .created_at = now_secs,
+            };
         };
         errdefer freeWorkerFields(self.allocator, rec);
         const id_copy = try self.allocator.dupe(u8, id);
@@ -423,12 +432,18 @@ pub const Store = struct {
         defer self.allocator.free(id);
         const rec = try dupeActor(self.allocator, id, worker.id, actor_running, tenant_id, name, "", now_secs, now_secs);
         errdefer freeActorFields(self.allocator, rec);
+        // Both returned ids are duplicated BEFORE the append: after it the
+        // record's fields belong to the store, and a failed allocation past
+        // that point would run this errdefer against memory the store also
+        // owns (the Actor would linger with freed fields).
         const id_copy = try self.allocator.dupe(u8, id);
         errdefer self.allocator.free(id_copy);
+        const worker_id_copy = try self.allocator.dupe(u8, worker.id);
+        errdefer self.allocator.free(worker_id_copy);
         try self.actors.append(rec);
         self.next_actor_id = next_id;
         self.mutations += 1;
-        return .{ .id = id_copy, .worker_id = try self.allocator.dupe(u8, worker.id) };
+        return .{ .id = id_copy, .worker_id = worker_id_copy };
     }
 
     /// sleepActor transitions a running Actor to sleeping: it releases its
@@ -441,11 +456,17 @@ pub const Store = struct {
         for (self.actors.items) |*rec| {
             if (std.mem.eql(u8, rec.id, id)) {
                 if (!std.mem.eql(u8, rec.status, actor_running)) return false;
+                // Prepare both replacement fields before freeing the old
+                // ones: a failure mid-transition must leave the record
+                // fully intact (the route keeps the store on error).
                 const ckpt = try std.fmt.allocPrint(self.allocator, "/var/lib/k8e-sandbox/checkpoints/{s}.state", .{id});
+                errdefer self.allocator.free(ckpt);
+                const status_dup = try self.allocator.dupe(u8, actor_sleeping);
+                errdefer self.allocator.free(status_dup);
                 self.allocator.free(rec.checkpoint_ref);
                 rec.checkpoint_ref = ckpt;
                 self.allocator.free(rec.status);
-                rec.status = try self.allocator.dupe(u8, actor_sleeping);
+                rec.status = status_dup;
                 rec.last_transition_at = now_secs;
                 self.mutations += 1;
                 return true;
@@ -485,12 +506,21 @@ pub const Store = struct {
         }
         const worker = best orelse return error.NoCapacity;
 
+        // Prepare all replacement fields before freeing the old ones: a
+        // failure mid-transition must leave the record fully intact (the
+        // route keeps the store on error).
+        const worker_id_dup = try self.allocator.dupe(u8, worker.id);
+        errdefer self.allocator.free(worker_id_dup);
+        const status_dup = try self.allocator.dupe(u8, actor_running);
+        errdefer self.allocator.free(status_dup);
+        const ckpt_dup = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(ckpt_dup);
         self.allocator.free(rec.worker_id);
-        rec.worker_id = try self.allocator.dupe(u8, worker.id);
+        rec.worker_id = worker_id_dup;
         self.allocator.free(rec.status);
-        rec.status = try self.allocator.dupe(u8, actor_running);
+        rec.status = status_dup;
         self.allocator.free(rec.checkpoint_ref);
-        rec.checkpoint_ref = try self.allocator.dupe(u8, "");
+        rec.checkpoint_ref = ckpt_dup;
         rec.last_transition_at = now_secs;
         self.mutations += 1;
         return true;
@@ -570,6 +600,20 @@ pub const Store = struct {
             }
         }
         return null;
+    }
+
+    /// hasActor reports whether an Actor with this id exists. The
+    /// sleep/wake routes use it to answer 404 for an absent id before
+    /// mapping a wrong-state rejection to 409. A concurrent delete between
+    /// this check and the transition still yields a non-success status,
+    /// so the check does not need to be race-free.
+    pub fn hasActor(self: *Store, id: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) return true;
+        }
+        return false;
     }
 
     /// listJSON renders the sandbox collection (`{"sandboxes":[...]}`).
@@ -739,11 +783,21 @@ pub const Store = struct {
 
         var min_next_w: u64 = 1;
         for (parsed.value.workers) |rec| {
-            const owned = Worker{
-                .id = try store.allocator.dupe(u8, rec.id),
-                .status = try store.allocator.dupe(u8, rec.status),
-                .capacity = rec.capacity,
-                .created_at = rec.createdAt,
+            // Duplicate the fields with a scoped errdefer each: a failure
+            // in the status copy must release the id copy, which neither
+            // store.deinit() (the Worker was never appended) nor the
+            // append-failure cleanup below can reach.
+            const owned = blk: {
+                const id_dup = try store.allocator.dupe(u8, rec.id);
+                errdefer store.allocator.free(id_dup);
+                const status_dup = try store.allocator.dupe(u8, rec.status);
+                errdefer store.allocator.free(status_dup);
+                break :blk Worker{
+                    .id = id_dup,
+                    .status = status_dup,
+                    .capacity = rec.capacity,
+                    .created_at = rec.createdAt,
+                };
             };
             store.workers.append(owned) catch |err| {
                 freeWorkerFields(store.allocator, owned);

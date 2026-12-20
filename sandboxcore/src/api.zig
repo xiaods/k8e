@@ -186,11 +186,21 @@ pub fn route(
             return notFound(allocator);
         }
         if (std.mem.eql(u8, method, "DELETE")) {
-            const deleted = store.deleteWorker(id) catch |err| switch (err) {
-                error.WorkerHasActors => return errorResponse(allocator, "409 Conflict", "worker has running actors; sleep or delete them first"),
-            };
-            if (!deleted) return notFound(allocator);
+            // Render the response body BEFORE the delete: an allocation
+            // failure must leave the Worker in place with nothing to
+            // persist, instead of deleting it in memory while the caller
+            // skips persistence (same ordering as the sandbox DELETE).
             const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{id}) catch return oom();
+            const deleted = store.deleteWorker(id) catch |err| switch (err) {
+                error.WorkerHasActors => {
+                    allocator.free(msg);
+                    return errorResponse(allocator, "409 Conflict", "worker has running actors; sleep or delete them first");
+                },
+            };
+            if (!deleted) {
+                allocator.free(msg);
+                return notFound(allocator);
+            }
             var resp = json("200 OK", msg);
             resp.mutated = true;
             return resp;
@@ -222,9 +232,17 @@ pub fn route(
             return notFound(allocator);
         }
         if (std.mem.eql(u8, method, "DELETE")) {
-            const deleted = store.deleteActor(sub) catch return oom();
-            if (!deleted) return notFound(allocator);
+            // Render the response body BEFORE the delete (same ordering
+            // rule as the other mutating routes).
             const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{sub}) catch return oom();
+            const deleted = store.deleteActor(sub) catch {
+                allocator.free(msg);
+                return oom();
+            };
+            if (!deleted) {
+                allocator.free(msg);
+                return notFound(allocator);
+            }
             var resp = json("200 OK", msg);
             resp.mutated = true;
             return resp;
@@ -345,12 +363,18 @@ fn createActor(
     now_secs: i64,
 ) Response {
     var req: ActorRequest = .{};
+    // Keep the parsed value alive until scheduleActor has copied the
+    // fields: escaped JSON strings (\u0061 etc.) are arena-owned by the
+    // parse result, and a block-scoped defer freed the arena before
+    // scheduleActor duplicated req.name/req.tenantId (same ownership
+    // rule as createSandbox above).
+    var parsed_owner: ?std.json.Parsed(ActorRequest) = null;
+    defer if (parsed_owner) |p| p.deinit();
     if (body.len > 0) {
-        const parsed = std.json.parseFromSlice(ActorRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        parsed_owner = std.json.parseFromSlice(ActorRequest, allocator, body, .{ .ignore_unknown_fields = true }) catch {
             return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
         };
-        defer parsed.deinit();
-        req = parsed.value;
+        req = parsed_owner.?.value;
     }
     if (req.name.len == 0) {
         return errorResponse(allocator, "400 Bad Request", "name is required");
@@ -383,9 +407,18 @@ fn sleepActor(
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
+    if (!store.hasActor(id)) return notFound(allocator);
     const slept = store.sleepActor(id, now_secs) catch return oom();
     if (!slept) return errorResponse(allocator, "409 Conflict", "actor is not running");
-    const record = (store.getActorJSON(allocator, id) catch return oom()) orelse return notFound(allocator);
+    const maybe_record = store.getActorJSON(allocator, id) catch {
+        // The sleep committed but rendering failed: report it as mutated
+        // so the caller still persists the successful transition instead
+        // of letting memory and disk diverge (rollback = .none).
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
+    const record = maybe_record orelse return notFound(allocator);
     var resp = json("200 OK", record);
     resp.mutated = true;
     return resp;
@@ -398,12 +431,20 @@ fn wakeActor(
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
+    if (!store.hasActor(id)) return notFound(allocator);
     const woke = store.wakeActor(id, now_secs) catch |err| switch (err) {
         error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
         else => return oom(),
     };
     if (!woke) return errorResponse(allocator, "409 Conflict", "actor is not sleeping");
-    const record = (store.getActorJSON(allocator, id) catch return oom()) orelse return notFound(allocator);
+    const maybe_record = store.getActorJSON(allocator, id) catch {
+        // The wake committed but rendering failed: report it as mutated
+        // so the caller still persists the successful transition.
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
+    const record = maybe_record orelse return notFound(allocator);
     var resp = json("200 OK", record);
     resp.mutated = true;
     return resp;

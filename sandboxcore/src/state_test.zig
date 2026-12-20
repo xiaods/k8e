@@ -461,3 +461,90 @@ test "state round-trip preserves Workers and Actors with id counters" {
     }
     try testing.expectEqualStrings("ac-000002", a2.id);
 }
+
+test "scheduleActor leaves no partial record when any allocation fails" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+        var store = state.Store.init(allocator);
+        defer store.deinit();
+
+        // The returned ids are now duplicated BEFORE the Actor is appended,
+        // so a failure past the append is impossible: either the schedule
+        // committed exactly one fully-owned record, or the store is
+        // unchanged (a post-append failure used to leave an Actor with
+        // freed fields behind).
+        if (store.createWorker(2, 1)) |wid| {
+            defer allocator.free(wid);
+            const before = store.actors.items.len;
+            if (store.scheduleActor("t", "n", 2)) |scheduled| {
+                defer {
+                    allocator.free(scheduled.id);
+                    allocator.free(scheduled.worker_id);
+                }
+                try testing.expectEqual(before + 1, store.actors.items.len);
+                return;
+            } else |_| {
+                try testing.expectEqual(before, store.actors.items.len);
+            }
+        } else |_| {
+            try testing.expectEqual(@as(usize, 0), store.workers.items.len);
+            try testing.expectEqual(@as(usize, 0), store.actors.items.len);
+        }
+    }
+}
+
+test "sleep and wake keep records intact when their allocations fail" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+        var store = state.Store.init(allocator);
+        defer store.deinit();
+
+        const wid = store.createWorker(1, 1) catch continue;
+        defer allocator.free(wid);
+        const scheduled = store.scheduleActor("t", "n", 2) catch continue;
+        defer {
+            allocator.free(scheduled.id);
+            allocator.free(scheduled.worker_id);
+        }
+
+        // Replacement fields are prepared before the old ones are freed:
+        // after any failed transition the record must still be readable
+        // and hold its pre-transition state (no dangling fields, no
+        // double free at deinit).
+        var sleeping = false;
+        if (store.sleepActor(scheduled.id, 3)) |ok| {
+            try testing.expect(ok);
+            sleeping = true;
+        } else |_| {}
+        {
+            const rec = (try store.getActorJSON(testing.allocator, scheduled.id)).?;
+            defer testing.allocator.free(rec);
+            if (sleeping) {
+                try testing.expect(std.mem.indexOf(u8, rec, "\"status\":\"sleeping\"") != null);
+            } else {
+                try testing.expect(std.mem.indexOf(u8, rec, "\"status\":\"running\"") != null);
+            }
+        }
+        if (!sleeping) continue;
+
+        var woke = false;
+        if (store.wakeActor(scheduled.id, 4)) |ok| {
+            try testing.expect(ok);
+            woke = true;
+        } else |_| {}
+        {
+            const rec = (try store.getActorJSON(testing.allocator, scheduled.id)).?;
+            defer testing.allocator.free(rec);
+            if (woke) {
+                try testing.expect(std.mem.indexOf(u8, rec, "\"status\":\"running\"") != null);
+            } else {
+                try testing.expect(std.mem.indexOf(u8, rec, "\"status\":\"sleeping\"") != null);
+            }
+        }
+        if (woke) return;
+    }
+}

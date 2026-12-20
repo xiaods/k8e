@@ -22,10 +22,12 @@ Shipped here:
   connection. Mutations are persisted **before** they are acknowledged
   (atomic tmp + fsync + rename under a persist lock with a mutation
   sequence, so concurrent handlers can never publish an older snapshot
-  over a newer one); a persist failure rolls the mutation back and
-  answers 500. Only a missing state file is a first boot — a corrupt or
-  unreadable one stops startup with the file untouched instead of
-  overwriting the last good snapshot with an empty registry.
+  over a newer one). On a persist failure sandbox mutations are rolled
+  back and answered 500; Worker/Actor mutations are retained in memory
+  (rollback = .none), answered 500, and converge with the next
+  successful snapshot. Only a missing state file is a first boot — a
+  corrupt or unreadable one stops startup with the file untouched
+  instead of overwriting the last good snapshot with an empty registry.
 
 Not here yet (by design):
 
@@ -67,8 +69,8 @@ sandboxd — flags/env arrive with the packaging work).
 | POST | `/v1/actors` | Schedule an Actor: `{"name":"...","tenantId":"..."}` → 201 (503 when every Worker is full) |
 | GET | `/v1/actors` | List: `{"actors":[...]}` |
 | GET | `/v1/actors/{id}` | One Actor |
-| POST | `/v1/actors/{id}/sleep` | running → sleeping: releases the Worker slot, records the checkpoint path (509/409 semantics: 409 when not running) |
-| POST | `/v1/actors/{id}/wake` | sleeping → running: re-schedules onto any Worker with room (503 when none) |
+| POST | `/v1/actors/{id}/sleep` | running → sleeping: releases the Worker slot, records the checkpoint path (404 when absent, 409 when not running) |
+| POST | `/v1/actors/{id}/wake` | sleeping → running: re-schedules onto any Worker with room (404 when absent, 409 when not sleeping, 503 when none) |
 | DELETE | `/v1/actors/{id}` | Remove an Actor |
 | ANY | `/w/{id}/...` | Workbench proxy seam — 501 until Spike B |
 
