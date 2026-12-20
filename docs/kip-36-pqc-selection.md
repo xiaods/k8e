@@ -195,7 +195,7 @@ RFC and OpenSSL/Go ship implementations.
 
 | Surface | Stack | Phase 1 (hybrid KEM) | Phase 2 (PQC sigs) |
 |---|---|---|---|
-| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}` under `--sandbox-pqc=hybrid` — hybrid first, classical retained as fallback (a singleton hybrid list would reject classical-only peers and leave no group for TLS 1.2, since X25519MLKEM768 is TLS-1.3-only; P-256 stays in the list so P-256-only TLS 1.2 peers — served by today's Go defaults — still negotiate; a strict PQC-only mode, if ever wanted, is a separate flag with its own migration path) | Blocked on Go ML-DSA certs; stays ECDSA |
+| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.X25519, tls.CurveP256}` under `--sandbox-pqc=hybrid` — hybrid first, classical retained as fallback (a singleton hybrid list would reject classical-only peers and leave no group for TLS 1.2, since the hybrid groups are TLS-1.3-only; P-256 stays in the list so P-256-only TLS 1.2 peers — served by today's Go defaults — still negotiate; `SecP256r1MLKEM768` is preferred where NIST-curve compliance is demanded and `SecP384r1MLKEM1024` on high-value links per the selection table — the offered set is environment-selected, not one fixed order for every deployment; a strict PQC-only mode, if ever wanted, is a separate flag with its own migration path) | Blocked on Go ML-DSA certs; stays ECDSA |
 | CLI ↔ gateway client | Go crypto/tls | Same, via shared client config | Same |
 | Control-plane internal mTLS | Go | Same | Same |
 | MCP adapter :8443 | Go (TLS mirror) | Mirrors gateway config automatically | Mirrors gateway |
