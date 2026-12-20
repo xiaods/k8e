@@ -125,9 +125,11 @@ transitive):
   (`pkg/sandboxmatrix/grpc/cert.go`) — preserve hostname validation
   in a kept package.
 - Transitive: `pkg/sandboxmatrix/controller.go` imports `pkg/metrics`,
-  which imports the removed `pkg/daemons/config`; `pkg/util` also
-  imports that config package — break both edges (move the shared
-  constants/validation, or the importing helpers, into kept packages).
+  which imports both removed packages `pkg/daemons/config` **and**
+  `pkg/agent/https` (`pkg/metrics/metrics.go:10`); `pkg/util` also
+  imports the config package — break all these edges (move the shared
+  constants/validation, or the importing helpers, into kept packages)
+  before deleting `pkg/daemons/config` or `pkg/agent`.
 - `pkg/deploy` imports `pkg/agent/util` (`pkg/deploy/controller.go`) —
   move that helper into a kept package before removing `pkg/agent`.
 
