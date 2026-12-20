@@ -19,7 +19,7 @@ for k8e Sandbox 2.0, per the roadmap's explicit constraints:
 - Must be based on OpenSSL native PQC capabilities
 
 The selection, verified against the shipped state of each runtime (see
-[Implementation status matrix](#implementation-status-matrix)):
+[Implementation status matrix](#implementation-status-matrix-verified-2026-12-19)):
 
 | Cryptographic role | Selection | Status |
 |---|---|---|
@@ -92,8 +92,17 @@ signatures until Go lands PQC certs.
 | `SecP256r1MLKEM768` | Where NIST-curve compliance is demanded (FIPS-mode environments) |
 | `SecP384r1MLKEM1024` | High-value long-lived links (CA-issuance channel, snapshot sync) |
 
-Pure classical `X25519` remains offered for rollback compatibility while
-PQC is off, and is dropped once PQC mode is stable.
+Current behavior (verified 2026-12-19): no Go code in k8e sets
+`CurvePreferences`, and `--sandbox-pqc` is not implemented — so the
+gateway and Go clients inherit Go 1.26's default group selection,
+which **already offers X25519MLKEM768** alongside classical groups.
+The roadmap's off-by-default posture is therefore not today's
+behavior; D1 below asks approvers to decide whether to introduce an
+explicit classical-only pin. Pure classical `X25519` remains in the
+offered set for rollback compatibility with classical-only peers
+(and TLS 1.2, which cannot negotiate the TLS-1.3-only hybrid group);
+it is dropped from the *preferred* position once PQC mode is stable,
+not from the list.
 
 ### Signatures — hybrid-first sequencing
 
@@ -103,8 +112,18 @@ PQC is off, and is dropped once PQC mode is stable.
    retroactive threat.
 2. **Phase 2: ML-DSA-65** for certificate chains on OpenSSL-terminated
    surfaces (CLI cert tooling `pkg/cert`, any OpenSSL-linked TLS endpoint).
-   Go surfaces migrate when `crypto/tls` ships ML-DSA certificates — the
-   switch is a config change (signature algorithm list), not a redesign.
+   Go surfaces migrate when `crypto/tls` ships ML-DSA certificates.
+   That switch is **code, not configuration**: k8e's certificate code
+   is typed to ECDSA throughout — `ensureCA` returns
+   `*ecdsa.PrivateKey` and `generateCA`/`ensureServerCert` call
+   `ecdsa.GenerateKey` (`pkg/sandboxmatrix/grpc/cert.go`),
+   `signClientCert` takes `caKey *ecdsa.PrivateKey`,
+   `pemEncodeECPrivateKey` marshals only EC keys, and the client
+   mirrors the types (`createCSR` takes `*ecdsa.PrivateKey`,
+   `loadClientKey` parses EC keys in `pkg/sandbox/client/client.go`).
+   Migration therefore replaces key generation and key types, PEM
+   encoding, CSR creation, and CA loading, and adds the TLS
+   signature-algorithm configuration (no such option is set today).
 3. **Root/offline CA option: SLH-DSA-SHA2-128f** for the long-lived root
    where stateful-key-opsec (XMSS) is unwanted. Off by default.
 
@@ -116,9 +135,17 @@ quantum-resistant: Grover's algorithm halves effective key length, and
 256-bit symmetric keys remain safe. **No PQC algorithm is inserted into
 symmetric paths** — doing so would add size and risk for zero security.
 "Quantum-resistant protection for API keys and session credentials" is
-satisfied by (a) the hybrid-KEM TLS channel they travel over and (b)
-AES-256-GCM at-rest encryption for snapshots and persistent state
-(roadmap coverage item, off by default).
+**planned, conditional on implementation and enablement** — neither
+half exists today: (a) the hybrid-KEM TLS channel they travel over
+requires the `--sandbox-pqc` flag, which is proposed but not
+implemented (and its absence does not mean hybrid key exchange is
+off: no Go config sets `CurvePreferences`, so Go 1.26's defaults
+already offer X25519MLKEM768 to peers), and (b) AES-256-GCM at-rest
+encryption for snapshots and persistent state is a roadmap coverage
+item behind the proposed `--sandbox-encrypt-state` flag (off by
+default when it lands; see D4). Whether the `sandbox-apikeys` Secret
+itself is covered by that at-rest encryption is an open decision —
+snapshot encryption alone does not establish it.
 
 ### Merkle Tree certificates — seam now, adoption post-RFC
 
@@ -144,10 +171,15 @@ RFC and OpenSSL/Go ship implementations.
    mirroring Go's `CurvePreferences` / `Config` fields and OpenSSL's group
    config. Flipping PQC on/off is a restart, not a rebuild.
 2. **Off by default, enabled on demand** (roadmap principle). Note the
-   tension: Go ≥1.24 and OpenSSL ≥3.5 enable X25519MLKEM768 **by default**
-   — so the k8e gateway explicitly sets `CurvePreferences: []string{"X25519"}`
-   (classical) unless `--sandbox-pqc` is set, keeping the roadmap's
-   default posture honest. When enabled: `X25519MLKEM768` first.
+   tension: Go ≥1.24 and OpenSSL ≥3.5 enable X25519MLKEM768 **by
+   default**, and k8e sets no `CurvePreferences` today, so the gateway
+   already offers hybrid key exchange — the roadmap's off-by-default
+   posture is aspirational, not current. D1 asks whether to introduce
+   an explicit pin (`CurvePreferences: []tls.CurveID{tls.X25519}`,
+   classical-only) for `--sandbox-pqc=off`, accepting that this is new
+   behavior, not a description of the status quo. When enabled:
+   `X25519MLKEM768` first, classical retained behind it (see the
+   rollout table).
 3. **One flag, whole stack**: `--sandbox-pqc=off|hybrid|pq` — off (today's
    classical), hybrid (PQ KEM + classical signatures), pq (PQ signatures
    where supported). Per-surface overrides stay internal.
@@ -160,7 +192,7 @@ RFC and OpenSSL/Go ship implementations.
 
 | Surface | Stack | Phase 1 (hybrid KEM) | Phase 2 (PQC sigs) |
 |---|---|---|---|
-| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences=["X25519MLKEM768"]` under `--sandbox-pqc=hybrid` | Blocked on Go ML-DSA certs; stays ECDSA |
+| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}` under `--sandbox-pqc=hybrid` — hybrid first, classical retained as fallback (a singleton hybrid list would reject classical-only peers and leave no group for TLS 1.2, since X25519MLKEM768 is TLS-1.3-only; a strict PQC-only mode, if ever wanted, is a separate flag with its own migration path) | Blocked on Go ML-DSA certs; stays ECDSA |
 | CLI ↔ gateway client | Go crypto/tls | Same, via shared client config | Same |
 | Control-plane internal mTLS | Go | Same | Same |
 | MCP adapter :8443 | Go (TLS mirror) | Mirrors gateway config automatically | Mirrors gateway |
@@ -190,9 +222,15 @@ Phase 2's gate is the same benchmark with ML-DSA chains, and the roadmap's
 
 ## Decisions requested
 
-- **D1 — default posture.** Keep `--sandbox-pqc=off` (classical
-  `CurvePreferences`) despite Go/OpenSSL defaults being hybrid-on, per the
-  roadmap's off-by-default principle. Recommend: yes.
+- **D1 — default posture.** Today the gateway sets no
+  `CurvePreferences`, so Go 1.26's defaults already offer
+  X25519MLKEM768 — hybrid key exchange is effectively on, flag or no
+  flag. Decide explicitly: (a) introduce the roadmap's off-by-default
+  classical pin (`--sandbox-pqc=off` → `[]tls.CurveID{tls.X25519}`),
+  a behavior change to approve on purpose, or (b) accept the inherited
+  Go default and drop the off-by-default claim for key exchange.
+  Recommend: (a) pin explicitly, so the posture is a decision rather
+  than a library default nobody chose.
 - **D2 — Go ML-DSA gap.** Do not proxy Go surfaces through OpenSSL to get
   PQC signatures early; keep classical signatures until Go lands ML-DSA
   certs (hybrid KEM already removes the retroactive-decryption risk).

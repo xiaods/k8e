@@ -41,7 +41,7 @@ Last audited: **2026-12-18**, against the in-tree sandbox matrix, gRPC proto,
 | [KIP-29](kip-29-rqlite-etcd-compat-backend.md) | rqlite + etcd v3 compatibility backend (epic #592) | Proposed — M0 (design + rqlite capability evidence) and M1 (etcd v3 compatibility layer, `pkg/rqlitecompat`) complete; Zig port and K8E integration open |
 | [KIP-34](kip-34-zig-first-single-process-service.md) | Zig-first single-process service; drop the k3s dependency; generic Kubernetes support | Draft — coupling inventory complete; [patch audit complete](kip-34-patch-audit.md) (~12-patch overlay); upstream-k8s build switch is the Phase 0 critical path |
 | [KIP-35](kip-35-sandbox-core-service-workbench.md) | k8e-sandbox core service: web workbench, embedded pi+loopx agent, standalone (no k8s) + optional cluster scale-out | Draft — Spike B delivered (sandbox image + pi/loopx supervision); Spike A delivered at probe level (standalone runsc, host prerequisites recorded); Spike C delivered at probe level (checkpoint/restore); core-service skeleton delivered (PR #691); Worker implementation open |
-| [KIP-36](kip-36-pqc-selection.md) | PQC algorithm selection and crypto agility — hybrid-first (X25519MLKEM768 KEM now, ML-DSA-65 signatures when stacks support), OpenSSL-native (no OQS), Merkle Tree cert seam post-RFC | Draft — Phase 0 selection complete; Phase 1 hybrid-KEM flag open |
+| [KIP-36](kip-36-pqc-selection.md) | PQC algorithm selection and crypto agility — hybrid-first (X25519MLKEM768 KEM now, ML-DSA-65 signatures when stacks support), OpenSSL-native (no OQS), Merkle Tree cert seam now; adoption post-RFC | Draft — Phase 0 selection complete; Phase 1 hybrid-KEM flag open |
 
 ### Sandbox matrix (core)
 
