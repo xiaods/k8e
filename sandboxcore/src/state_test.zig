@@ -512,7 +512,11 @@ test "scheduleActor leaves no partial record when any allocation fails" {
                 try testing.expectEqual(before + 1, store.actors.items.len);
                 return;
             } else |err| switch (err) {
-                error.OutOfMemory => {}, // injected failure: retry
+                error.OutOfMemory => {
+                    // Injected failure: the store must be unchanged — no
+                    // partially owned Actor may linger.
+                    try testing.expectEqual(before, store.actors.items.len);
+                },
                 else => return err, // a logic regression must fail the test
             }
         } else |err| switch (err) {

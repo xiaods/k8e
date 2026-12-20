@@ -793,14 +793,18 @@ pub const Store = struct {
         }
         store.next_id = @max(@max(1, parsed.value.nextId), min_next);
 
+        // Restored-id indexes: duplicate rejection and the running-Actor
+        // reference check below need id lookups, and rescanning the
+        // growing collections would be quadratic in the snapshot size.
+        var worker_ids = std.StringHashMap(void).init(store.allocator);
+        defer worker_ids.deinit();
         var min_next_w: u64 = 1;
         for (parsed.value.workers) |rec| {
             // A snapshot with two records sharing an id corrupts every
             // id-addressed operation (delete removes the first, reads
             // still find the second) — reject it outright.
-            for (store.workers.items) |existing| {
-                if (std.mem.eql(u8, existing.id, rec.id)) return error.MalformedState;
-            }
+            const gop = try worker_ids.getOrPut(rec.id);
+            if (gop.found_existing) return error.MalformedState;
             // Duplicate the fields with a scoped errdefer each: a failure
             // in the status copy must release the id copy, which neither
             // store.deinit() (the Worker was never appended) nor the
@@ -825,24 +829,18 @@ pub const Store = struct {
         }
         store.next_worker_id = @max(@max(1, parsed.value.nextWorkerId), min_next_w);
 
+        var actor_ids = std.StringHashMap(void).init(store.allocator);
+        defer actor_ids.deinit();
         var min_next_a: u64 = 1;
         for (parsed.value.actors) |rec| {
-            for (store.actors.items) |existing| {
-                if (std.mem.eql(u8, existing.id, rec.id)) return error.MalformedState;
-            }
+            const gop = try actor_ids.getOrPut(rec.id);
+            if (gop.found_existing) return error.MalformedState;
             // A running Actor must reference a restored Worker, otherwise
             // it reports running while consuming no slot on any Worker.
             // Sleeping Actors are exempt: their previous Worker may have
             // been deleted after they released its slot.
             if (std.mem.eql(u8, rec.status, actor_running)) {
-                var assigned = false;
-                for (store.workers.items) |*w| {
-                    if (std.mem.eql(u8, w.id, rec.workerId)) {
-                        assigned = true;
-                        break;
-                    }
-                }
-                if (!assigned) return error.MalformedState;
+                if (!worker_ids.contains(rec.workerId)) return error.MalformedState;
             }
             const owned = try dupeActor(store.allocator, rec.id, rec.workerId, rec.status, rec.tenantId, rec.name, rec.checkpointRef, rec.createdAt, rec.lastTransitionAt);
             store.actors.append(owned) catch |err| {
