@@ -99,9 +99,13 @@ Work required to call it generic:
    needs a full re-scope.
 2. **helm-controller** — drop entirely, or keep behind a flag for the
    transition releases?
-3. **k3s patch overlay** — which k3s behaviors are load-bearing for k8e
-   (snapshotter tuning, registry mirrors, disabled controllers)? Needs a
-   patch-by-patch audit in Phase 0.
+3. ~~**k3s patch overlay**~~ — **resolved 2026-12-19: the patch-by-patch
+   audit is complete** — [kip-34-patch-audit.md](kip-34-patch-audit.md).
+   53 commits across the four forks; the load-bearing thin overlay is ~8
+   patches (4 kubernetes admission/CSI/capabilities, 3 containerd
+   registry-mirror, 1 etcd crash fix); the rest is k3s process embedding,
+   release tooling, and dependency alignment that the upstream switch
+   drops.
 
 ## Phased plan (aligned with roadmap 2.0)
 
