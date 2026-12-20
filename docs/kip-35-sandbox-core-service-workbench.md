@@ -180,8 +180,11 @@ back the same path.
 
 k8e (the Kubernetes distribution) remains a separate product. k8e-sandbox
 2.0 ships as its own single binary that *can* use a Kubernetes cluster as a
-backend but does not require one. The k3s-derived embedding (KIP-34 D2) is
-only exercised in cluster mode, progressively replaced by upstream k8s.
+backend but does not require one. The 2026-12-20 removal decision (KIP-34
+D2) makes standalone `sandboxcore` the default binary and deletes the
+k3s-derived embedded control plane; cluster mode installs
+`pkg/sandboxmatrix` onto an existing conformant cluster with no embedded
+apiserver/etcd/kubelet.
 
 ## Asset reuse inventory (audited 2026-12-18)
 
@@ -194,7 +197,7 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 | `pkg/sandboxcli` (30 commands) | **Keep** — CLI client of the core service |
 | `pkg/sandboxmcp` | **Keep** — MCP entry, same backend |
 | `pkg/sandbox/e2b` | Removed in 2.0 Phase 0 (roadmap; PR #690, merged 2026-12-18) — n/a |
-| k8e k3s-derived server/agent/bootstrap | **Freeze** — cluster-mode only, upstream-k8s switch per KIP-34 |
+| k8e k3s-derived server/agent/bootstrap | **Remove** per KIP-34 D2 (2026-12-20) — the embedded control plane is deleted; standalone `sandboxcore` is the default binary |
 | Web frontend | **New** — the workbench (D2) |
 | Standalone containerd/gVisor backend | **New** — the local Worker implementation |
 | pi/loopx sandbox integration | **New** — image + sandboxd supervision (D3) |

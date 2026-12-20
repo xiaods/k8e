@@ -2,7 +2,7 @@
 
 | Author | Updated | Status |
 |--------|---------|--------|
-| @xiaods | 2026-12-18 | Draft — direction set by the project owner; coupling inventory complete; migration plan below. |
+| @xiaods | 2026-12-20 | Draft — direction set by the project owner; 2026-12-20 decision removes the embedded control plane (standalone default + optional cluster-on-k8s); coupling inventory + patch audit complete. |
 
 ## Summary
 
@@ -11,11 +11,16 @@ Three decisions that reshape how k8e is built and what it depends on:
 1. **Zig is the primary language for the k8e single-process service.** New
    services are written in Zig; existing Go services are frozen and migrated
    progressively. The single-binary, <100MB, 60-second-startup promise stays.
-2. **Remove the k3s dependency.** k8e today is a k3s fork: the entire
-   `k8s.io/*` staging stack, etcd, containerd, and cri-dockerd are replaced
-   with k3s-io forks via `go.mod`, and helm-controller is imported directly.
-   2.0 tracks upstream: `k8s.io/kubernetes` v1.37.x and upstream staging libs,
-   upstream etcd/containerd, no helm-controller.
+2. **Remove the k3s dependency — and the embedded Kubernetes control
+   plane with it.** k8e today is a k3s fork: the entire `k8s.io/*`
+   staging stack, etcd, containerd, and cri-dockerd are replaced with
+   k3s-io forks via `go.mod`, and helm-controller is imported directly.
+   The 2026-12-20 decision (revised D2) is **remove, don't replace**:
+   k8e 2.0 ships no embedded apiserver/etcd/kubelet. Standalone is the
+   default (sandboxcore drives gVisor via containerd, local SQLite);
+   cluster mode installs `pkg/sandboxmatrix` onto an existing conformant
+   cluster via its API. Both modes use upstream client-go/apimachinery
+   only — no `k8s.io/kubernetes` control-plane code, no helm-controller.
 3. **Generic Kubernetes support.** The sandbox layer (matrix controller, gRPC
    gateway, CLI, MCP, skills) deploys on any conformant Kubernetes cluster —
    not only k8e/k3s — using plain client-go, CRDs, and standard extension
@@ -65,19 +70,80 @@ embedding, the sandbox matrix controller, the gRPC gateway, and the in-pod
 - **Go components are frozen, then ported by seam.** `pkg/sandboxmatrix` and
   `pkg/sandbox/e2b`-replacements are ported after the k3s decoupling, along
   the client-go boundary (see D3).
-- **The k8s control plane itself is not rewritten.** k8e keeps embedding the
-  upstream Kubernetes control plane (apiserver, etcd) as a library/subprocess.
-  "Zig-first" applies to k8e's own services, not to a reimplementation of
-  Kubernetes.
+- **The embedded Kubernetes control plane is removed (2026-12-20
+  decision).** k8e 2.0 keeps no apiserver/etcd/kubelet in-process. The
+  "single-process service" is `sandboxcore` (Zig) plus the standalone
+  Worker; cluster mode is an optional install of `pkg/sandboxmatrix`
+  onto an existing conformant cluster, not an embedded control plane.
+  "Zig-first" applies to k8e's own services, which now own the whole
+  lifecycle without carrying Kubernetes' process-embedding code.
 
-### D2 — k3s decoupling
+### D2 — remove the embedded control plane (revised 2026-12-20)
 
-1. Replace `k8s.io/kubernetes` and all staging replaces with upstream
-   `v1.37.x`; carry k3s patches as a thin, reviewed overlay (or drop them).
-2. Replace etcd/containerd/cri-dockerd replaces with upstream releases.
-3. Drop helm-controller: k8e does not ship HelmChart as a cluster primitive;
-   manifests are staged as raw YAML (already the case for the sandbox layer).
-   Any remaining Helm-based installs move to `k8e-sandbox-cli`/manifest staging.
+The original plan replaced k3s forks with upstream and carried a thin
+patch overlay. That path was fully evaluated first (the patch audit,
+merged as #700, classified all 60 k3s-fork commits), and the owner then
+decided **remove, don't replace**: the patches are dominated by k3s
+process embedding (kubelet/apiserver as goroutines in one binary) and
+release tooling — exactly the weight 2.0 drops.
+
+1. **Standalone (default, local-first).** `sandboxcore` (Zig) drives
+   gVisor sandboxes directly via containerd (Spike A's standalone Worker
+   seam), state in local SQLite, one binary. No Kubernetes at all.
+2. **Cluster (optional).** The sandbox controller (`pkg/sandboxmatrix`:
+   CRDs + reconciler + gRPC gateway) installs onto an existing
+   conformant Kubernetes cluster through its API; sandboxes run on that
+   cluster's nodes. No embedded apiserver, no embedded etcd, no kubelet.
+   Cluster-mode k8s libraries are client-go/apimachinery/api only —
+   `pkg/sandboxmatrix` imports none of `k8s.io/kubernetes`, so this is a
+   `go.mod` line change, not a code change.
+3. **Drop helm-controller** (no HelmChart as a cluster primitive;
+   manifests staged as raw YAML) and the entire k3s replace block.
+
+Removal inventory (kept surface is the sandbox layer + standalone core):
+
+**Remove:** `pkg/daemons/{control,executor,agent,config}`, `pkg/server`
+control-plane wiring, `pkg/cli/server`, `pkg/etcd` + `pkg/etcdstorage`,
+`pkg/agent`, cert-monitor/k3s-cert paths, k3s multicall aliases.
+
+**Keep:** `pkg/sandboxmatrix` (cluster controller), `sandboxcore` +
+standalone Worker, `sandboxd`, `pkg/sandbox`/`sandboxcli`/`sandboxmcp`/
+`sandboxlayer`, `pkg/cert`/`generated`/`deploy`.
+
+Before deleting the Remove set, Phase 0 must first extract or replace
+the shared dependencies the kept surface still imports (direct and
+transitive):
+
+- `pkg/daemons/config.SandboxConfig` is the type of
+  `pkg/sandboxmatrix.Register`'s `cfg` argument
+  (`pkg/sandboxmatrix/controller.go`) — move the type into a kept
+  package (e.g. `pkg/sandboxmatrix/config`) and update the signature.
+- `config.DefaultSandboxNamespace` is used by the CLI
+  (`pkg/cli/cmds/server.go`) and the controller — preserve the shared
+  namespace default in a kept package.
+- `config.ValidateAdvertiseHostname` is used by the gateway
+  (`pkg/sandboxmatrix/grpc/cert.go`) — preserve hostname validation
+  in a kept package.
+- Transitive: `pkg/sandboxmatrix/controller.go` imports `pkg/metrics`,
+  which imports both removed packages `pkg/daemons/config` **and**
+  `pkg/agent/https` (`pkg/metrics/metrics.go:10`); `pkg/util` also
+  imports the config package — break all these edges (move the shared
+  constants/validation, or the importing helpers, into kept packages)
+  before deleting `pkg/daemons/config` or `pkg/agent`.
+- `pkg/deploy` imports `pkg/agent/util` (`pkg/deploy/controller.go`) —
+  move that helper into a kept package before removing `pkg/agent`.
+
+Ordering: add a Phase 0 step that **names the replacement entrypoint
+for `sandboxmatrix.Register`** before deleting `pkg/server` wiring —
+today `pkg/server/server.go:263` is its only caller. The cluster-mode
+install path (manifests + CRDs + gateway Service) does not start the Go
+reconciler, so the new entrypoint must be explicit (e.g. a cluster-mode
+subcommand of the standalone binary or a dedicated controller binary)
+before the wiring is removed.
+
+The execution PRs (go.mod split, shared-dependency extraction,
+reconciler entrypoint, control-plane deletion, server-command reshape)
+follow as separate changes.
 
 ### D3 — generic Kubernetes support
 
@@ -88,8 +154,9 @@ Work required to call it generic:
   layout, service CIDR discovery) — resolve from standard APIs.
 - Publish the sandbox layer's install path (manifests + CRDs + gateway
   Service) as a supported mode on upstream k8s conformance-tested clusters.
-- The k8e single binary remains a conformant cluster; the sandbox layer treats
-  its own host cluster as just another conformant target.
+- Cluster mode is an optional install onto a conformant cluster — the
+  k8e binary no longer embeds one. The sandbox layer treats any target
+  cluster (including a k8e-installed one) as a conformant target.
 
 ## Open questions (owner confirmation on the Goal page)
 
@@ -99,34 +166,41 @@ Work required to call it generic:
    needs a full re-scope.
 2. **helm-controller** — drop entirely, or keep behind a flag for the
    transition releases?
-3. ~~**k3s patch overlay**~~ — **resolved 2026-12-19: the patch-by-patch
-   audit is complete** — [kip-34-patch-audit.md](kip-34-patch-audit.md).
-   60 commits across the seven k3s forks go.mod replaces; the
-   load-bearing overlay to carry is 15 patches (6 kubernetes — 4
-   admission/CSI/capabilities behaviors + 2 apiserver embedding hooks
-   the executor already calls; 3 containerd registry-mirror; 3 etcd —
-   crash fix + ErrNotify/ErrMemberRemoved exports both embedded-etcd
-   paths require + callOpts default the AddressKey write path relies
-   on; 1 cri-tools embeddable for the crictl command; 2
-   klog/v2 — panic-on-fatal + logger-once, load-bearing for the
-   executor's defer-recover embedding pattern); the rest is k3s process
-   embedding, release tooling, and dependency alignment that the
-   upstream switch drops — all pending evaluations resolved (klog/v2
-   and etcd callOpts carried; klog v1, containerd snapshotter dropped
-   with in-tree evidence).
+3. ~~**k3s patch overlay**~~ — **resolved 2026-12-19, then superseded by
+   the 2026-12-20 removal decision**: the patch-by-patch audit
+   ([kip-34-patch-audit.md](kip-34-patch-audit.md)) classified all 60
+   commits across the seven k3s forks. The 14-patch overlay it proposed
+   was the *replace* path; D2 now removes the embedded control plane
+   instead, so that overlay is **not carried**. Audit findings that
+   remain relevant to the kept surface: the cri-tools "Make embeddable"
+   patch (the embedded `crictl` command survives) and the klog/v2
+   embedding semantics (if the standalone binary keeps the defer-recover
+   logger pattern). The apiserver/etcd/registry-mirror patches are moot
+   — their consumers are deleted.
 
 ## Phased plan (aligned with roadmap 2.0)
 
-### Phase 0 (2026 Q4 – 2027 Q1) — decouple and baseline
+### Phase 0 (2026 Q4 – 2027 Q1) — remove the control plane, baseline the kept surface
 
-- Build with upstream `k8s.io/kubernetes` v1.37.x + upstream staging; run the
-  full test suite; diff behaviors. *(this is the critical-path item)*
+- Extract the shared dependencies of the kept surface **first**
+  (see D2 dependency list: `SandboxConfig`, `DefaultSandboxNamespace`,
+  `ValidateAdvertiseHostname`, `pkg/agent/util`, `pkg/metrics`/
+  `pkg/util` config edges) and name the replacement entrypoint for
+  `sandboxmatrix.Register` (currently only called from
+  `pkg/server/server.go:263`).
+- Delete the embedded control plane per the D2 removal inventory
+  (daemons/control, executor, agent, server wiring, etcd, k3s aliases);
+  standalone `sandboxcore` becomes the default binary. *(this is the
+  critical-path item — it replaces the former "build with upstream
+  k8s.io/kubernetes" item, which the 2026-12-20 decision retired)*
+- Switch cluster-mode k8s libraries (client-go/apimachinery/api) to
+  upstream tags; `pkg/sandboxmatrix` imports no `k8s.io/kubernetes`
+  control-plane code, so no overlay is carried.
 - Drop helm-controller; replace HelmChart staging with raw manifests.
-- etcd/containerd/cri-dockerd replaces → upstream.
 - Zig service skeleton for the Actor control plane (net-new code, no Go port
   yet): process supervision, config, mTLS listener seam for PQC (roadmap).
-- k3s-patch audit: list every k3s-io fork patch k8e relies on; classify
-  keep/drop/reimplement.
+- Patch audit retained as evidence for the removal decision (merged as
+  #700); the overlay it proposed is not carried.
 
 ### Phase 1 (2027 Q1–Q2) — Zig beachhead
 
@@ -139,13 +213,14 @@ Work required to call it generic:
 
 - Port `pkg/sandboxmatrix` controller + orchestrator hot paths to Zig,
   keeping CRDs and the gRPC contract stable.
-- etcd access via a Zig client path (KIP-1/KIP-29 backends) for the Actor
-  store.
+- Actor state backed by the standalone core's store (SQLite / KIP-1 /
+  KIP-29 backends) — no embedded etcd remains.
 
 ### Phase 3 (2027 Q4+) — consolidation
 
-- Go components left only where upstream k8s requires Go embedding.
-- Generic-k8s deployment documented and benchmarked.
+- Go components left only where the kept cluster controller still needs
+  them (port by seam continues); no embedded upstream k8s remains.
+- Standalone + cluster-on-k8s deployment documented and benchmarked.
 
 ## Consequences
 

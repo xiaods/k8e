@@ -34,11 +34,15 @@ security enhancement for long-term safety.
 ## Platform and language direction
 
 2.0 adopts **Zig as the primary language for the k8e single-process service**
-and **removes the k3s dependency** in favor of upstream Kubernetes and
-generic conformant-cluster support. The coupling inventory, decisions, and
+and **removes the k3s dependency and the embedded Kubernetes control
+plane** (2026-12-20 decision): standalone `sandboxcore` (Zig, local
+SQLite) is the default binary; cluster mode is an optional install of
+`pkg/sandboxmatrix` onto an existing conformant cluster (no embedded
+apiserver/etcd/kubelet). The coupling inventory, decisions, and
 migration plan live in [KIP-34](kip-34-zig-first-single-process-service.md);
-this roadmap's phases absorb them (upstream-k8s build switch is the Phase 0
-critical path; the Actor control plane is Zig-first from day one).
+this roadmap's phases absorb them (removing the embedded control plane
+is the Phase 0 critical path — the former upstream-k8s build switch is
+retired; the Actor control plane is Zig-first from day one).
 
 ## Product form factor: the k8e-sandbox core service
 
