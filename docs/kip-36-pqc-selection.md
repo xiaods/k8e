@@ -88,7 +88,7 @@ signatures until Go lands PQC certs.
 
 | Group | Use |
 |---|---|
-| `X25519MLKEM768` | Default hybrid group everywhere (gateway mTLS, client↔gateway, control-plane internal) |
+| `X25519MLKEM768` | Default hybrid group (general deployment class; gateway mTLS, client↔gateway, control-plane internal) |
 | `SecP256r1MLKEM768` | Where NIST-curve compliance is demanded (FIPS-mode environments) |
 | `SecP384r1MLKEM1024` | High-value long-lived links (CA-issuance channel, snapshot sync) |
 
@@ -178,11 +178,13 @@ RFC and OpenSSL/Go ship implementations.
    default**, and k8e sets no `CurvePreferences` today, so the gateway
    already offers hybrid key exchange — the roadmap's off-by-default
    posture is aspirational, not current. D1 asks whether to introduce
-   an explicit pin (`CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256}`,
-   classical-only — P-256 retained for TLS 1.2 peers) for `--sandbox-pqc=off`, accepting that this is new
-   behavior, not a description of the status quo. When enabled:
-   `X25519MLKEM768` first, classical retained behind it (see the
-   rollout table).
+   an explicit pin (`CurvePreferences: []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}`,
+   classical-only — P-256/P-384 retained for TLS 1.2 peers) for `--sandbox-pqc=off`, accepting that this is new
+   behavior, not a description of the status quo. When enabled, the
+   hybrid groups are offered with classical fallbacks retained; Go
+   selects by its internal preference order (list order is ignored),
+   so the rollout restricts the allowed set per deployment class
+   (see the rollout table).
 3. **One flag, whole stack**: `--sandbox-pqc=off|hybrid|pq` — off (today's
    classical), hybrid (PQ KEM + classical signatures), pq (PQ signatures
    where supported). Per-surface overrides stay internal.
@@ -195,7 +197,7 @@ RFC and OpenSSL/Go ship implementations.
 
 | Surface | Stack | Phase 1 (hybrid KEM) | Phase 2 (PQC sigs) |
 |---|---|---|---|
-| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.SecP256r1MLKEM768, tls.SecP384r1MLKEM1024, tls.X25519, tls.CurveP256}` under `--sandbox-pqc=hybrid` — hybrid first, classical retained as fallback (a singleton hybrid list would reject classical-only peers and leave no group for TLS 1.2, since the hybrid groups are TLS-1.3-only; P-256 stays in the list so P-256-only TLS 1.2 peers — served by today's Go defaults — still negotiate; `SecP256r1MLKEM768` is preferred where NIST-curve compliance is demanded and `SecP384r1MLKEM1024` on high-value links per the selection table — the offered set is environment-selected, not one fixed order for every deployment; a strict PQC-only mode, if ever wanted, is a separate flag with its own migration path) | Blocked on Go ML-DSA certs; stays ECDSA |
+| gRPC gateway :50051 | Go crypto/tls | `CurvePreferences` under `--sandbox-pqc=hybrid`, specified as an **allowed set per deployment class** — Go 1.26 ignores list order and selects by its internal preference order (X25519MLKEM768 first), so preference is expressed by restricting the set, never by ordering it: general {`tls.X25519MLKEM768`, `tls.X25519`, `tls.CurveP256`, `tls.CurveP384`}; NIST-curve {`tls.SecP256r1MLKEM768`, `tls.CurveP256`, `tls.CurveP384`}; high-value {`tls.SecP384r1MLKEM1024`, `tls.CurveP384`, `tls.CurveP256`}. Every class retains classical fallbacks (including P-384) so classical-only peers and TLS 1.2 still negotiate — the hybrid groups are TLS-1.3-only; a strict PQC-only mode, if ever wanted, is a separate flag with its own migration path | Blocked on Go ML-DSA certs; stays ECDSA |
 | CLI ↔ gateway client | Go crypto/tls | Same, via shared client config | Same |
 | Control-plane internal mTLS | Go | Same | Same |
 | MCP adapter :8443 | Go (TLS mirror) | Mirrors gateway config automatically | Mirrors gateway |
@@ -230,9 +232,9 @@ Phase 2's gate is the same benchmark with ML-DSA chains, and the roadmap's
   X25519MLKEM768 — hybrid key exchange is effectively on, flag or no
   flag. Decide explicitly: (a) introduce the roadmap's off-by-default
   classical pin (`--sandbox-pqc=off` →
-  `[]tls.CurveID{tls.X25519, tls.CurveP256}` — P-256 retained so
-  P-256-only TLS 1.2 peers served by today's defaults still
-  negotiate), a behavior change to approve on purpose, or (b) accept
+  `[]tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384}` — P-256/P-384
+  retained so P-256/P-384-only TLS 1.2 peers served by today's defaults
+  still negotiate), a behavior change to approve on purpose, or (b) accept
   the inherited Go default and drop the off-by-default claim for key
   exchange.
   Recommend: (a) pin explicitly, so the posture is a decision rather
