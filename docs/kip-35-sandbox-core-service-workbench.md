@@ -277,10 +277,6 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Core service skeleton — **delivered 2026-12-18** (PR #691): HTTP fleet
   API + JSON-persisted store + workbench proxy seam; SQLite and the gRPC
   front door land with the standalone MVP.
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:3565f775412dccf927c8e9d6a3c1e49230e479e6e33e178a75369ef8db5fb50d -->
-
 - Spike C — **delivered 2026-12-18** (probe level,
   `sandbox/spike-c-checkpoint-probe.sh`): `runsc checkpoint -image-path`
   wrote a checkpoint image and stopped the original container. After
@@ -290,8 +286,15 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   and shell counter state remains open. The benchmark suite on a real
   Linux host still needs to measure restore latency for the 500–800ms
   same-node P95 target.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- Actor/WorkerPool minimal prototype — **delivered 2026-12-19** (in the
+  core service): the pillar 1 state machine behind `/v1/workers` +
+  `/v1/actors` — Actors are the stateful scheduling unit (running ↔
+  sleeping with a checkpoint ref, Spike C's primitive), scheduled onto
+  logical Workers with finite capacity (most-free-slot policy, not
+  sticky across sleep/wake). Producing checkpoints and driving real
+  containerd/runsc Workers is the Worker implementation's job
+  (Spike-A-follow-up); the prototype proves scheduling, capacity
+  accounting, persistence, and the API surface.
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 

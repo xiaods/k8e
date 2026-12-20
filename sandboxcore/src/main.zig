@@ -42,7 +42,13 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     if (info != .int) @compileError("syscallErrno: expected int, got " ++ @typeName(T));
     const signed: isize = if (info.int.signedness == .signed) rc else @bitCast(rc);
     if (signed >= 0) return null;
-    return @fromBackingInt(@intCast(-signed));
+    // @enumFromInt (not the 0.17-only @fromBackingInt) keeps this file
+    // building on Zig 0.16.0 as well; the repo currently pins 0.17.1 in
+    // CI, where both spellings compile. The backing int is spelled out
+    // because @intCast cannot infer it through @enumFromInt.
+    const Errno = std.posix.E;
+    const Backing = @typeInfo(Errno).@"enum".tag_type;
+    return @enumFromInt(@as(Backing, @intCast(-signed)));
 }
 
 pub fn main() !void {

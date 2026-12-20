@@ -194,3 +194,267 @@ test "create rolls back when the response cannot be rendered" {
         try testing.expect(record == null);
     }
 }
+
+// ── Actor/Worker routes ──
+
+test "worker lifecycle: create, list, delete, 409 while assigned" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    // Missing/zero capacity -> 400.
+    var bad = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":0}", 1);
+    defer freeResp(&bad);
+    try testing.expectEqualStrings("400 Bad Request", bad.status);
+
+    // Create -> 201 with utilization.
+    var created = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":2}", 1);
+    defer freeResp(&created);
+    try testing.expectEqualStrings("201 Created", created.status);
+    try testing.expect(created.mutated);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"id\":\"wk-000001\"") != null);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"capacity\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"running\":0") != null);
+
+    // List shows it.
+    var list = api.route(testing.allocator, &h.store, "GET", "/v1/workers", "", 0);
+    defer freeResp(&list);
+    try testing.expect(std.mem.indexOf(u8, list.body, "wk-000001") != null);
+
+    // Get by id; unknown -> 404.
+    var got = api.route(testing.allocator, &h.store, "GET", "/v1/workers/wk-000001", "", 0);
+    defer freeResp(&got);
+    try testing.expectEqualStrings("200 OK", got.status);
+    var missing = api.route(testing.allocator, &h.store, "GET", "/v1/workers/wk-999999", "", 0);
+    defer freeResp(&missing);
+    try testing.expectEqualStrings("404 Not Found", missing.status);
+
+    // Actor scheduled onto it -> DELETE conflicts (409).
+    var actor = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"a\",\"tenantId\":\"t\"}", 2);
+    defer freeResp(&actor);
+    try testing.expectEqualStrings("201 Created", actor.status);
+    var conflict = api.route(testing.allocator, &h.store, "DELETE", "/v1/workers/wk-000001", "", 0);
+    defer freeResp(&conflict);
+    try testing.expectEqualStrings("409 Conflict", conflict.status);
+
+    // After the Actor is gone, the DELETE succeeds.
+    var gone = api.route(testing.allocator, &h.store, "DELETE", "/v1/actors/ac-000001", "", 0);
+    defer freeResp(&gone);
+    try testing.expectEqualStrings("200 OK", gone.status);
+    var deleted = api.route(testing.allocator, &h.store, "DELETE", "/v1/workers/wk-000001", "", 0);
+    defer freeResp(&deleted);
+    try testing.expectEqualStrings("200 OK", deleted.status);
+    try testing.expect(deleted.mutated);
+}
+
+test "worker create render failure reports whether cleanup left a Worker" {
+    // The cleanup fails when the freshly created Worker already has a
+    // running Actor assigned — reachable when an Actor is scheduled
+    // between creation and cleanup. Seed that state directly: the Actor
+    // references the id the route is about to mint (next_worker_id = 1,
+    // no Workers restored), which a snapshot could never contain (a
+    // running Actor must reference a restored Worker) but a concurrent
+    // schedule can produce in memory.
+    for ([_]bool{ false, true }) |assigned| {
+        var store = state.Store.init(testing.allocator);
+        defer store.deinit();
+        if (assigned) {
+            try store.actors.append(.{
+                .id = try testing.allocator.dupe(u8, "ac-000001"),
+                .worker_id = try testing.allocator.dupe(u8, "wk-000001"),
+                .status = try testing.allocator.dupe(u8, "running"),
+                .tenant_id = try testing.allocator.dupe(u8, ""),
+                .name = try testing.allocator.dupe(u8, "seed"),
+                .checkpoint_ref = try testing.allocator.dupe(u8, ""),
+                .created_at = 1,
+                .last_transition_at = 1,
+            });
+        }
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+
+        var resp = api.route(failing.allocator(), &store, "POST", "/v1/workers", "", 1);
+        defer freeResp(&resp);
+        try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+        try testing.expectEqual(assigned, resp.mutated);
+        const record = try store.getWorkerJSON(testing.allocator, "wk-000001");
+        defer if (record) |body| testing.allocator.free(body);
+        try testing.expectEqual(assigned, record != null);
+    }
+}
+
+test "actor lifecycle: schedule, 503 when full, sleep/wake, transitions" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    // No workers -> 503.
+    var unscheduled = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"x\"}", 1);
+    defer freeResp(&unscheduled);
+    try testing.expectEqualStrings("503 Service Unavailable", unscheduled.status);
+
+    // Missing name -> 400.
+    var bad = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"tenantId\":\"t\"}", 1);
+    defer freeResp(&bad);
+    try testing.expectEqualStrings("400 Bad Request", bad.status);
+
+    // One worker, capacity 1.
+    var w = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":1}", 1);
+    defer freeResp(&w);
+
+    // Schedule -> 201 running with a worker assignment.
+    var created = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"agent\",\"tenantId\":\"acme\"}", 2);
+    defer freeResp(&created);
+    try testing.expectEqualStrings("201 Created", created.status);
+    try testing.expect(created.mutated);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"id\":\"ac-000001\"") != null);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"workerId\":\"wk-000001\"") != null);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"status\":\"running\"") != null);
+
+    // Full -> second schedule -> 503.
+    var full = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"y\"}", 3);
+    defer freeResp(&full);
+    try testing.expectEqualStrings("503 Service Unavailable", full.status);
+
+    // Sleep -> 200, sleeping + checkpointRef, slot released.
+    var slept = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-000001/sleep", "", 4);
+    defer freeResp(&slept);
+    try testing.expectEqualStrings("200 OK", slept.status);
+    try testing.expect(slept.mutated);
+    try testing.expect(std.mem.indexOf(u8, slept.body, "\"status\":\"sleeping\"") != null);
+    try testing.expect(std.mem.indexOf(u8, slept.body, "/var/lib/k8e-sandbox/checkpoints/ac-000001.state") != null);
+
+    // Sleep again -> 409.
+    var slept_again = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-000001/sleep", "", 5);
+    defer freeResp(&slept_again);
+    try testing.expectEqualStrings("409 Conflict", slept_again.status);
+
+    // Fill the slot; wake -> 503 (no room).
+    var other = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"z\"}", 6);
+    defer freeResp(&other);
+    try testing.expectEqualStrings("201 Created", other.status);
+    var wake_full = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-000001/wake", "", 7);
+    defer freeResp(&wake_full);
+    try testing.expectEqualStrings("503 Service Unavailable", wake_full.status);
+
+    // Free the slot; wake -> 200 running again.
+    var remove = api.route(testing.allocator, &h.store, "DELETE", "/v1/actors/ac-000002", "", 0);
+    defer freeResp(&remove);
+    var woke = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-000001/wake", "", 8);
+    defer freeResp(&woke);
+    try testing.expectEqualStrings("200 OK", woke.status);
+    try testing.expect(std.mem.indexOf(u8, woke.body, "\"status\":\"running\"") != null);
+
+    // Wake again -> 409.
+    var woke_again = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-000001/wake", "", 9);
+    defer freeResp(&woke_again);
+    try testing.expectEqualStrings("409 Conflict", woke_again.status);
+
+    // GET by id; DELETE; GET -> 404.
+    var got = api.route(testing.allocator, &h.store, "GET", "/v1/actors/ac-000001", "", 0);
+    defer freeResp(&got);
+    try testing.expectEqualStrings("200 OK", got.status);
+    var deleted = api.route(testing.allocator, &h.store, "DELETE", "/v1/actors/ac-000001", "", 0);
+    defer freeResp(&deleted);
+    try testing.expectEqualStrings("200 OK", deleted.status);
+    var gone = api.route(testing.allocator, &h.store, "GET", "/v1/actors/ac-000001", "", 0);
+    defer freeResp(&gone);
+    try testing.expectEqualStrings("404 Not Found", gone.status);
+}
+
+test "createActor keeps escaped JSON strings valid until scheduling copies them" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    var w = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":1}", 1);
+    defer freeResp(&w);
+    try testing.expectEqualStrings("201 Created", w.status);
+
+    // \u0061 decodes to 'a': the decoded strings are arena-owned by the
+    // parse result and must stay alive until scheduleActor has duplicated
+    // them (a block-scoped parse owner freed the arena first and the
+    // stored fields were garbage).
+    var created = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"\\u0061gent\",\"tenantId\":\"\\u0061cme\"}", 2);
+    defer freeResp(&created);
+    try testing.expectEqualStrings("201 Created", created.status);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"name\":\"agent\"") != null);
+    try testing.expect(std.mem.indexOf(u8, created.body, "\"tenantId\":\"acme\"") != null);
+}
+
+test "sleep and wake answer 404 for an absent actor" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    var slept = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-999999/sleep", "", 1);
+    defer freeResp(&slept);
+    try testing.expectEqualStrings("404 Not Found", slept.status);
+
+    var woke = api.route(testing.allocator, &h.store, "POST", "/v1/actors/ac-999999/wake", "", 1);
+    defer freeResp(&woke);
+    try testing.expectEqualStrings("404 Not Found", woke.status);
+}
+
+test "worker and actor deletes stay put when the response allocation fails" {
+    var h = Harness.init();
+    defer h.deinit();
+    var w = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":2}", 1);
+    defer freeResp(&w);
+    try testing.expectEqualStrings("201 Created", w.status);
+    var a = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"x\"}", 2);
+    defer freeResp(&a);
+    try testing.expectEqualStrings("201 Created", a.status);
+
+    // The response body is now rendered before either delete, so the
+    // first allocation failure lands on the body and both records must
+    // still be there with nothing to persist (mutated=false).
+    var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const allocator = failing.allocator();
+
+    const del_worker = api.route(allocator, &h.store, "DELETE", "/v1/workers/wk-000001", "", 0);
+    defer if (del_worker.owned) allocator.free(del_worker.body);
+    try testing.expectEqualStrings("500 Internal Server Error", del_worker.status);
+    try testing.expect(!del_worker.mutated);
+
+    const del_actor = api.route(allocator, &h.store, "DELETE", "/v1/actors/ac-000001", "", 0);
+    defer if (del_actor.owned) allocator.free(del_actor.body);
+    try testing.expectEqualStrings("500 Internal Server Error", del_actor.status);
+    try testing.expect(!del_actor.mutated);
+
+    const worker = (try h.store.getWorkerJSON(testing.allocator, "wk-000001")).?;
+    defer testing.allocator.free(worker);
+    const actor = (try h.store.getActorJSON(testing.allocator, "ac-000001")).?;
+    defer testing.allocator.free(actor);
+}
+
+test "sleep keeps the mutation trackable when rendering fails" {
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var h = Harness.init();
+        defer h.deinit();
+        var w = api.route(testing.allocator, &h.store, "POST", "/v1/workers", "{\"capacity\":1}", 1);
+        defer freeResp(&w);
+        var a = api.route(testing.allocator, &h.store, "POST", "/v1/actors", "{\"name\":\"x\"}", 2);
+        defer freeResp(&a);
+
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        const allocator = failing.allocator();
+        var resp = api.route(allocator, &h.store, "POST", "/v1/actors/ac-000001/sleep", "", 3);
+        defer if (resp.owned) allocator.free(resp.body);
+        defer resp.releaseRollback(allocator);
+
+        const record = try h.store.getActorJSON(testing.allocator, "ac-000001");
+        defer if (record) |data| testing.allocator.free(data);
+
+        if (resp.status[0] == '2') {
+            try testing.expect(resp.mutated);
+            try testing.expect(std.mem.indexOf(u8, record.?, "\"status\":\"sleeping\"") != null);
+            return;
+        }
+        try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+        if (resp.mutated) {
+            // The sleep committed; the caller persists it despite the
+            // 500 (rollback = .none keeps the in-memory transition).
+            try testing.expect(std.mem.indexOf(u8, record.?, "\"status\":\"sleeping\"") != null);
+        } else {
+            // The transition itself never happened.
+            try testing.expect(std.mem.indexOf(u8, record.?, "\"status\":\"running\"") != null);
+        }
+    }
+}

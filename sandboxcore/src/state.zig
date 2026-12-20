@@ -45,9 +45,66 @@ const RecordJSON = struct {
     createdAt: i64 = 0,
 };
 
+pub const worker_ready = "ready";
+pub const actor_running = "running";
+pub const actor_sleeping = "sleeping";
+
+pub const ActorTransition = enum { missing, wrong_state, transitioned };
+
+/// Worker is a logical sandbox runtime with finite capacity for running
+/// Actors (roadmap pillar 1: the WorkerPool is warm compute; Actors hold
+/// state). The real containerd/runsc Worker lands with the Spike-A
+/// follow-up; this prototype carries the scheduling state.
+pub const Worker = struct {
+    id: []const u8,
+    status: []const u8,
+    capacity: u32,
+    created_at: i64,
+};
+
+/// Actor is the stateful scheduling unit: a session bound to a Worker
+/// while running, released from compute when sleeping (checkpoint saved,
+/// see Spike C). Sleeping Actors resume on ANY Worker with free capacity
+/// — the assignment is not sticky.
+pub const Actor = struct {
+    id: []const u8,
+    worker_id: []const u8,
+    status: []const u8,
+    tenant_id: []const u8,
+    name: []const u8,
+    /// Where the Worker stored the checkpoint while sleeping; "" while
+    /// running. The prototype records the canonical path; producing the
+    /// file is the Worker's job (runsc checkpoint, Spike C).
+    checkpoint_ref: []const u8,
+    created_at: i64,
+    last_transition_at: i64,
+};
+
+const WorkerJSON = struct {
+    id: []const u8,
+    status: []const u8 = worker_ready,
+    capacity: u32 = 1,
+    createdAt: i64 = 0,
+};
+
+const ActorJSON = struct {
+    id: []const u8,
+    workerId: []const u8 = "",
+    status: []const u8 = actor_running,
+    tenantId: []const u8 = "",
+    name: []const u8 = "",
+    checkpointRef: []const u8 = "",
+    createdAt: i64 = 0,
+    lastTransitionAt: i64 = 0,
+};
+
 const StateJSON = struct {
     nextId: u64 = 1,
+    nextWorkerId: u64 = 1,
+    nextActorId: u64 = 1,
     sandboxes: []RecordJSON = &.{},
+    workers: []WorkerJSON = &.{},
+    actors: []ActorJSON = &.{},
 };
 
 /// StoreLock is a blocking lock over std.atomic.Mutex: spin on tryLock,
@@ -107,6 +164,58 @@ fn dupeRecord(
     };
 }
 
+/// freeWorkerFields releases the two owned strings of a Worker.
+pub fn freeWorkerFields(allocator: std.mem.Allocator, rec: Worker) void {
+    allocator.free(rec.id);
+    allocator.free(rec.status);
+}
+
+/// freeActorFields releases the six owned strings of an Actor.
+pub fn freeActorFields(allocator: std.mem.Allocator, rec: Actor) void {
+    allocator.free(rec.id);
+    allocator.free(rec.worker_id);
+    allocator.free(rec.status);
+    allocator.free(rec.tenant_id);
+    allocator.free(rec.name);
+    allocator.free(rec.checkpoint_ref);
+}
+
+/// dupeActor deep-copies every string field of an Actor.
+fn dupeActor(
+    allocator: std.mem.Allocator,
+    id: []const u8,
+    worker_id: []const u8,
+    status: []const u8,
+    tenant_id: []const u8,
+    name: []const u8,
+    checkpoint_ref: []const u8,
+    created_at: i64,
+    last_transition_at: i64,
+) !Actor {
+    const id_copy = try allocator.dupe(u8, id);
+    errdefer allocator.free(id_copy);
+    const worker_copy = try allocator.dupe(u8, worker_id);
+    errdefer allocator.free(worker_copy);
+    const status_copy = try allocator.dupe(u8, status);
+    errdefer allocator.free(status_copy);
+    const tenant_copy = try allocator.dupe(u8, tenant_id);
+    errdefer allocator.free(tenant_copy);
+    const name_copy = try allocator.dupe(u8, name);
+    errdefer allocator.free(name_copy);
+    const ckpt_copy = try allocator.dupe(u8, checkpoint_ref);
+    errdefer allocator.free(ckpt_copy);
+    return .{
+        .id = id_copy,
+        .worker_id = worker_copy,
+        .status = status_copy,
+        .tenant_id = tenant_copy,
+        .name = name_copy,
+        .checkpoint_ref = ckpt_copy,
+        .created_at = created_at,
+        .last_transition_at = last_transition_at,
+    };
+}
+
 pub const Store = struct {
     allocator: std.mem.Allocator,
     // Blocking lock built on std.atomic.Mutex + Thread.yield: neither Zig
@@ -121,7 +230,11 @@ pub const Store = struct {
     // waits on this lock, so the order persist -> store cannot invert.
     persist_mutex: StoreLock = .{},
     sandboxes: std.array_list.Managed(Sandbox),
+    workers: std.array_list.Managed(Worker),
+    actors: std.array_list.Managed(Actor),
     next_id: u64 = 1,
+    next_worker_id: u64 = 1,
+    next_actor_id: u64 = 1,
     // Monotonic count of in-memory mutations (create/delete/restore),
     // incremented inside the `mutex` critical section of each. beginSnapshot
     // stamps every snapshot with the count it reflects; the publisher only
@@ -135,12 +248,18 @@ pub const Store = struct {
         return .{
             .allocator = allocator,
             .sandboxes = std.array_list.Managed(Sandbox).init(allocator),
+            .workers = std.array_list.Managed(Worker).init(allocator),
+            .actors = std.array_list.Managed(Actor).init(allocator),
         };
     }
 
     pub fn deinit(self: *Store) void {
         for (self.sandboxes.items) |rec| freeRecordFields(self.allocator, rec);
         self.sandboxes.deinit();
+        for (self.workers.items) |rec| freeWorkerFields(self.allocator, rec);
+        self.workers.deinit();
+        for (self.actors.items) |rec| freeActorFields(self.allocator, rec);
+        self.actors.deinit();
     }
 
     /// lockPersist/unlockPersist serialize snapshot publication; see the
@@ -222,6 +341,291 @@ pub const Store = struct {
         errdefer freeRecordFields(self.allocator, rec);
         try self.sandboxes.append(rec);
         self.mutations += 1;
+    }
+
+    // ── Actor/Worker scheduling (roadmap pillar 1, minimal prototype) ──
+
+    /// createWorker registers a logical sandbox runtime with room for
+    /// `capacity` running Actors. Returns the caller-owned id.
+    pub fn createWorker(self: *Store, capacity: u32, now_secs: i64) ![]const u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        const next_id = try std.math.add(u64, self.next_worker_id, 1);
+        const id = try std.fmt.allocPrint(self.allocator, "wk-{d:0>6}", .{self.next_worker_id});
+        defer self.allocator.free(id);
+        // Duplicate the fields with a scoped errdefer each: a failure in
+        // the status copy must release the id copy, which the record-level
+        // cleanup below cannot reach yet.
+        const rec = blk: {
+            const id_dup = try self.allocator.dupe(u8, id);
+            errdefer self.allocator.free(id_dup);
+            const status_dup = try self.allocator.dupe(u8, worker_ready);
+            errdefer self.allocator.free(status_dup);
+            break :blk Worker{
+                .id = id_dup,
+                .status = status_dup,
+                .capacity = capacity,
+                .created_at = now_secs,
+            };
+        };
+        errdefer freeWorkerFields(self.allocator, rec);
+        const id_copy = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_copy);
+        try self.workers.append(rec);
+        self.next_worker_id = next_id;
+        self.mutations += 1;
+        return id_copy;
+    }
+
+    /// deleteWorker removes a Worker; error.WorkerHasActors when Actors
+    /// are still assigned to it (re-schedule or sleep them first).
+    pub fn deleteWorker(self: *Store, id: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.workers.items, 0..) |rec, i| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                if (try self.runningActorCountLocked(id) > 0) return error.WorkerHasActors;
+                _ = self.workers.orderedRemove(i);
+                freeWorkerFields(self.allocator, rec);
+                self.mutations += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// runningActorCountLocked counts running Actors assigned to a Worker;
+    /// caller holds `mutex`. Single-worker checks (deleteWorker) use this
+    /// directly; multi-worker passes build a tally instead.
+    fn runningActorCountLocked(self: *Store, worker_id: []const u8) !u32 {
+        var count: u32 = 0;
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.worker_id, worker_id) and std.mem.eql(u8, rec.status, actor_running)) {
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// runningCountTally builds one worker_id -> running-Actor count map
+    /// for a pass, so scheduling and rendering look up counts instead of
+    /// rescanning the whole Actor collection per Worker. Caller holds
+    /// `mutex`; the caller owns (and must deinit) the returned map.
+    fn runningCountTally(self: *Store, allocator: std.mem.Allocator) !std.StringHashMap(u32) {
+        var tally = std.StringHashMap(u32).init(allocator);
+        errdefer tally.deinit();
+        for (self.actors.items) |rec| {
+            if (!std.mem.eql(u8, rec.status, actor_running)) continue;
+            const gop = try tally.getOrPut(rec.worker_id);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+        }
+        return tally;
+    }
+
+    /// scheduleActor picks the ready Worker with the most free capacity
+    /// (spread load; "resume on any available Worker" per KIP-35 D1) and
+    /// registers a running Actor on it. error.NoCapacity when every
+    /// Worker is full (or none exist).
+    pub fn scheduleActor(self: *Store, tenant_id: []const u8, name: []const u8, now_secs: i64) !struct { id: []const u8, worker_id: []const u8 } {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        // One Actor scan for the whole pass: per-Worker counts come from
+        // the tally instead of rescanning the collection per Worker.
+        var tally = try self.runningCountTally(self.allocator);
+        defer tally.deinit();
+        var best: ?*Worker = null;
+        var best_free: u32 = 0;
+        for (self.workers.items) |*w| {
+            if (!std.mem.eql(u8, w.status, worker_ready)) continue;
+            const running = tally.get(w.id) orelse 0;
+            if (running >= w.capacity) continue;
+            const free = w.capacity - running;
+            if (best == null or free > best_free) {
+                best = w;
+                best_free = free;
+            }
+        }
+        const worker = best orelse return error.NoCapacity;
+
+        const next_id = try std.math.add(u64, self.next_actor_id, 1);
+        const id = try std.fmt.allocPrint(self.allocator, "ac-{d:0>6}", .{self.next_actor_id});
+        defer self.allocator.free(id);
+        const rec = try dupeActor(self.allocator, id, worker.id, actor_running, tenant_id, name, "", now_secs, now_secs);
+        errdefer freeActorFields(self.allocator, rec);
+        // Both returned ids are duplicated BEFORE the append: after it the
+        // record's fields belong to the store, and a failed allocation past
+        // that point would run this errdefer against memory the store also
+        // owns (the Actor would linger with freed fields).
+        const id_copy = try self.allocator.dupe(u8, id);
+        errdefer self.allocator.free(id_copy);
+        const worker_id_copy = try self.allocator.dupe(u8, worker.id);
+        errdefer self.allocator.free(worker_id_copy);
+        try self.actors.append(rec);
+        self.next_actor_id = next_id;
+        self.mutations += 1;
+        return .{ .id = id_copy, .worker_id = worker_id_copy };
+    }
+
+    /// sleepActor transitions a running Actor to sleeping: it releases its
+    /// Worker slot and records the canonical checkpoint path (the Worker
+    /// produces the file — runsc checkpoint, Spike C).
+    pub fn sleepActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                if (!std.mem.eql(u8, rec.status, actor_running)) return .wrong_state;
+                // Prepare both replacement fields before freeing the old
+                // ones: a failure mid-transition must leave the record
+                // fully intact (the route keeps the store on error).
+                const ckpt = try std.fmt.allocPrint(self.allocator, "/var/lib/k8e-sandbox/checkpoints/{s}.state", .{id});
+                errdefer self.allocator.free(ckpt);
+                const status_dup = try self.allocator.dupe(u8, actor_sleeping);
+                errdefer self.allocator.free(status_dup);
+                self.allocator.free(rec.checkpoint_ref);
+                rec.checkpoint_ref = ckpt;
+                self.allocator.free(rec.status);
+                rec.status = status_dup;
+                rec.last_transition_at = now_secs;
+                self.mutations += 1;
+                return .transitioned;
+            }
+        }
+        return .missing;
+    }
+
+    /// wakeActor transitions a sleeping Actor back to running, scheduling
+    /// it onto any Worker with free capacity (not necessarily the previous
+    /// one). error.NoCapacity when no Worker has room.
+    pub fn wakeActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var target: ?*Actor = null;
+        for (self.actors.items) |*rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                if (!std.mem.eql(u8, rec.status, actor_sleeping)) return .wrong_state;
+                target = rec;
+                break;
+            }
+        }
+        const rec = target orelse return .missing;
+
+        // One Actor scan for the whole pass (see scheduleActor).
+        var tally = try self.runningCountTally(self.allocator);
+        defer tally.deinit();
+        var best: ?*Worker = null;
+        var best_free: u32 = 0;
+        for (self.workers.items) |*w| {
+            if (!std.mem.eql(u8, w.status, worker_ready)) continue;
+            const running = tally.get(w.id) orelse 0;
+            if (running >= w.capacity) continue;
+            const free = w.capacity - running;
+            if (best == null or free > best_free) {
+                best = w;
+                best_free = free;
+            }
+        }
+        const worker = best orelse return error.NoCapacity;
+
+        // Prepare all replacement fields before freeing the old ones: a
+        // failure mid-transition must leave the record fully intact (the
+        // route keeps the store on error).
+        const worker_id_dup = try self.allocator.dupe(u8, worker.id);
+        errdefer self.allocator.free(worker_id_dup);
+        const status_dup = try self.allocator.dupe(u8, actor_running);
+        errdefer self.allocator.free(status_dup);
+        const ckpt_dup = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(ckpt_dup);
+        self.allocator.free(rec.worker_id);
+        rec.worker_id = worker_id_dup;
+        self.allocator.free(rec.status);
+        rec.status = status_dup;
+        self.allocator.free(rec.checkpoint_ref);
+        rec.checkpoint_ref = ckpt_dup;
+        rec.last_transition_at = now_secs;
+        self.mutations += 1;
+        return .transitioned;
+    }
+
+    /// deleteActor removes an Actor by id; returns false when absent.
+    pub fn deleteActor(self: *Store, id: []const u8) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items, 0..) |rec, i| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                _ = self.actors.orderedRemove(i);
+                freeActorFields(self.allocator, rec);
+                self.mutations += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// listWorkersJSON renders the Worker collection with live utilization
+    /// (`{"workers":[{"id",...,"running":N}]}`).
+    pub fn listWorkersJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var tally = try self.runningCountTally(allocator);
+        defer tally.deinit();
+        var out = std.array_list.Managed(u8).init(allocator);
+        errdefer out.deinit();
+        try out.appendSlice("{\"workers\":[");
+        for (self.workers.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendWorkerJSON(&out, rec, tally.get(rec.id) orelse 0);
+        }
+        try out.appendSlice("]}");
+        return out.toOwnedSlice();
+    }
+
+    /// getWorkerJSON renders one Worker with utilization, or null.
+    pub fn getWorkerJSON(self: *Store, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.workers.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                var out = std.array_list.Managed(u8).init(allocator);
+                errdefer out.deinit();
+                try appendWorkerJSON(&out, rec, try self.runningActorCountLocked(rec.id));
+                return try out.toOwnedSlice();
+            }
+        }
+        return null;
+    }
+
+    /// listActorsJSON renders the Actor collection.
+    pub fn listActorsJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var out = std.array_list.Managed(u8).init(allocator);
+        errdefer out.deinit();
+        try out.appendSlice("{\"actors\":[");
+        for (self.actors.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendActorJSON(&out, rec);
+        }
+        try out.appendSlice("]}");
+        return out.toOwnedSlice();
+    }
+
+    /// getActorJSON renders one Actor, or null when the id is unknown.
+    pub fn getActorJSON(self: *Store, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                var out = std.array_list.Managed(u8).init(allocator);
+                errdefer out.deinit();
+                try appendActorJSON(&out, rec);
+                return try out.toOwnedSlice();
+            }
+        }
+        return null;
     }
 
     /// listJSON renders the sandbox collection (`{"sandboxes":[...]}`).
@@ -327,14 +731,36 @@ pub const Store = struct {
     fn renderStateJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         var out = std.array_list.Managed(u8).init(allocator);
         errdefer out.deinit();
+        // One Actor scan for the whole snapshot instead of one per Worker
+        // (every persisted mutation pays for this render).
+        var tally = try self.runningCountTally(allocator);
+        defer tally.deinit();
         var num_buf: [32]u8 = undefined;
         const next = std.fmt.bufPrint(&num_buf, "{d}", .{self.next_id}) catch unreachable;
+        var nw_buf: [32]u8 = undefined;
+        const next_w = std.fmt.bufPrint(&nw_buf, "{d}", .{self.next_worker_id}) catch unreachable;
+        var na_buf: [32]u8 = undefined;
+        const next_a = std.fmt.bufPrint(&na_buf, "{d}", .{self.next_actor_id}) catch unreachable;
         try out.appendSlice("{\"nextId\":");
         try out.appendSlice(next);
+        try out.appendSlice(",\"nextWorkerId\":");
+        try out.appendSlice(next_w);
+        try out.appendSlice(",\"nextActorId\":");
+        try out.appendSlice(next_a);
         try out.appendSlice(",\"sandboxes\":[");
         for (self.sandboxes.items, 0..) |rec, i| {
             if (i > 0) try out.append(',');
             try appendRecordJSON(&out, rec);
+        }
+        try out.appendSlice("],\"workers\":[");
+        for (self.workers.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendWorkerJSON(&out, rec, tally.get(rec.id) orelse 0);
+        }
+        try out.appendSlice("],\"actors\":[");
+        for (self.actors.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendActorJSON(&out, rec);
         }
         try out.appendSlice("]}");
         return out.toOwnedSlice();
@@ -363,24 +789,128 @@ pub const Store = struct {
             // hand-edited or legacy file), so create() can never reuse an
             // id a caller still holds. A larger persisted counter wins,
             // preserving ids of records deleted before the restart.
-            if (sequentialIdNumber(rec.id)) |n| {
-                // A sequential id at the top of the u64 range cannot have a
-                // successor — the state is inconsistent, refuse to load.
-                min_next = @max(min_next, std.math.add(u64, n, 1) catch return error.MalformedState);
-            }
+            min_next = @max(min_next, sequentialIdSuccessor(rec.id, "sb-") orelse 1);
         }
         store.next_id = @max(@max(1, parsed.value.nextId), min_next);
+
+        // Restored-id indexes: duplicate rejection and the running-Actor
+        // reference check below need id lookups, and rescanning the
+        // growing collections would be quadratic in the snapshot size.
+        var worker_ids = std.StringHashMap(void).init(store.allocator);
+        defer worker_ids.deinit();
+        var min_next_w: u64 = 1;
+        for (parsed.value.workers) |rec| {
+            // A snapshot with two records sharing an id corrupts every
+            // id-addressed operation (delete removes the first, reads
+            // still find the second) — reject it outright.
+            const gop = try worker_ids.getOrPut(rec.id);
+            if (gop.found_existing) return error.MalformedState;
+            // Duplicate the fields with a scoped errdefer each: a failure
+            // in the status copy must release the id copy, which neither
+            // store.deinit() (the Worker was never appended) nor the
+            // append-failure cleanup below can reach.
+            const owned = blk: {
+                const id_dup = try store.allocator.dupe(u8, rec.id);
+                errdefer store.allocator.free(id_dup);
+                const status_dup = try store.allocator.dupe(u8, rec.status);
+                errdefer store.allocator.free(status_dup);
+                break :blk Worker{
+                    .id = id_dup,
+                    .status = status_dup,
+                    .capacity = rec.capacity,
+                    .created_at = rec.createdAt,
+                };
+            };
+            store.workers.append(owned) catch |err| {
+                freeWorkerFields(store.allocator, owned);
+                return err;
+            };
+            min_next_w = @max(min_next_w, sequentialIdSuccessor(rec.id, "wk-") orelse 1);
+        }
+        store.next_worker_id = @max(@max(1, parsed.value.nextWorkerId), min_next_w);
+
+        var actor_ids = std.StringHashMap(void).init(store.allocator);
+        defer actor_ids.deinit();
+        var min_next_a: u64 = 1;
+        for (parsed.value.actors) |rec| {
+            const gop = try actor_ids.getOrPut(rec.id);
+            if (gop.found_existing) return error.MalformedState;
+            // A running Actor must reference a restored Worker, otherwise
+            // it reports running while consuming no slot on any Worker.
+            // Sleeping Actors are exempt: their previous Worker may have
+            // been deleted after they released its slot.
+            if (std.mem.eql(u8, rec.status, actor_running)) {
+                if (!worker_ids.contains(rec.workerId)) return error.MalformedState;
+            }
+            const owned = try dupeActor(store.allocator, rec.id, rec.workerId, rec.status, rec.tenantId, rec.name, rec.checkpointRef, rec.createdAt, rec.lastTransitionAt);
+            store.actors.append(owned) catch |err| {
+                freeActorFields(store.allocator, owned);
+                return err;
+            };
+            min_next_a = @max(min_next_a, sequentialIdSuccessor(rec.id, "ac-") orelse 1);
+        }
+        store.next_actor_id = @max(@max(1, parsed.value.nextActorId), min_next_a);
         return store;
     }
 };
 
-/// sequentialIdNumber extracts N from an `sb-NNNNNN` id, or null for
-/// ids outside the sequential space (legacy/hand-written records).
-fn sequentialIdNumber(id: []const u8) ?u64 {
-    if (!std.mem.startsWith(u8, id, "sb-")) return null;
-    const digits = id["sb-".len..];
-    if (digits.len == 0) return null;
-    return std.fmt.parseInt(u64, digits, 10) catch null;
+/// Returns the next number after a sequential id in this collection.
+/// Keep legacy ids and suffixes without a representable successor as
+/// records, but leave them out of counter recovery.
+fn sequentialIdSuccessor(id: []const u8, prefix: []const u8) ?u64 {
+    if (!std.mem.startsWith(u8, id, prefix)) return null;
+    const digits = id[prefix.len..];
+    for (digits) |digit| {
+        if (!std.ascii.isDigit(digit)) return null;
+    }
+    const n = std.fmt.parseInt(u64, digits, 10) catch return null;
+    return std.math.add(u64, n, 1) catch null;
+}
+
+/// appendWorkerJSON renders one Worker with its live running-Actor count.
+fn appendWorkerJSON(out: *std.array_list.Managed(u8), rec: Worker, running: u32) !void {
+    var num_buf: [32]u8 = undefined;
+    const created = std.fmt.bufPrint(&num_buf, "{d}", .{rec.created_at}) catch unreachable;
+    var cap_buf: [16]u8 = undefined;
+    const capacity = std.fmt.bufPrint(&cap_buf, "{d}", .{rec.capacity}) catch unreachable;
+    var run_buf: [16]u8 = undefined;
+    const running_s = std.fmt.bufPrint(&run_buf, "{d}", .{running}) catch unreachable;
+    try out.appendSlice("{\"id\":\"");
+    try appendEscapedJSON(out, rec.id);
+    try out.appendSlice("\",\"status\":\"");
+    try appendEscapedJSON(out, rec.status);
+    try out.appendSlice("\",\"capacity\":");
+    try out.appendSlice(capacity);
+    try out.appendSlice(",\"running\":");
+    try out.appendSlice(running_s);
+    try out.appendSlice(",\"createdAt\":");
+    try out.appendSlice(created);
+    try out.appendSlice("}");
+}
+
+/// appendActorJSON renders one Actor.
+fn appendActorJSON(out: *std.array_list.Managed(u8), rec: Actor) !void {
+    var num_buf: [32]u8 = undefined;
+    const created = std.fmt.bufPrint(&num_buf, "{d}", .{rec.created_at}) catch unreachable;
+    var tr_buf: [32]u8 = undefined;
+    const transitioned = std.fmt.bufPrint(&tr_buf, "{d}", .{rec.last_transition_at}) catch unreachable;
+    try out.appendSlice("{\"id\":\"");
+    try appendEscapedJSON(out, rec.id);
+    try out.appendSlice("\",\"workerId\":\"");
+    try appendEscapedJSON(out, rec.worker_id);
+    try out.appendSlice("\",\"status\":\"");
+    try appendEscapedJSON(out, rec.status);
+    try out.appendSlice("\",\"tenantId\":\"");
+    try appendEscapedJSON(out, rec.tenant_id);
+    try out.appendSlice("\",\"name\":\"");
+    try appendEscapedJSON(out, rec.name);
+    try out.appendSlice("\",\"checkpointRef\":\"");
+    try appendEscapedJSON(out, rec.checkpoint_ref);
+    try out.appendSlice("\",\"createdAt\":");
+    try out.appendSlice(created);
+    try out.appendSlice(",\"lastTransitionAt\":");
+    try out.appendSlice(transitioned);
+    try out.appendSlice("}");
 }
 
 fn appendRecordJSON(out: *std.array_list.Managed(u8), rec: Sandbox) !void {
