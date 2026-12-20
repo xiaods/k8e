@@ -201,15 +201,26 @@ func (c *Controller) GetClient(ctx context.Context, etcdS3 *config.EtcdS3) (*Cli
 
 	var creds *credentials.Credentials
 	if len(etcdS3.AccessKey) == 0 && len(etcdS3.SecretKey) == 0 {
-		creds = credentials.NewIAM("") // for running on ec2 instance
+		// The IAM provider must not use `tr`: that transport trusts only
+		// the S3 endpoint's CA bundle, while IAM credentials come from AWS
+		// STS / the EC2 metadata service, whose certificates chain to the
+		// system trust store. This applies to the initial lookup AND to
+		// minio-go's later refreshes, which call the provider with the
+		// S3 transport unless IAM.Client overrides it. Keep the proxy so
+		// etcd-s3-proxy still applies to IAM/STS traffic.
+		credTransport := http.DefaultTransport.(*http.Transport).Clone()
+		credTransport.Proxy = tr.Proxy
+		credClient := &http.Client{Transport: credTransport}
+
+		// IAM.Client overrides the CredContext client on every refresh, so
+		// minio-go's background credential refresh keeps this transport
+		// instead of the S3 one. NewIAM() returns *Credentials, so build
+		// the provider explicitly to set Client.
+		creds = credentials.New(&credentials.IAM{Client: credClient})
 		// Get() is deprecated and ignores the HTTP client entirely; use
-		// GetWithContext. The credential lookup must NOT reuse `tr`: that
-		// transport trusts only the S3 endpoint's CA bundle, while IAM
-		// credentials come from AWS STS (or the EC2 metadata service),
-		// whose certificates chain to the system trust store. Sharing the
-		// S3-only CA would break EKS web-identity credential retrieval.
+		// GetWithContext with the same credential client.
 		if _, err := creds.GetWithContext(&credentials.CredContext{
-			Client: &http.Client{},
+			Client: credClient,
 		}); err != nil {
 			return nil, errors.Wrap(err, "failed to get IAM credentials")
 		}
