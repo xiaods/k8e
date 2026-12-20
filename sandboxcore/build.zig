@@ -43,4 +43,20 @@ pub fn build(b: *std.Build) void {
     const httpio_mod = b.createModule(.{ .root_source_file = b.path("src/httpio_test.zig"), .target = native });
     const httpio_tests = b.addTest(.{ .root_module = httpio_mod });
     test_step.dependOn(&b.addRunArtifact(httpio_tests).step);
+
+    // Control-plane stress benchmark (roadmap pillar 3, Phase 0): run with
+    // `zig build stress`. ReleaseFast — the numbers are the JSON-state
+    // baseline the dedicated control plane is measured against.
+    const stress_step = b.step("stress", "Run the control-plane stress benchmark");
+    const stress_mod = b.createModule(.{
+        .root_source_file = b.path("src/stress.zig"),
+        .target = native,
+        .optimize = .ReleaseFast,
+    });
+    const stress_exe = b.addExecutable(.{ .name = "controlplane-stress", .root_module = stress_mod });
+    stress_step.dependOn(&b.addRunArtifact(stress_exe).step);
+    // Compile-check the benchmark in the test step: it otherwise only
+    // builds on manual `zig build stress` runs, which is how a syntax
+    // error in the array-repeat initializer shipped unnoticed.
+    test_step.dependOn(&stress_exe.step);
 }
