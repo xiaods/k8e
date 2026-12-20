@@ -91,10 +91,11 @@ population, then a growth ramp snapshotting every 500 creates.
 
 Baseline (aarch64 Linux, Kiri Docker VM, 2026-12-20; every mutation —
 including drain deletes — followed by a snapshot render, matching
-main.zig's per-request persist):
+main.zig's per-request persist; VM host load varies run to run, ranges
+are across five runs):
 
-- ~1.1k lifecycles/s (4.3k store mutations/s) at ~1k actors
-- avg mutation 0.51 ms + avg snapshot render 0.42 ms per mutation
+- ~1.1-1.5k lifecycles/s (4.3-5.9k store mutations/s) at ~1k actors
+- avg mutation 0.38-0.52 ms + avg snapshot render 0.29-0.42 ms per mutation
 - snapshot render grows **linearly** with store size: 0.13 ms @ 1k
   actors → 1.40 ms @ 10.5k (~150 KB per 1k actors) — at the roadmap's
   100k-1M registered sessions the per-mutation snapshot would cost

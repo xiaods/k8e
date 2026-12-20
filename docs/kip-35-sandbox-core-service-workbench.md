@@ -299,9 +299,10 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   (`zig build stress`, `sandboxcore/src/stress.zig`): concurrent mixed
   lifecycle + growth-ramp harness with per-op latency and snapshot-cost
   reporting. Baseline (aarch64 Linux, per-mutation snapshot workload
-  matching main.zig's persist path): ~1.1k lifecycles/s (4.3k
-  mutations/s) at ~1k actors; mutation 0.51 ms + snapshot 0.42 ms per
-  mutation; snapshot render grows linearly (0.13 ms @ 1k → 1.40 ms @
+  matching main.zig's persist path; ranges across five runs on a shared
+  VM): ~1.1-1.5k lifecycles/s (4.3-5.9k mutations/s) at ~1k actors;
+  mutation 0.38-0.52 ms + snapshot 0.29-0.42 ms per mutation; snapshot
+  render grows linearly (0.13 ms @ 1k → 1.40 ms @
   10.5k actors, ~150 KB/1k) — at the roadmap's 100k-1M sessions the
   per-mutation snapshot would cost 13-130 ms, confirming the need for
   pillar 3's dedicated incremental control plane. These numbers are

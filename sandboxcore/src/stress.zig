@@ -47,6 +47,11 @@ const ThreadStats = struct {
     /// Set when the worker hits a store failure; main rejects the run's
     /// results instead of reporting numbers from incomplete work.
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Worker wall-clock span (start through the final drain), written
+    /// once by the owning thread before it exits and read by main after
+    /// the join. Rates divide by the longest worker span so drain work
+    /// counted in the numerator is inside the measured interval.
+    elapsed_nanos: u64 = 0,
 };
 
 var stop = std.atomic.Value(bool).init(false);
@@ -118,16 +123,22 @@ pub fn main() !void {
     var total_mutations: u64 = 0;
     var total_mutate_nanos: u64 = 0;
     var total_snapshot_nanos: u64 = 0;
+    var longest_worker_ns: u64 = 0;
     for (&stats) |*s| {
         total_lifecycles += s.lifecycles.load(.monotonic);
         total_mutations += s.mutations.load(.monotonic);
         total_mutate_nanos += s.mutate_nanos.load(.monotonic);
         total_snapshot_nanos += s.snapshot_nanos.load(.monotonic);
+        longest_worker_ns = @max(longest_worker_ns, s.elapsed_nanos);
     }
+    // Rates divide by the longest worker span (start through its final
+    // drain), not the nominal duration: drain mutations counted in the
+    // numerators happen after the deadline loop exits.
+    const wall_secs: f64 = @as(f64, @floatFromInt(longest_worker_ns)) / 1e9;
 
     std.debug.print("\n-- Phase A: steady-state lifecycle ({d}s, {d} threads) --\n", .{ duration_secs, thread_count });
-    std.debug.print("  lifecycles completed : {d:>10}  ({d:.0}/s; each = schedule+sleep+wake+delete)\n", .{ total_lifecycles, @as(f64, @floatFromInt(total_lifecycles)) / @as(f64, @floatFromInt(duration_secs)) });
-    std.debug.print("  store mutations      : {d:>10}  ({d:.0}/s)\n", .{ total_mutations, @as(f64, @floatFromInt(total_mutations)) / @as(f64, @floatFromInt(duration_secs)) });
+    std.debug.print("  lifecycles completed : {d:>10}  ({d:.0}/s; each = schedule+sleep+wake+delete)\n", .{ total_lifecycles, @as(f64, @floatFromInt(total_lifecycles)) / wall_secs });
+    std.debug.print("  store mutations      : {d:>10}  ({d:.0}/s)\n", .{ total_mutations, @as(f64, @floatFromInt(total_mutations)) / wall_secs });
     std.debug.print("  avg mutation latency : {d:>10.4} ms\n", .{@as(f64, @floatFromInt(total_mutate_nanos)) / @as(f64, @floatFromInt(total_mutations)) / 1e6});
     std.debug.print("  avg snapshot latency : {d:>10.4} ms  (per mutation, O(store size))\n", .{@as(f64, @floatFromInt(total_snapshot_nanos)) / @as(f64, @floatFromInt(total_mutations)) / 1e6});
 
@@ -203,6 +214,7 @@ fn lifecycleLoop(io: std.Io, store: *state.Store, stats: *ThreadStats, seed: u64
     const random = prng.random();
 
     const start = std.Io.Timestamp.now(io, .awake);
+    defer stats.elapsed_nanos = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds - start.nanoseconds);
     const deadline_ns = start.nanoseconds + @as(i96, duration_secs) * std.time.ns_per_s;
 
     var ids: [64][]const u8 = undefined;
