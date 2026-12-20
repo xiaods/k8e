@@ -111,18 +111,37 @@ standalone Worker, `sandboxd`, `pkg/sandbox`/`sandboxcli`/`sandboxmcp`/
 `sandboxlayer`, `pkg/cert`/`generated`/`deploy`.
 
 Before deleting the Remove set, Phase 0 must first extract or replace
-the shared dependencies the kept surface still imports:
+the shared dependencies the kept surface still imports (direct and
+transitive):
 
 - `pkg/daemons/config.SandboxConfig` is the type of
   `pkg/sandboxmatrix.Register`'s `cfg` argument
   (`pkg/sandboxmatrix/controller.go`) — move the type into a kept
   package (e.g. `pkg/sandboxmatrix/config`) and update the signature.
+- `config.DefaultSandboxNamespace` is used by the CLI
+  (`pkg/cli/cmds/server.go`) and the controller — preserve the shared
+  namespace default in a kept package.
+- `config.ValidateAdvertiseHostname` is used by the gateway
+  (`pkg/sandboxmatrix/grpc/cert.go`) — preserve hostname validation
+  in a kept package.
+- Transitive: `pkg/sandboxmatrix/controller.go` imports `pkg/metrics`,
+  which imports the removed `pkg/daemons/config`; `pkg/util` also
+  imports that config package — break both edges (move the shared
+  constants/validation, or the importing helpers, into kept packages).
 - `pkg/deploy` imports `pkg/agent/util` (`pkg/deploy/controller.go`) —
   move that helper into a kept package before removing `pkg/agent`.
 
+Ordering: add a Phase 0 step that **names the replacement entrypoint
+for `sandboxmatrix.Register`** before deleting `pkg/server` wiring —
+today `pkg/server/server.go:263` is its only caller. The cluster-mode
+install path (manifests + CRDs + gateway Service) does not start the Go
+reconciler, so the new entrypoint must be explicit (e.g. a cluster-mode
+subcommand of the standalone binary or a dedicated controller binary)
+before the wiring is removed.
+
 The execution PRs (go.mod split, shared-dependency extraction,
-control-plane deletion, server-command reshape) follow as separate
-changes.
+reconciler entrypoint, control-plane deletion, server-command reshape)
+follow as separate changes.
 
 ### D3 — generic Kubernetes support
 
@@ -161,6 +180,12 @@ Work required to call it generic:
 
 ### Phase 0 (2026 Q4 – 2027 Q1) — remove the control plane, baseline the kept surface
 
+- Extract the shared dependencies of the kept surface **first**
+  (see D2 dependency list: `SandboxConfig`, `DefaultSandboxNamespace`,
+  `ValidateAdvertiseHostname`, `pkg/agent/util`, `pkg/metrics`/
+  `pkg/util` config edges) and name the replacement entrypoint for
+  `sandboxmatrix.Register` (currently only called from
+  `pkg/server/server.go:263`).
 - Delete the embedded control plane per the D2 removal inventory
   (daemons/control, executor, agent, server wiring, etcd, k3s aliases);
   standalone `sandboxcore` becomes the default binary. *(this is the
