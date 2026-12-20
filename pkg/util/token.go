@@ -10,7 +10,6 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/xiaods/k8e/pkg/clientaccess"
-	"github.com/xiaods/k8e/pkg/daemons/config"
 )
 
 func Random(size int) (string, error) {
@@ -55,10 +54,13 @@ func NormalizeToken(token string) (string, error) {
 	return password, nil
 }
 
-func GetTokenHash(config *config.Control) (string, error) {
-	token := config.Token
+// GetTokenHash returns the short hash of the server token used to scope
+// snapshot/S3 paths. It takes the token fields plainly (KIP-34 D2: pkg/util
+// must not import the control-plane config package); callers read them off
+// their own config type.
+func GetTokenHash(token, serverToken, serverCA, dataDir string) (string, error) {
 	if token == "" {
-		tokenFromFile, err := ReadTokenFromFile(config.Runtime.ServerToken, config.Runtime.ServerCA, config.DataDir)
+		tokenFromFile, err := ReadTokenFromFile(serverToken, serverCA, dataDir)
 		if err != nil {
 			return "", err
 		}

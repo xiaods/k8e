@@ -44,7 +44,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/retry"
 
-	"github.com/xiaods/k8e/pkg/daemons/config"
+	"github.com/xiaods/k8e/pkg/sandboxmatrix/config"
 	"github.com/xiaods/k8e/pkg/util"
 )
 

@@ -103,7 +103,7 @@ func Start(ctx context.Context, config *config.Control) (*Controller, error) {
 				}
 				c.clusterID = string(ns.UID)
 
-				tokenHash, err := util.GetTokenHash(config)
+				tokenHash, err := util.GetTokenHash(config.Token, config.Runtime.ServerToken, config.Runtime.ServerCA, config.DataDir)
 				if err != nil {
 					return false, errors.Wrap(err, "failed to set S3 snapshot server token hash")
 				}

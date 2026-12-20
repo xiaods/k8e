@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/urfave/cli"
-	"github.com/xiaods/k8e/pkg/daemons/config"
+	"github.com/xiaods/k8e/pkg/sandboxmatrix/config"
 	"github.com/xiaods/k8e/pkg/version"
 )
 

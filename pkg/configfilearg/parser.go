@@ -14,7 +14,7 @@ import (
 	"github.com/rancher/wrangler/v3/pkg/data/convert"
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli"
-	"github.com/xiaods/k8e/pkg/agent/util"
+	"github.com/xiaods/k8e/pkg/util"
 	"gopkg.in/yaml.v2"
 )
 
@@ -273,7 +273,7 @@ func prepareConfigFiles(file string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	
+
 	return append([]string{file}, files...), nil
 }
 
