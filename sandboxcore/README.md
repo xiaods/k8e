@@ -96,10 +96,10 @@ are across five runs):
 
 - ~1.1-1.5k lifecycles/s (4.3-5.9k store mutations/s) at ~1k actors
 - avg mutation 0.38-0.52 ms + avg snapshot render 0.29-0.42 ms per mutation
-- snapshot render grows **linearly** with store size: 0.13 ms @ 1k
-  actors → 1.40 ms @ 10.5k (~150 KB per 1k actors) — at the roadmap's
+- snapshot render grows **linearly** with store size: 0.19 ms @ 1.5k
+  actors → 1.35 ms @ 11k (~150 KB per 1k actors) — at the roadmap's
   100k-1M registered sessions the per-mutation snapshot would cost
-  13-130 ms, which is why pillar 3's dedicated incremental control plane
+  12-120 ms, which is why pillar 3's dedicated incremental control plane
   exists. These numbers are its baseline.
 
 ## Conventions

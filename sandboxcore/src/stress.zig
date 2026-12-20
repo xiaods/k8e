@@ -150,7 +150,10 @@ pub fn main() !void {
         const scheduled = try store.scheduleActor("stress-ramp", "ramp", 0);
         allocator.free(scheduled.id);
         allocator.free(scheduled.worker_id);
-        if (created % ramp_step == 0) {
+        // `created` is the pre-increment count here, so completed creates
+        // is created+1: sample after every ramp_step completed creates
+        // (500, 1000, ..., 10000 — 20 samples), not at 1, 501, ....
+        if ((created + 1) % ramp_step == 0) {
             const snap_start = std.Io.Timestamp.now(io, .awake);
             const snap = try store.beginSnapshot(allocator);
             const snap_end = std.Io.Timestamp.now(io, .awake);

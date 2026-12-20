@@ -302,9 +302,9 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
   matching main.zig's persist path; ranges across five runs on a shared
   VM): ~1.1-1.5k lifecycles/s (4.3-5.9k mutations/s) at ~1k actors;
   mutation 0.38-0.52 ms + snapshot 0.29-0.42 ms per mutation; snapshot
-  render grows linearly (0.13 ms @ 1k → 1.40 ms @
-  10.5k actors, ~150 KB/1k) — at the roadmap's 100k-1M sessions the
-  per-mutation snapshot would cost 13-130 ms, confirming the need for
+  render grows linearly (0.19 ms @ 1.5k → 1.35 ms @
+  11k actors, ~150 KB/1k) — at the roadmap's 100k-1M sessions the
+  per-mutation snapshot would cost 12-120 ms, confirming the need for
   pillar 3's dedicated incremental control plane. These numbers are
   its baseline.
 
