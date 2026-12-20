@@ -55,4 +55,8 @@ pub fn build(b: *std.Build) void {
     });
     const stress_exe = b.addExecutable(.{ .name = "controlplane-stress", .root_module = stress_mod });
     stress_step.dependOn(&b.addRunArtifact(stress_exe).step);
+    // Compile-check the benchmark in the test step: it otherwise only
+    // builds on manual `zig build stress` runs, which is how a syntax
+    // error in the array-repeat initializer shipped unnoticed.
+    test_step.dependOn(&stress_exe.step);
 }

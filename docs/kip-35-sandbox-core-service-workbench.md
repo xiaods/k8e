@@ -298,12 +298,14 @@ only exercised in cluster mode, progressively replaced by upstream k8s.
 - Control-plane stress framework — **delivered 2026-12-19**
   (`zig build stress`, `sandboxcore/src/stress.zig`): concurrent mixed
   lifecycle + growth-ramp harness with per-op latency and snapshot-cost
-  reporting. Baseline (aarch64 VM): ~3.6k lifecycles/s (11.7k mutations/s)
-  at ~1.3k actors; mutation 0.24 ms + snapshot 0.10 ms; snapshot render
-  grows linearly (0.15 ms @ 1k → 1.44 ms @ 10.5k actors, ~150 KB/1k) —
-  at the roadmap's 100k-1M sessions the per-mutation snapshot would cost
-  15-150 ms, confirming the need for pillar 3's dedicated incremental
-  control plane. These numbers are its baseline.
+  reporting. Baseline (aarch64 Linux, per-mutation snapshot workload
+  matching main.zig's persist path): ~1.1k lifecycles/s (4.3k
+  mutations/s) at ~1k actors; mutation 0.51 ms + snapshot 0.42 ms per
+  mutation; snapshot render grows linearly (0.13 ms @ 1k → 1.40 ms @
+  10.5k actors, ~150 KB/1k) — at the roadmap's 100k-1M sessions the
+  per-mutation snapshot would cost 13-130 ms, confirming the need for
+  pillar 3's dedicated incremental control plane. These numbers are
+  its baseline.
 
 ### Phase 1 (2027 Q1–Q2) — standalone MVP + workbench integration
 

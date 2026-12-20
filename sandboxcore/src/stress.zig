@@ -8,9 +8,10 @@
 //!
 //!   Phase A — steady-state mixed lifecycle under N threads:
 //!     schedule -> snapshot -> sleep -> snapshot -> wake -> snapshot ->
-//!     delete -> snapshot, against a fixed background population.
-//!     Reports completed lifecycles (4 mutations + 4 snapshots each) and
-//!     average per-op latency.
+//!     (random delete -> snapshot), against a fixed background population.
+//!     Every successful mutation — including drain deletes — is followed
+//!     by a snapshot render, as in main.zig. Reports completed
+//!     lifecycles and average per-op latency.
 //!
 //!   Phase B — growth ramp: create actors up to a target population,
 //!     snapshotting every `ramp_step` creates, to show the O(state-size)
@@ -39,10 +40,13 @@ const ThreadStats = struct {
     lifecycles: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     mutations: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Total nanoseconds spent inside store mutations (schedule + sleep +
-    /// wake + delete), excluding snapshot renders.
+    /// wake + delete, including drain deletes), excluding snapshot renders.
     mutate_nanos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    /// Total nanoseconds spent rendering snapshots.
+    /// Total nanoseconds spent rendering snapshots (one per mutation).
     snapshot_nanos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Set when the worker hits a store failure; main rejects the run's
+    /// results instead of reporting numbers from incomplete work.
+    failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 };
 
 var stop = std.atomic.Value(bool).init(false);
@@ -82,14 +86,33 @@ pub fn main() !void {
     std.debug.print("control-plane stress: {d} threads, {d}s, {d} workers (cap {d}), background population {d}\n", .{ thread_count, duration_secs, workers, worker_capacity, background_actors });
 
     // ── Phase A: steady-state mixed lifecycle ──
-    var stats: [thread_count]ThreadStats = [_]ThreadStats{.{}}**thread_count;
+    var stats: [thread_count]ThreadStats = undefined;
+    for (&stats) |*s| s.* = .{};
     var threads: [thread_count]std.Thread = undefined;
     stop.store(false, .release);
 
+    // Track how many threads actually started: if a later spawn fails,
+    // the already-running prefix must be joined before the deferred
+    // store/allocator cleanup below can destroy the state they use.
+    var started: usize = 0;
     for (&stats, 0..) |*s, t| {
-        threads[t] = try std.Thread.spawn(.{}, lifecycleLoop, .{ io, &store, s, @as(u64, t) });
+        threads[t] = std.Thread.spawn(.{}, lifecycleLoop, .{ io, &store, s, @as(u64, t) }) catch {
+            stop.store(true, .release);
+            for (threads[0..started]) |th| th.join();
+            return error.ThreadSpawnFailed;
+        };
+        started += 1;
     }
     for (threads) |t| t.join();
+
+    // A failed worker's numbers are incomplete (its in-flight lifecycle
+    // was aborted); refuse to report them as a successful run.
+    for (&stats) |*s| {
+        if (s.failed.load(.acquire)) {
+            std.debug.print("error: a stress worker failed; benchmark results are incomplete\n", .{});
+            return error.StressWorkerFailed;
+        }
+    }
 
     var total_lifecycles: u64 = 0;
     var total_mutations: u64 = 0;
@@ -133,6 +156,48 @@ pub fn main() !void {
     std.debug.print("\nBaseline note: every mutation pays a full-state JSON render (O(store\nsize)); the dedicated control plane (pillar 3) replaces this with an\nincremental, high-churn path. These numbers are the baseline.\n", .{});
 }
 
+/// Renders one snapshot, timing it into snapshot_nanos. Returns false
+/// when the render fails. Every successful mutation in the workload is
+/// followed by one snapshotTimed call, so snapshot count == mutation
+/// count and the per-mutation average in main is exact.
+fn snapshotTimed(io: std.Io, store: *state.Store, stats: *ThreadStats) bool {
+    const t0 = std.Io.Timestamp.now(io, .awake);
+    const snap = store.beginSnapshot(store.allocator) catch return false;
+    const t1 = std.Io.Timestamp.now(io, .awake);
+    _ = stats.snapshot_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
+    store.allocator.free(snap.bytes);
+    return true;
+}
+
+/// Deletes every pending id, timing each delete and snapshotting after
+/// each successful one (the per-mutation persist cost main.zig pays).
+/// Successful deletions count as mutations alongside their time.
+/// Best effort: a failed delete or snapshot marks the worker failed but
+/// never stops the cleanup — every caller-owned id is released.
+fn releasePending(io: std.Io, store: *state.Store, stats: *ThreadStats, pending_ids: []const []const u8) void {
+    for (pending_ids) |victim| {
+        const t0 = std.Io.Timestamp.now(io, .awake);
+        const removed = store.deleteActor(victim) catch false;
+        const t1 = std.Io.Timestamp.now(io, .awake);
+        _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
+        if (removed) {
+            _ = stats.mutations.fetchAdd(1, .monotonic);
+            if (!snapshotTimed(io, store, stats)) stats.failed.store(true, .release);
+        } else {
+            stats.failed.store(true, .release);
+        }
+        store.allocator.free(victim);
+    }
+}
+
+/// Marks the worker failed and releases every pending id. Used by all
+/// lifecycle failure paths so a transient store error cannot silently
+/// truncate the run or leak caller-owned ids.
+fn failWorker(io: std.Io, store: *state.Store, stats: *ThreadStats, ids: []const []const u8, pending: usize) void {
+    stats.failed.store(true, .release);
+    releasePending(io, store, stats, ids[0..pending]);
+}
+
 fn lifecycleLoop(io: std.Io, store: *state.Store, stats: *ThreadStats, seed: u64) void {
     var prng = std.Random.DefaultPrng.init(seed *% 0x9E3779B97F4A7C15);
     const random = prng.random();
@@ -144,74 +209,104 @@ fn lifecycleLoop(io: std.Io, store: *state.Store, stats: *ThreadStats, seed: u64
     var pending: usize = 0;
 
     while (std.Io.Timestamp.now(io, .awake).nanoseconds < deadline_ns) {
-        // schedule
+        // schedule (+ snapshot)
         var t0 = std.Io.Timestamp.now(io, .awake);
-        const scheduled = store.scheduleActor("stress", "agent", 0) catch return;
+        const scheduled = store.scheduleActor("stress", "agent", 0) catch {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        };
         var t1 = std.Io.Timestamp.now(io, .awake);
         _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
         _ = stats.mutations.fetchAdd(1, .monotonic);
         if (pending == ids.len) {
             // Drain: delete the oldest pending actor to keep the population
-            // at the steady-state size.
+            // at the steady-state size (+ snapshot, counted as a mutation).
             const oldest = ids[0];
             t0 = std.Io.Timestamp.now(io, .awake);
-            _ = store.deleteActor(oldest) catch return;
+            const removed = store.deleteActor(oldest) catch false;
             t1 = std.Io.Timestamp.now(io, .awake);
             _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
+            if (!removed) {
+                store.allocator.free(scheduled.id);
+                store.allocator.free(scheduled.worker_id);
+                failWorker(io, store, stats, &ids, pending);
+                return;
+            }
+            _ = stats.mutations.fetchAdd(1, .monotonic);
             store.allocator.free(oldest);
             pending -= 1;
             std.mem.copyForwards([]const u8, ids[0..pending], ids[1 .. pending + 1]);
+            if (!snapshotTimed(io, store, stats)) {
+                store.allocator.free(scheduled.id);
+                store.allocator.free(scheduled.worker_id);
+                failWorker(io, store, stats, &ids, pending);
+                return;
+            }
         }
         ids[pending] = scheduled.id;
         pending += 1;
         store.allocator.free(scheduled.worker_id);
+        if (!snapshotTimed(io, store, stats)) {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        }
 
         if (std.Io.Timestamp.now(io, .awake).nanoseconds >= deadline_ns) break;
 
-        // sleep
+        // sleep (+ snapshot)
         t0 = std.Io.Timestamp.now(io, .awake);
-        _ = store.sleepActor(scheduled.id, 0) catch return;
+        _ = store.sleepActor(scheduled.id, 0) catch {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        };
         t1 = std.Io.Timestamp.now(io, .awake);
         _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
         _ = stats.mutations.fetchAdd(1, .monotonic);
+        if (!snapshotTimed(io, store, stats)) {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        }
 
-        // wake
+        // wake (+ snapshot)
         t0 = std.Io.Timestamp.now(io, .awake);
-        _ = store.wakeActor(scheduled.id, 0) catch return;
+        _ = store.wakeActor(scheduled.id, 0) catch {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        };
         t1 = std.Io.Timestamp.now(io, .awake);
         _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
         _ = stats.mutations.fetchAdd(1, .monotonic);
-
-        // snapshot (the per-mutation persist cost main.zig pays)
-        t0 = std.Io.Timestamp.now(io, .awake);
-        const snap = store.beginSnapshot(store.allocator) catch return;
-        t1 = std.Io.Timestamp.now(io, .awake);
-        _ = stats.snapshot_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
-        store.allocator.free(snap.bytes);
+        if (!snapshotTimed(io, store, stats)) {
+            failWorker(io, store, stats, &ids, pending);
+            return;
+        }
 
         // Randomly delete some actors so the population stays bounded while
-        // still exercising delete under the deadline.
+        // still exercising delete under the deadline (+ snapshot).
         if (random.uintLessThan(u32, 4) == 0 and pending > 0) {
             const victim = ids[pending - 1];
             t0 = std.Io.Timestamp.now(io, .awake);
-            _ = store.deleteActor(victim) catch return;
+            const removed = store.deleteActor(victim) catch false;
             t1 = std.Io.Timestamp.now(io, .awake);
             _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
+            if (!removed) {
+                failWorker(io, store, stats, &ids, pending);
+                return;
+            }
             _ = stats.mutations.fetchAdd(1, .monotonic);
             store.allocator.free(victim);
             pending -= 1;
+            if (!snapshotTimed(io, store, stats)) {
+                failWorker(io, store, stats, &ids, pending);
+                return;
+            }
         }
 
         // One full lifecycle (schedule -> sleep -> wake -> delete-ish) done.
         _ = stats.lifecycles.fetchAdd(1, .monotonic);
     }
 
-    // Drain remaining pending actors.
-    for (ids[0..pending]) |victim| {
-        const t0 = std.Io.Timestamp.now(io, .awake);
-        _ = store.deleteActor(victim) catch {};
-        const t1 = std.Io.Timestamp.now(io, .awake);
-        _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
-        store.allocator.free(victim);
-    }
+    // Drain remaining pending actors (each delete timed, counted, and
+    // snapshotted like any other mutation).
+    releasePending(io, store, stats, ids[0..pending]);
 }

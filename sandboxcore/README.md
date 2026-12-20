@@ -89,14 +89,16 @@ mixed Actor lifecycle (schedule → snapshot → sleep → snapshot → wake →
 snapshot → delete → snapshot) under 4 threads against a ~1.3k-actor
 population, then a growth ramp snapshotting every 500 creates.
 
-Baseline (aarch64 Linux VM, 2026-12-19):
+Baseline (aarch64 Linux, Kiri Docker VM, 2026-12-20; every mutation —
+including drain deletes — followed by a snapshot render, matching
+main.zig's per-request persist):
 
-- ~3.6k lifecycles/s (11.7k store mutations/s) at ~1.3k actors
-- avg mutation 0.24 ms + avg snapshot render 0.10 ms per mutation
-- snapshot render grows **linearly** with store size: 0.15 ms @ 1k
-  actors → 1.44 ms @ 10.5k (~150 KB per 1k actors) — at the roadmap's
+- ~1.1k lifecycles/s (4.3k store mutations/s) at ~1k actors
+- avg mutation 0.51 ms + avg snapshot render 0.42 ms per mutation
+- snapshot render grows **linearly** with store size: 0.13 ms @ 1k
+  actors → 1.40 ms @ 10.5k (~150 KB per 1k actors) — at the roadmap's
   100k-1M registered sessions the per-mutation snapshot would cost
-  15-150 ms, which is why pillar 3's dedicated incremental control plane
+  13-130 ms, which is why pillar 3's dedicated incremental control plane
   exists. These numbers are its baseline.
 
 ## Conventions
