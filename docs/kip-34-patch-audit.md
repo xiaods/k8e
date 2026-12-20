@@ -154,7 +154,7 @@ completeness over go.mod's k3s replacements.
 |-------|----------------|-----|
 | klog_file: workaround stdlib.user not supporting Nano Server | **drop** | Windows Nano Server path; k8e targets Linux |
 | Merge PR #124 (backport windows user fix) | **drop** | same Windows user-resolution area |
-| Panic on fatal instead of exiting | **evaluate** | changes fatal-level semantics for embedded logging; verify no k8e path depends on exit-on-fatal (the executor's logger setup in `pkg/daemons/executor/embed.go` is the consumer to check) |
+| Panic on fatal instead of exiting | **evaluate** | changes fatal-level semantics for embedded logging; before recommending removal, check whether the v1 callers (only `pkg/authenticator/passwordfile/passwordfile.go` in-tree) rely on the fork's panic behavior — the executor's logger setup uses klog/v2 and does not cover this evaluation |
 | Unlock and flush logs before panic | **evaluate** | companion to the panic-on-fatal change |
 
 **Carry as overlay: 0** (pending the panic-on-fatal evaluation).
@@ -204,8 +204,8 @@ k8e imports it for the embedded `crictl` command
 6. Everything else is k3s-specific process embedding and release
    tooling — dropped by the upstream switch with no k8e impact, except
    the pending evaluations: containerd snapshotter bundling, the etcd
-   `Client.callOpts` default, the cri-dockerd conntrack fixes, and the
-   klog panic-on-fatal semantics.
+   `Client.callOpts` default, the cri-dockerd conntrack fixes, the klog
+   panic-on-fatal semantics, and the klog/v2 single-set logger change.
 
 ## Follow-ups
 

@@ -111,7 +111,7 @@ Work required to call it generic:
    alignment that the upstream switch drops — except the audit's
    pending evaluations (containerd snapshotter bundling, etcd
    Client.callOpts default, cri-dockerd conntrack recheck, klog
-   panic-on-fatal semantics).
+   panic-on-fatal semantics and the klog/v2 single-set logger change).
 
 ## Phased plan (aligned with roadmap 2.0)
 
