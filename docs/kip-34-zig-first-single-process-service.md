@@ -101,11 +101,17 @@ Work required to call it generic:
    transition releases?
 3. ~~**k3s patch overlay**~~ — **resolved 2026-12-19: the patch-by-patch
    audit is complete** — [kip-34-patch-audit.md](kip-34-patch-audit.md).
-   53 commits across the four forks; the load-bearing thin overlay is ~8
-   patches (4 kubernetes admission/CSI/capabilities, 3 containerd
-   registry-mirror, 1 etcd crash fix); the rest is k3s process embedding,
-   release tooling, and dependency alignment that the upstream switch
-   drops.
+   60 commits across the seven k3s forks go.mod replaces; the
+   load-bearing overlay to carry is ~12 patches (6 kubernetes — 4
+   admission/CSI/capabilities behaviors + 2 apiserver embedding hooks
+   the executor already calls; 3 containerd registry-mirror; 2 etcd —
+   crash fix + ErrNotify/ErrMemberRemoved exports both embedded-etcd
+   paths require; 1 cri-tools embeddable for the crictl command); the
+   rest is k3s process embedding, release tooling, and dependency
+   alignment that the upstream switch drops — except the audit's
+   pending evaluations (containerd snapshotter bundling, etcd
+   Client.callOpts default, cri-dockerd conntrack recheck, klog
+   panic-on-fatal semantics).
 
 ## Phased plan (aligned with roadmap 2.0)
 
