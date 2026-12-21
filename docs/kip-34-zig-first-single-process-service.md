@@ -67,9 +67,13 @@ embedding, the sandbox matrix controller, the gRPC gateway, and the in-pod
 - **New components are Zig.** The dedicated Actor control plane (roadmap 2.0
   pillar 3) and the PQC-terminating gateway path are built in Zig from day
   one — they are net-new, so no migration cost.
-- **Go components are frozen, then ported by seam.** `pkg/sandboxmatrix` and
-  `pkg/sandbox/e2b`-replacements are ported after the k3s decoupling, along
-  the client-go boundary (see D3).
+- **No Go in 2.0** (aligned 2026-12-20): every 2.0 component is Zig —
+  the core service, the Worker, the gateway, the CLI, sandboxd. The Go
+  tree under `pkg/` is the 1.x compatibility surface and the removal
+  inventory below; nothing in it is ported forward, and the cluster-mode
+  controller is rebuilt in Zig on the core service's HTTP/JSON plane
+  (client-go's role is a thin API client a Zig process owns) rather
+  than carried as Go.
 - **The embedded Kubernetes control plane is removed (2026-12-20
   decision).** k8e 2.0 keeps no apiserver/etcd/kubelet in-process. The
   "single-process service" is `sandboxcore` (Zig) plus the standalone
@@ -231,8 +235,8 @@ Work required to call it generic:
 
 ### Phase 3 (2027 Q4+) — consolidation
 
-- Go components left only where the kept cluster controller still needs
-  them (port by seam continues); no embedded upstream k8s remains.
+- The last Go surfaces are retired; the cluster controller is the Zig
+  core service installed as a controller Pod, not a Go binary.
 - Standalone + cluster-on-k8s deployment documented and benchmarked.
 
 ## Consequences

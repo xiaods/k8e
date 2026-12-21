@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const runtime = @import("runtime.zig");
 const state = @import("state.zig");
 
 /// Rollback payload for a mutating response: everything main.zig needs to
@@ -78,6 +79,76 @@ pub const Response = struct {
 
 const oom_body = "{\"error\":\"out of memory\"}";
 
+/// A runtime operation failed before the store changed: report it without
+/// mutating anything.
+fn actorRuntimeError(allocator: std.mem.Allocator, err: runtime.Error, op: []const u8) Response {
+    const msg = std.fmt.allocPrint(allocator, "{{\"error\":\"{s} failed\",\"reason\":\"{s}\"}}", .{ op, @errorName(err) }) catch return oom();
+    return json("502 Bad Gateway", msg);
+}
+
+/// Whether a failed Actor lifecycle operation may have left a container
+/// behind: a bundle failure happens before any runsc invocation (nothing
+/// was created), while a start failure may have a created container in
+/// runsc (start's own compensating delete is best effort, unverified).
+const ContainerEffect = enum { nothing_created, maybe_created };
+
+/// A runtime operation failed after the Actor was scheduled: roll the
+/// scheduling back (no sandbox runs, no record remains, no files stay)
+/// and report the failure. The rollback is conditional on what the
+/// operation could have created: only a sandbox that is confirmed gone
+/// (or never created) licenses removing the record — when the container
+/// cannot be confirmed gone the Actor is KEPT and persisted (rollback =
+/// .none, the store's convention) so the live sandbox stays tracked for
+/// recovery. A rollback that itself fails keeps the Actor and persists
+/// rather than diverging.
+fn actorRuntimeFailed(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    id: []const u8,
+    err: runtime.Error,
+    op: []const u8,
+    effect: ContainerEffect,
+) Response {
+    var resp = actorRuntimeError(allocator, err, op);
+    switch (effect) {
+        // Nothing was created: no runsc inventory is needed — and none
+        // may be required, or a broken runsc would wedge the rollback of
+        // a bundle that never ran. The partially-written bundle files
+        // (if any) and the record are dropped directly.
+        .nothing_created => {
+            if (rt) |r| r.removeSandboxFiles(id);
+            _ = store.deleteActor(id) catch {};
+            resp.mutated = true;
+            return resp;
+        },
+        // A container may exist: only a stop confirmed .gone (runsc list
+        // shows nothing) licenses removing the record; the container
+        // that survives keeps the Actor tracking it.
+        .maybe_created => {
+            if (rt) |r| {
+                const outcome = r.stop(id) catch {
+                    // stop could not verify the container: keep the Actor so the
+                    // (unknown-state) sandbox stays tracked.
+                    resp.mutated = true;
+                    return resp;
+                };
+                switch (outcome) {
+                    .present => {
+                        // The container survived: the record must survive with it.
+                        resp.mutated = true;
+                        return resp;
+                    },
+                    .gone => r.removeSandboxFiles(id),
+                }
+            }
+            _ = store.deleteActor(id) catch {};
+            resp.mutated = true;
+            return resp;
+        },
+    }
+}
+
 fn oom() Response {
     return .{ .status = "500 Internal Server Error", .body = oom_body, .owned = false };
 }
@@ -103,6 +174,7 @@ const CreateRequest = struct {
 pub fn route(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     method: []const u8,
     path: []const u8,
     body: []const u8,
@@ -209,7 +281,7 @@ pub fn route(
     }
 
     if (std.mem.eql(u8, path, "/v1/actors")) {
-        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, body, now_secs);
+        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, rt, body, now_secs);
         if (std.mem.eql(u8, method, "GET")) {
             const list = store.listActorsJSON(allocator) catch return oom();
             return json("200 OK", list);
@@ -221,10 +293,10 @@ pub fn route(
         const sub = path["/v1/actors/".len..];
         if (sub.len == 0) return notFound(allocator);
         if (std.mem.endsWith(u8, sub, "/sleep") and std.mem.eql(u8, method, "POST")) {
-            return sleepActor(allocator, store, sub[0 .. sub.len - "/sleep".len], now_secs);
+            return sleepActor(allocator, store, rt, sub[0 .. sub.len - "/sleep".len], now_secs);
         }
         if (std.mem.endsWith(u8, sub, "/wake") and std.mem.eql(u8, method, "POST")) {
-            return wakeActor(allocator, store, sub[0 .. sub.len - "/wake".len], now_secs);
+            return wakeActor(allocator, store, rt, sub[0 .. sub.len - "/wake".len], now_secs);
         }
         if (std.mem.indexOfScalar(u8, sub, '/') != null) return notFound(allocator);
         if (std.mem.eql(u8, method, "GET")) {
@@ -232,9 +304,34 @@ pub fn route(
             return notFound(allocator);
         }
         if (std.mem.eql(u8, method, "DELETE")) {
-            // Render the response body BEFORE the delete (same ordering
-            // rule as the other mutating routes).
+            // One lifecycle operation per Actor at a time: the gate is
+            // held across validation, the runsc stop, and the store
+            // commit, so a racing create/sleep/wake cannot interleave a
+            // started sandbox past its own delete.
+            store.lockActor(sub);
+            defer store.unlockActor(sub);
+            // The record must exist before the sandbox is touched: a
+            // missing Actor answers 404 without ever invoking runsc.
+            if (store.actorState(sub) == .missing) return notFound(allocator);
+            // Render the response body BEFORE any side effect (same
+            // ordering rule as the other mutating routes): an allocation
+            // failure must leave the sandbox running and the record in
+            // place, so the caller can retry the whole deletion.
             const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{sub}) catch return oom();
+            // Standalone mode: stop the gVisor sandbox. .gone (runsc list
+            // confirms no container remains) licenses the record removal;
+            // .present keeps the Actor so a live sandbox never goes
+            // untracked; an error stops the deletion outright.
+            if (rt) |r| {
+                const outcome = r.stop(sub) catch |err| {
+                    allocator.free(msg);
+                    return actorRuntimeError(allocator, err, "stop");
+                };
+                if (outcome == .present) {
+                    allocator.free(msg);
+                    return errorResponse(allocator, "409 Conflict", "sandbox still present; actor record kept");
+                }
+            }
             const deleted = store.deleteActor(sub) catch {
                 allocator.free(msg);
                 return oom();
@@ -356,11 +453,15 @@ fn createWorker(
 const ActorRequest = struct {
     name: []const u8 = "",
     tenantId: []const u8 = "",
+    /// Optional sandbox image rootfs (standalone mode); defaults to the
+    /// shipped sandbox image.
+    image: []const u8 = "",
 };
 
 fn createActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     body: []const u8,
     now_secs: i64,
 ) Response {
@@ -390,11 +491,50 @@ fn createActor(
         allocator.free(scheduled.id);
         allocator.free(scheduled.worker_id);
     }
+    // One lifecycle operation per Actor at a time (see the DELETE route):
+    // the gate is taken right after scheduling so the runtime phase
+    // (createBundle + start) cannot interleave with a concurrent DELETE
+    // of the just-scheduled id.
+    store.lockActor(scheduled.id);
+    defer store.unlockActor(scheduled.id);
+    // Re-validate under the gate: a DELETE that acquired the gate first
+    // already removed the record, and the sandbox must not start without
+    // it. The scheduling is rolled back (never persisted, so nothing to
+    // undo on disk).
+    if (store.actorState(scheduled.id) != .running) {
+        _ = store.deleteActor(scheduled.id) catch {};
+        return errorResponse(allocator, "409 Conflict", "actor was concurrently deleted");
+    }
+    // With a runtime attached (standalone mode), start the gVisor
+    // sandbox for the new Actor. A failed start rolls the scheduling
+    // back: the Actor never exists with a sandbox that is not running.
+    if (rt) |r| {
+        const rootfs = if (req.image.len > 0) req.image else config.default_rootfs;
+        r.createBundle(scheduled.id, rootfs) catch |err|
+            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "create bundle", .nothing_created);
+        r.start(scheduled.id) catch |err|
+            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "start", .maybe_created);
+    }
     const record = (store.getActorJSON(allocator, scheduled.id) catch null) orelse {
         var resp = oom();
-        // Cleanup can fail if the store is exhausted before we could undo
-        // the scheduling. Persist the Actor that remains in the store
-        // (rollback = .none) instead of letting memory and disk diverge.
+        // The render failed after the sandbox started. The sandbox must
+        // not outlive its record: stop it first, and only a confirmed-gone
+        // stop licenses removing the record — otherwise the Actor is kept
+        // (persisted, rollback = .none) so the live sandbox stays tracked
+        // instead of going untracked to satisfy a 500.
+        if (rt) |r| {
+            const outcome = r.stop(scheduled.id) catch {
+                resp.mutated = true;
+                return resp;
+            };
+            switch (outcome) {
+                .present => {
+                    resp.mutated = true;
+                    return resp;
+                },
+                .gone => r.removeSandboxFiles(scheduled.id),
+            }
+        }
         _ = store.deleteActor(scheduled.id) catch {
             resp.mutated = true;
         };
@@ -408,15 +548,31 @@ fn createActor(
 fn sleepActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     id: []const u8,
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
-    switch (store.sleepActor(id, now_secs) catch return oom()) {
+    // One lifecycle operation per Actor at a time (see the DELETE route).
+    store.lockActor(id);
+    defer store.unlockActor(id);
+    // Reserve the store transition first: it validates the Actor's state
+    // and prepares every replacement field, so absent and already-sleeping
+    // Actors never reach runsc, and no allocation is left for after the
+    // checkpoint.
+    var res = switch (store.reserveSleep(id) catch return oom()) {
         .missing => return notFound(allocator),
         .wrong_state => return errorResponse(allocator, "409 Conflict", "actor is not running"),
-        .transitioned => {},
-    }
+        .reserved => |r| r,
+    };
+    defer res.deinit(store.allocator);
+    // Checkpoint stops the sandbox; only then does the Actor claim its
+    // sleeping state. A failed checkpoint releases the reservation and
+    // leaves the Actor running — the correct user-visible outcome.
+    if (rt) |r| r.checkpoint(id) catch |err| return actorRuntimeError(allocator, err, "checkpoint");
+    // Commit is allocation-free: a stopped sandbox can never be left
+    // marked running by a late allocation failure.
+    if (!store.commitSleep(id, &res, now_secs)) return notFound(allocator);
     const maybe_record = store.getActorJSON(allocator, id) catch {
         // The sleep committed but rendering failed: report it as mutated
         // so the caller still persists the successful transition instead
@@ -434,19 +590,43 @@ fn sleepActor(
 fn wakeActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     id: []const u8,
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
-    const outcome = store.wakeActor(id, now_secs) catch |err| switch (err) {
+    // One lifecycle operation per Actor at a time (see the DELETE route).
+    store.lockActor(id);
+    defer store.unlockActor(id);
+    // Reserve Worker capacity and prepare the transition BEFORE any
+    // runsc invocation: an absent/running Actor and a full cluster answer
+    // 404/409/503 without invoking runsc, and the reserved slot is held
+    // (the transient waking status occupies capacity) so no other Actor
+    // can take it while the sandbox is being restored.
+    var res = switch (store.beginWake(id, now_secs) catch |err| switch (err) {
         error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
         else => return oom(),
-    };
-    switch (outcome) {
+    }) {
         .missing => return notFound(allocator),
         .wrong_state => return errorResponse(allocator, "409 Conflict", "actor is not sleeping"),
-        .transitioned => {},
+        .reserved => |r| r,
+    };
+    defer res.deinit(store.allocator);
+    // Restore resumes the sandbox from its checkpoint; failure rolls the
+    // reservation back so the Actor stays sleeping on its original Worker
+    // with its checkpoint intact (the slot is released with it). The
+    // rollback is a store mutation: the response carries mutated so the
+    // rolled-back sleeping state persists — otherwise a crash before the
+    // next mutation would leave the transient waking status on disk.
+    if (rt) |r| {
+        r.restore(id) catch |err| {
+            store.rollbackWake(id, &res);
+            var resp = actorRuntimeError(allocator, err, "restore");
+            resp.mutated = true;
+            return resp;
+        };
     }
+    if (!store.commitWake(id, &res)) return notFound(allocator);
     const maybe_record = store.getActorJSON(allocator, id) catch {
         // The wake committed but rendering failed: report it as mutated
         // so the caller still persists the successful transition.

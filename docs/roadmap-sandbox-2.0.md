@@ -33,11 +33,13 @@ security enhancement for long-term safety.
 
 ## Platform and language direction
 
-2.0 adopts **Zig as the primary language for the k8e single-process service**
-and **removes the k3s dependency and the embedded Kubernetes control
-plane** (2026-12-20 decision): standalone `sandboxcore` (Zig, local
-SQLite) is the default binary; cluster mode is an optional install of
-`pkg/sandboxmatrix` onto an existing conformant cluster (no embedded
+2.0 adopts **Zig as the language for every 2.0 component — no Go (2026-12-20
+alignment)** and **removes the k3s dependency and the embedded Kubernetes
+control plane** (2026-12-20 decision): standalone `sandboxcore` (Zig, local
+SQLite) is the default binary, driving gVisor sandboxes directly through
+runsc (the standalone Worker); cluster mode is an optional install of the
+sandbox controller onto an existing conformant cluster, itself served by
+the Zig core service rather than a Go binary (no embedded
 apiserver/etcd/kubelet). The coupling inventory, decisions, and
 migration plan live in [KIP-34](kip-34-zig-first-single-process-service.md);
 this roadmap's phases absorb them (removing the embedded control plane
@@ -82,6 +84,8 @@ delivery (standalone MVP → cluster GA).
 - Absorb the Agent Substrate Actor-Worker decoupling model
 - Introduce PQC as an optional security enhancement (explicitly covering mTLS)
 - Do not depend on a specific cloud vendor or external control plane
+- **Zig-only**: 2.0 components are written in Zig (no Go; the 1.x Go tree is
+  the removal inventory per KIP-34)
 - No longer support the E2B protocol and SDK (no compatibility considered)
 
 > **Supersedes Implemented KIPs (flagged per the domain convention):** the

@@ -15,6 +15,11 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = .ReleaseSafe,
+            // runtime.zig drives the sandbox through libc (std.c): the
+            // repo's Zig 0.17.1 std reworked std.fs (no cwd/portable
+            // recursive delete), so libc is the stable surface; the exe
+            // reaches it via api.zig.
+            .link_libc = true,
         });
         const exe = b.addExecutable(.{
             .name = b.fmt("k8e-sandbox-{s}", .{triple}),
@@ -32,17 +37,22 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit tests");
     const native = b.standardTargetOptions(.{});
 
-    const state_mod = b.createModule(.{ .root_source_file = b.path("src/state_test.zig"), .target = native });
+    const state_mod = b.createModule(.{ .root_source_file = b.path("src/state_test.zig"), .target = native, .link_libc = true });
     const state_tests = b.addTest(.{ .root_module = state_mod });
     test_step.dependOn(&b.addRunArtifact(state_tests).step);
 
-    const api_mod = b.createModule(.{ .root_source_file = b.path("src/api_test.zig"), .target = native });
+    const api_mod = b.createModule(.{ .root_source_file = b.path("src/api_test.zig"), .target = native, .link_libc = true });
     const api_tests = b.addTest(.{ .root_module = api_mod });
     test_step.dependOn(&b.addRunArtifact(api_tests).step);
 
-    const httpio_mod = b.createModule(.{ .root_source_file = b.path("src/httpio_test.zig"), .target = native });
+    const httpio_mod = b.createModule(.{ .root_source_file = b.path("src/httpio_test.zig"), .target = native, .link_libc = true });
     const httpio_tests = b.addTest(.{ .root_module = httpio_mod });
     test_step.dependOn(&b.addRunArtifact(httpio_tests).step);
+
+    // Standalone Worker runtime (runsc driver, KIP-35 Phase 1)
+    const runtime_mod = b.createModule(.{ .root_source_file = b.path("src/runtime_test.zig"), .target = native, .link_libc = true });
+    const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
+    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
     // Control-plane stress benchmark (roadmap pillar 3, Phase 0): run with
     // `zig build stress`. ReleaseFast — the numbers are the JSON-state
@@ -52,6 +62,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/stress.zig"),
         .target = native,
         .optimize = .ReleaseFast,
+        .link_libc = true,
     });
     const stress_exe = b.addExecutable(.{ .name = "controlplane-stress", .root_module = stress_mod });
     stress_step.dependOn(&b.addRunArtifact(stress_exe).step);

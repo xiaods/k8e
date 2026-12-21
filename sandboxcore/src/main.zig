@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const api = @import("api.zig");
+const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const httpio = @import("httpio.zig");
 const state = @import("state.zig");
@@ -42,10 +43,10 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     if (info != .int) @compileError("syscallErrno: expected int, got " ++ @typeName(T));
     const signed: isize = if (info.int.signedness == .signed) rc else @bitCast(rc);
     if (signed >= 0) return null;
-    // @enumFromInt (not the 0.17-only @fromBackingInt) keeps this file
-    // building on Zig 0.16.0 as well; the repo currently pins 0.17.1 in
-    // CI, where both spellings compile. The backing int is spelled out
-    // because @intCast cannot infer it through @enumFromInt.
+    // @enumFromInt (not 0.17's @fromBackingInt) is the spelling the
+    // repo's Zig 0.17.1 std documents for enum-from-tag conversion; the
+    // backing int is spelled out because @intCast cannot infer it
+    // through @enumFromInt.
     const Errno = std.posix.E;
     const Backing = @typeInfo(Errno).@"enum".tag_type;
     return @enumFromInt(@as(Backing, @intCast(-signed)));
@@ -90,6 +91,20 @@ pub fn main() !void {
         break :blk state.Store.init(allocator);
     };
     defer store.deinit();
+
+    // Standalone Worker runtime (KIP-35 Phase 1): drives the gVisor
+    // sandboxes directly via runsc — no containerd, no Kubernetes. runsc
+    // is resolved lazily (flag/env/conventional install/PATH), so this
+    // never fails short of allocation; Actor routes answer 502 when a
+    // sandbox operation itself cannot run.
+    var threaded_rt = std.Io.Threaded.init(allocator, .{});
+    defer threaded_rt.deinit();
+    var rt = runtime.Runtime.init(allocator, threaded_rt.io(), config.sandbox_root, null, config.runsc_timeout_ns) catch |err| {
+        std.log.err("runtime init failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer rt.deinit();
+    std.log.info("standalone worker runtime ready (runsc: {s}, sandbox root: {s})", .{ rt.runsc, config.sandbox_root });
 
     // Raw socket: create, bind, listen (sandboxd's proven loop), with the
     // syscall results decoded before any narrowing.
@@ -144,7 +159,7 @@ pub fn main() !void {
             continue;
         }
         const client_fd_i32: i32 = @intCast(accepted);
-        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, client_fd_i32 }) catch {
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, &rt, client_fd_i32 }) catch {
             _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
             continue;
         };
@@ -166,16 +181,16 @@ fn ignoreSigpipe() void {
     if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
 }
 
-fn handleConn(allocator: std.mem.Allocator, store: *state.Store, client_fd: i32) void {
+fn handleConn(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, client_fd: i32) void {
     defer _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd)));
-    handleRequest(allocator, store, client_fd) catch |err| {
+    handleRequest(allocator, store, rt, client_fd) catch |err| {
         std.log.err("request error: {s}", .{@errorName(err)});
     };
 }
 
 const persist_failed_body = "{\"error\":\"state persist failed; mutation not committed\"}";
 
-fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, client_fd: i32) !void {
+fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, client_fd: i32) !void {
     const maybe = httpio.readRequest(allocator, client_fd) catch |err| switch (err) {
         error.TooLarge => {
             try writeResponse(client_fd, "413 Payload Too Large", "application/json", "{\"error\":\"request too large\"}");
@@ -190,7 +205,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, client_fd: i
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.route(allocator, store, req.method, req.path, req.body, nowSecs());
+    var resp = api.route(allocator, store, rt, req.method, req.path, req.body, nowSecs());
     defer if (resp.owned) allocator.free(resp.body);
 
     if (!resp.mutated) {
