@@ -48,8 +48,18 @@ const RecordJSON = struct {
 pub const worker_ready = "ready";
 pub const actor_running = "running";
 pub const actor_sleeping = "sleeping";
+/// Transient status while runsc restore is mid-flight: the slot on the
+/// target Worker is already held (the tally counts waking Actors), and
+/// the Actor is neither sleepable nor wakeable until the route commits
+/// (or rolls back to sleeping). A crash in the window leaves the record
+/// waking on disk; the recovery path is deletion (stop is tolerant).
+pub const actor_waking = "waking";
 
 pub const ActorTransition = enum { missing, wrong_state, transitioned };
+
+/// The lifecycle-relevant state of one Actor, for pre-flight validation
+/// before any runsc invocation.
+pub const ActorState = enum { missing, running, sleeping, waking, other };
 
 /// Worker is a logical sandbox runtime with finite capacity for running
 /// Actors (roadmap pillar 1: the WorkerPool is warm compute; Actors hold
@@ -122,6 +132,9 @@ const StoreLock = struct {
         self.state.unlock();
     }
 };
+
+/// Number of striped per-Actor lifecycle gates (see Store.gates).
+const gate_count = 16;
 
 /// freeRecordFields releases the five owned strings of a record (see
 /// dupeRecord). The record itself is a value; slices must not be used after.
@@ -243,14 +256,30 @@ pub const Store = struct {
     // Highest mutation sequence known to be durable on disk. Guarded by
     // persist_mutex, never read or written under `mutex` alone.
     persisted_seq: u64 = 0,
+    // Per-Actor lifecycle gates, striped by actor id: lockActor(id)
+    // serializes the whole lifecycle operation (validation, runsc effect,
+    // store commit) for one Actor so concurrent requests cannot interleave
+    // — e.g. a delete racing a create must never leave a started sandbox
+    // whose record is already gone. Striped (not per-id map) so the table
+    // is bounded and never needs cleanup; two ids colliding on a stripe
+    // simply take turns.
+    gates: [gate_count]StoreLock,
 
     pub fn init(allocator: std.mem.Allocator) Store {
-        return .{
+        var store: Store = .{
             .allocator = allocator,
             .sandboxes = std.array_list.Managed(Sandbox).init(allocator),
             .workers = std.array_list.Managed(Worker).init(allocator),
             .actors = std.array_list.Managed(Actor).init(allocator),
+            .gates = undefined,
         };
+        // Each stripe takes StoreLock's own (.unlocked) default; a
+        // comptime array repeat spells `**` differently between the two
+        // Zig versions this builds with (0.17.1's tokenizer rejects the
+        // spaced form, 0.16 reformats to it), so the loop is the
+        // portable initializer.
+        for (&store.gates) |*gate| gate.* = .{};
+        return store;
     }
 
     pub fn deinit(self: *Store) void {
@@ -271,6 +300,41 @@ pub const Store = struct {
 
     pub fn unlockPersist(self: *Store) void {
         self.persist_mutex.unlock();
+    }
+
+    /// lockActor/unlockActor bracket one Actor's lifecycle operation
+    /// (create's runtime phase, sleep, wake, delete): the gate is held
+    /// across validation, the runsc effect, and the store commit, so
+    /// concurrent lifecycle requests for the same Actor serialize instead
+    /// of interleaving. Never acquired inside `mutex` or persist_mutex.
+    pub fn lockActor(self: *Store, id: []const u8) void {
+        self.gates[gateIndex(id)].lock();
+    }
+
+    pub fn unlockActor(self: *Store, id: []const u8) void {
+        self.gates[gateIndex(id)].unlock();
+    }
+
+    fn gateIndex(id: []const u8) usize {
+        var sum: usize = 0;
+        for (id) |b| sum +%= b;
+        return sum % gate_count;
+    }
+
+    /// The lifecycle-relevant state of one Actor (no allocation): for
+    /// pre-flight validation before any runsc invocation, and for the
+    /// create path's re-validation under its gate.
+    pub fn actorState(self: *Store, id: []const u8) ActorState {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            if (std.mem.eql(u8, rec.status, actor_running)) return .running;
+            if (std.mem.eql(u8, rec.status, actor_sleeping)) return .sleeping;
+            if (std.mem.eql(u8, rec.status, actor_waking)) return .waking;
+            return .other;
+        }
+        return .missing;
     }
 
     /// create registers a sandbox and returns its id (a caller-owned copy
@@ -395,33 +459,41 @@ pub const Store = struct {
         return false;
     }
 
-    /// runningActorCountLocked counts running Actors assigned to a Worker;
-    /// caller holds `mutex`. Single-worker checks (deleteWorker) use this
-    /// directly; multi-worker passes build a tally instead.
+    /// runningActorCountLocked counts Actors occupying a Worker's capacity
+    /// (running, plus waking — a restore in flight already holds its
+    /// slot); caller holds `mutex`. Single-worker checks (deleteWorker)
+    /// use this directly; multi-worker passes build a tally instead.
     fn runningActorCountLocked(self: *Store, worker_id: []const u8) !u32 {
         var count: u32 = 0;
         for (self.actors.items) |rec| {
-            if (std.mem.eql(u8, rec.worker_id, worker_id) and std.mem.eql(u8, rec.status, actor_running)) {
-                count += 1;
-            }
+            if (!std.mem.eql(u8, rec.worker_id, worker_id)) continue;
+            if (occupiesCapacity(rec.status)) count += 1;
         }
         return count;
     }
 
-    /// runningCountTally builds one worker_id -> running-Actor count map
-    /// for a pass, so scheduling and rendering look up counts instead of
-    /// rescanning the whole Actor collection per Worker. Caller holds
-    /// `mutex`; the caller owns (and must deinit) the returned map.
+    /// runningCountTally builds one worker_id -> capacity-holding Actor
+    /// count (running and waking) map for a pass, so scheduling and
+    /// rendering look up counts instead of rescanning the whole Actor
+    /// collection per Worker. Caller holds `mutex`; the caller owns (and
+    /// must deinit) the returned map.
     fn runningCountTally(self: *Store, allocator: std.mem.Allocator) !std.StringHashMap(u32) {
         var tally = std.StringHashMap(u32).init(allocator);
         errdefer tally.deinit();
         for (self.actors.items) |rec| {
-            if (!std.mem.eql(u8, rec.status, actor_running)) continue;
+            if (!occupiesCapacity(rec.status)) continue;
             const gop = try tally.getOrPut(rec.worker_id);
             if (!gop.found_existing) gop.value_ptr.* = 0;
             gop.value_ptr.* += 1;
         }
         return tally;
+    }
+
+    /// A status occupies Worker capacity while the sandbox is running or
+    /// being restored into it (waking): the checkpoint-sleeping Actor has
+    /// released its slot.
+    fn occupiesCapacity(status: []const u8) bool {
+        return std.mem.eql(u8, status, actor_running) or std.mem.eql(u8, status, actor_waking);
     }
 
     /// scheduleActor picks the ready Worker with the most free capacity
@@ -469,38 +541,118 @@ pub const Store = struct {
         return .{ .id = id_copy, .worker_id = worker_id_copy };
     }
 
-    /// sleepActor transitions a running Actor to sleeping: it releases its
-    /// Worker slot and records the canonical checkpoint path (the Worker
-    /// produces the file — runsc checkpoint, Spike C).
-    pub fn sleepActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+    /// A prepared sleeping transition: both replacement fields allocated
+    /// up front (reserveSleep), so the commit after runsc checkpoint
+    /// cannot fail on allocation and leave a stopped sandbox marked
+    /// running. The reservation owns its strings until commit consumes
+    /// them (or deinit releases them).
+    pub const SleepReservation = struct {
+        status: []const u8 = "",
+        checkpoint: []const u8 = "",
+
+        pub fn deinit(self: *SleepReservation, allocator: std.mem.Allocator) void {
+            if (self.status.len > 0) allocator.free(self.status);
+            if (self.checkpoint.len > 0) allocator.free(self.checkpoint);
+            self.status = "";
+            self.checkpoint = "";
+        }
+    };
+
+    pub const SleepPrep = union(enum) { missing, wrong_state, reserved: SleepReservation };
+
+    /// reserveSleep validates that the Actor is running and allocates
+    /// every replacement field of the sleeping transition, without
+    /// touching the record: the caller runs runsc checkpoint between this
+    /// and commitSleep, and a failed checkpoint must leave the Actor
+    // running with nothing half-prepared.
+    pub fn reserveSleep(self: *Store, id: []const u8) !SleepPrep {
         self.mutex.lock();
         defer self.mutex.unlock();
-        for (self.actors.items) |*rec| {
-            if (std.mem.eql(u8, rec.id, id)) {
-                if (!std.mem.eql(u8, rec.status, actor_running)) return .wrong_state;
-                // Prepare both replacement fields before freeing the old
-                // ones: a failure mid-transition must leave the record
-                // fully intact (the route keeps the store on error).
-                const ckpt = try std.fmt.allocPrint(self.allocator, "/var/lib/k8e-sandbox/checkpoints/{s}.state", .{id});
-                errdefer self.allocator.free(ckpt);
-                const status_dup = try self.allocator.dupe(u8, actor_sleeping);
-                errdefer self.allocator.free(status_dup);
-                self.allocator.free(rec.checkpoint_ref);
-                rec.checkpoint_ref = ckpt;
-                self.allocator.free(rec.status);
-                rec.status = status_dup;
-                rec.last_transition_at = now_secs;
-                self.mutations += 1;
-                return .transitioned;
-            }
+        for (self.actors.items) |rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            if (!std.mem.eql(u8, rec.status, actor_running)) return .wrong_state;
+            const ckpt = try std.fmt.allocPrint(self.allocator, "/var/lib/k8e-sandbox/checkpoints/{s}.state", .{id});
+            errdefer self.allocator.free(ckpt);
+            const status_dup = try self.allocator.dupe(u8, actor_sleeping);
+            errdefer self.allocator.free(status_dup);
+            return .{ .reserved = .{ .status = status_dup, .checkpoint = ckpt } };
         }
         return .missing;
     }
 
-    /// wakeActor transitions a sleeping Actor back to running, scheduling
-    /// it onto any Worker with free capacity (not necessarily the previous
-    /// one). error.NoCapacity when no Worker has room.
-    pub fn wakeActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+    /// commitSleep installs a prepared transition: the sandbox is already
+    /// checkpointed, so the record claims sleeping with no further
+    /// allocation. Returns false only when the Actor vanished between
+    /// reserve and commit (the caller releases the reservation). Under
+    /// the Actor lifecycle gate the window cannot open; the check stays
+    /// defensive.
+    pub fn commitSleep(self: *Store, id: []const u8, res: *SleepReservation, now_secs: i64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            self.allocator.free(rec.checkpoint_ref);
+            rec.checkpoint_ref = res.checkpoint;
+            self.allocator.free(rec.status);
+            rec.status = res.status;
+            res.checkpoint = "";
+            res.status = "";
+            rec.last_transition_at = now_secs;
+            self.mutations += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// sleepActor is the reserve+commit pair with no runtime between them
+    /// (the no-runtime path), kept for the store-level tests.
+    pub fn sleepActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+        var res = switch (try self.reserveSleep(id)) {
+            .missing => return .missing,
+            .wrong_state => return .wrong_state,
+            .reserved => |r| r,
+        };
+        defer res.deinit(self.allocator);
+        return if (self.commitSleep(id, &res, now_secs)) .transitioned else .missing;
+    }
+
+    /// A reserved waking transition: capacity is already held (the record
+    /// sits in the transient waking status on the target Worker) and every
+    /// replacement field is allocated up front, so commit and rollback
+    /// perform no allocation. The reservation owns the moved-out original
+    /// fields and the prepared final fields until one side consumes them.
+    pub const WakeReservation = struct {
+        // Final fields, installed by commit.
+        final_status: []const u8 = "",
+        final_checkpoint: []const u8 = "",
+        // Original fields, re-installed by rollback (or freed by commit).
+        original_worker_id: []const u8 = "",
+        original_status: []const u8 = "",
+
+        pub fn deinit(self: *WakeReservation, allocator: std.mem.Allocator) void {
+            // Commit consumed the finals, rollback consumed the originals;
+            // whichever side ran, each side's leftovers are freed here.
+            if (self.final_status.len > 0) allocator.free(self.final_status);
+            if (self.final_checkpoint.len > 0) allocator.free(self.final_checkpoint);
+            if (self.original_worker_id.len > 0) allocator.free(self.original_worker_id);
+            if (self.original_status.len > 0) allocator.free(self.original_status);
+            self.final_status = "";
+            self.final_checkpoint = "";
+            self.original_worker_id = "";
+            self.original_status = "";
+        }
+    };
+
+    pub const WakePrep = union(enum) { missing, wrong_state, reserved: WakeReservation };
+
+    /// beginWake reserves Worker capacity and prepares the transition
+    /// BEFORE any runsc invocation: the Actor moves to the transient
+    /// waking status on the target Worker (its slot is held and no other
+    /// scheduling pass can take it), and every replacement field is
+    /// allocated. error.NoCapacity when no Worker has room — the check
+    /// happens before restore, not after it. A caller that cannot commit
+    /// must call rollbackWake (or deinit the reservation).
+    pub fn beginWake(self: *Store, id: []const u8, now_secs: i64) !WakePrep {
         self.mutex.lock();
         defer self.mutex.unlock();
         var target: ?*Actor = null;
@@ -530,24 +682,92 @@ pub const Store = struct {
         }
         const worker = best orelse return error.NoCapacity;
 
-        // Prepare all replacement fields before freeing the old ones: a
-        // failure mid-transition must leave the record fully intact (the
-        // route keeps the store on error).
+        // Prepare every field first: a failure here must leave the
+        // sleeping record untouched (nothing has run and no slot is held).
         const worker_id_dup = try self.allocator.dupe(u8, worker.id);
         errdefer self.allocator.free(worker_id_dup);
-        const status_dup = try self.allocator.dupe(u8, actor_running);
-        errdefer self.allocator.free(status_dup);
-        const ckpt_dup = try self.allocator.dupe(u8, "");
-        errdefer self.allocator.free(ckpt_dup);
-        self.allocator.free(rec.worker_id);
+        const waking_status = try self.allocator.dupe(u8, actor_waking);
+        errdefer self.allocator.free(waking_status);
+        const final_status = try self.allocator.dupe(u8, actor_running);
+        errdefer self.allocator.free(final_status);
+        const final_ckpt = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(final_ckpt);
+        // Move the original fields into the reservation before installing
+        // the waking state: rollback re-installs exactly these strings.
+        const original_worker_id = rec.worker_id;
+        const original_status = rec.status;
+        // Reserve the slot: the waking status occupies capacity from here
+        // on, and the checkpoint_ref stays (runsc restore reads it).
         rec.worker_id = worker_id_dup;
-        self.allocator.free(rec.status);
-        rec.status = status_dup;
-        self.allocator.free(rec.checkpoint_ref);
-        rec.checkpoint_ref = ckpt_dup;
+        rec.status = waking_status;
         rec.last_transition_at = now_secs;
         self.mutations += 1;
-        return .transitioned;
+        return .{ .reserved = .{
+            .final_status = final_status,
+            .final_checkpoint = final_ckpt,
+            .original_worker_id = original_worker_id,
+            .original_status = original_status,
+        } };
+    }
+
+    /// commitWake finishes a successful restore: the record claims
+    /// running with an empty checkpoint_ref, without any allocation.
+    pub fn commitWake(self: *Store, id: []const u8, res: *WakeReservation) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            self.allocator.free(rec.status);
+            rec.status = res.final_status;
+            self.allocator.free(rec.checkpoint_ref);
+            rec.checkpoint_ref = res.final_checkpoint;
+            self.allocator.free(res.original_worker_id);
+            self.allocator.free(res.original_status);
+            res.final_status = "";
+            res.final_checkpoint = "";
+            res.original_worker_id = "";
+            res.original_status = "";
+            self.mutations += 1;
+            return true;
+        }
+        return false;
+    }
+
+    /// rollbackWake undoes a failed restore: the Actor returns to
+    /// sleeping on its original Worker with its checkpoint_ref intact
+    /// (it was never cleared), releasing the reserved slot. Like commit,
+    /// allocation-free. A missing Actor (deleted mid-flight, impossible
+    /// under the lifecycle gate) frees the reservation instead.
+    pub fn rollbackWake(self: *Store, id: []const u8, res: *WakeReservation) void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            self.allocator.free(rec.status);
+            rec.status = res.original_status;
+            self.allocator.free(rec.worker_id);
+            rec.worker_id = res.original_worker_id;
+            self.allocator.free(res.final_status);
+            self.allocator.free(res.final_checkpoint);
+            res.final_status = "";
+            res.final_checkpoint = "";
+            res.original_status = "";
+            res.original_worker_id = "";
+            return;
+        }
+        res.deinit(self.allocator);
+    }
+
+    /// wakeActor is the begin+commit pair with no runtime between them
+    /// (the no-runtime path), kept for the store-level tests.
+    pub fn wakeActor(self: *Store, id: []const u8, now_secs: i64) !ActorTransition {
+        var res = switch (try self.beginWake(id, now_secs)) {
+            .missing => return .missing,
+            .wrong_state => return .wrong_state,
+            .reserved => |r| r,
+        };
+        defer res.deinit(self.allocator);
+        return if (self.commitWake(id, &res)) .transitioned else .missing;
     }
 
     /// deleteActor removes an Actor by id; returns false when absent.

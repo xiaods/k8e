@@ -97,10 +97,7 @@ pub fn main() !void {
     // is resolved lazily (flag/env/conventional install/PATH), so this
     // never fails short of allocation; Actor routes answer 502 when a
     // sandbox operation itself cannot run.
-    var threaded_rt = std.Io.Threaded.init(allocator, .{}) catch |err| {
-        std.log.err("runtime io init failed: {s}", .{@errorName(err)});
-        return err;
-    };
+    var threaded_rt = std.Io.Threaded.init(allocator, .{});
     defer threaded_rt.deinit();
     var rt = runtime.Runtime.init(allocator, threaded_rt.io(), config.sandbox_root, null, config.runsc_timeout_ns) catch |err| {
         std.log.err("runtime init failed: {s}", .{@errorName(err)});
@@ -208,7 +205,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.route(allocator, store, &rt, req.method, req.path, req.body, nowSecs());
+    var resp = api.route(allocator, store, rt, req.method, req.path, req.body, nowSecs());
     defer if (resp.owned) allocator.free(resp.body);
 
     if (!resp.mutated) {

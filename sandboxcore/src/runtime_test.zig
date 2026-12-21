@@ -249,7 +249,7 @@ test "exec captures stdout and exit code" {
         for (calls) |line| allocator.free(line);
         allocator.free(calls);
     }
-    try std.testing.expectEqualSlices(u8, "exec ac-000009 /bin/echo hello --", calls[0]);
+    try std.testing.expectEqualSlices(u8, "exec ac-000009 /bin/echo hello", calls[0]);
 }
 
 test "nonzero runsc exit surfaces as RunscFailed" {
@@ -275,7 +275,10 @@ test "nonzero runsc exit surfaces as RunscFailed" {
     // fail here) — Actor deletion must not wedge on a broken sandbox.
     fake.clearExitCode();
     try fake.setExitCode(5);
-    try rt.stop("ac-000010");
+    // With every invocation failing, `runsc list` cannot confirm the
+    // container is gone: stop fails closed (RunscFailed) rather than
+    // answering .gone on missing evidence — no record is dropped.
+    try std.testing.expectError(error.RunscFailed, rt.stop("ac-000010"));
 
     try std.testing.expect(rt.calls.items.len >= 2);
 }

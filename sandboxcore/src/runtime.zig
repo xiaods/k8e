@@ -10,7 +10,9 @@
 //!   wake      -> runsc delete (drop the stopped container) + runsc
 //!                restore -detach -image-path=<ckpt> -bundle <bundle>
 //!   delete    -> runsc kill (if running) + runsc delete
-//!   exec      -> runsc exec <id> -- <argv...>
+//!   exec      -> runsc exec <id> <argv...>  (helper surface: the Actor
+//!                HTTP routes do not expose exec; it is the driver
+//!                primitive for the reconciliation/heartbeat work)
 //!
 //! Every operation is one short-lived runsc invocation (`std.process.run`),
 //! so the Worker is a subprocess supervisor rather than a shim host. The
@@ -51,10 +53,37 @@ pub const ExecResult = struct {
     }
 };
 
-/// One runsc invocation's recorded argv + exit code, for tests and logs.
+/// One runsc invocation's recorded argv + outcome, for tests and logs.
+/// `result` uses explicit failure kinds rather than invented exit codes:
+/// a timeout or a spawn failure never exited, so it has no exit code.
 pub const Call = struct {
     argv: [][]const u8,
-    exit_code: u8,
+    result: Result,
+
+    pub const Result = union(enum) {
+        exited: u8,
+        signal,
+        timed_out,
+        spawn_failed,
+    };
+};
+
+/// Blocking lock over std.atomic.Mutex, spin + yield: neither Zig version
+/// this builds with exposes a portable blocking Mutex (same shape as
+/// state.StoreLock). Held only around the short append to `calls`, never
+/// while a subprocess runs.
+const Lock = struct {
+    state: std.atomic.Mutex = .unlocked,
+
+    fn lock(self: *Lock) void {
+        while (!self.state.tryLock()) {
+            std.Thread.yield() catch {};
+        }
+    }
+
+    fn unlock(self: *Lock) void {
+        self.state.unlock();
+    }
 };
 
 pub const Runtime = struct {
@@ -67,6 +96,9 @@ pub const Runtime = struct {
     timeout_ns: u64,
     /// Every invocation is appended here for diagnostics and tests.
     calls: std.ArrayList(Call),
+    /// Guards `calls` appends: the server shares one Runtime across
+    /// detached request threads, so completions can append concurrently.
+    calls_mutex: Lock = .{},
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -88,6 +120,8 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
+        self.calls_mutex.lock();
+        defer self.calls_mutex.unlock();
         for (self.calls.items) |call| {
             for (call.argv) |arg| self.allocator.free(arg);
             self.allocator.free(call.argv);
@@ -198,13 +232,20 @@ pub const Runtime = struct {
 
     /// runsc create <id> + runsc start <id> (Spike C's two-step: the
     /// backgrounded start lets a supervisor poll runsc list for running).
+    /// If create succeeded but start did not, the created container is
+    /// deleted so no runtime resource outlives its Actor; the original
+    /// start error is returned and a failed cleanup is recorded in the
+    /// invocation log rather than masking it.
     pub fn start(self: *Runtime, id: []const u8) !void {
         // create must run from the bundle directory (runsc reads
         // config.json from cwd).
         const bundle = try self.bundleDir(id);
         defer self.allocator.free(bundle);
         try self.invokeIn(bundle, &.{ "create", id });
-        try self.invokeIn(bundle, &.{ "start", id });
+        self.invokeIn(bundle, &.{ "start", id }) catch |err| {
+            self.invoke(&.{ "delete", id }) catch {};
+            return err;
+        };
     }
 
     /// runsc checkpoint -image-path=<ckpt> <id> — suspends the sandbox:
@@ -235,23 +276,39 @@ pub const Runtime = struct {
         try self.invokeIn(bundle, &.{ "restore", "-detach", image_flag, bundle_flag, id });
     }
 
+    /// What stop() observed about the container: `gone` when runsc list
+    /// confirms no container with this id remains, `present` when one
+    /// still shows (or could not be verified). Only .gone licenses the
+    /// caller to drop the Actor record: with .present the live sandbox
+    /// must stay tracked.
+    pub const StopOutcome = enum { gone, present };
+
     /// runsc kill <id> then runsc delete (Actor deletion); tolerant of an
-    /// already-gone sandbox.
-    pub fn stop(self: *Runtime, id: []const u8) !void {
+    /// already-absent container. The kill and delete invocations are best
+    /// effort — the deciding evidence is `runsc list`: a container that
+    /// still lists (or a list that cannot run) answers .present so the
+    /// caller keeps the Actor record and answers 502 instead of
+    /// acknowledging a deletion that did not happen. Once the container
+    /// is confirmed gone, the Actor-owned files (bundle + checkpoint)
+    /// under <sandbox_root>/<id> are removed; incomplete removal is
+    /// logged and left for reconciliation rather than blocking the
+    /// delete.
+    pub fn stop(self: *Runtime, id: []const u8) !StopOutcome {
         self.invoke(&.{ "kill", id }) catch {};
         self.invoke(&.{ "delete", id }) catch {};
+        if (try self.containerExists(id)) return .present;
+        self.removeSandboxFiles(id);
+        return .gone;
     }
 
-    /// runsc exec <id> -- <argv...> (the in-sandbox command path Spike C
-    /// used for its heartbeat reads). Captures stdout/stderr and the exit
-    /// code.
+    /// runsc exec <id> <argv...> (the in-sandbox command path Spike C used
+    /// for its heartbeat reads). Captures stdout/stderr and the exit code.
     pub fn exec(self: *Runtime, id: []const u8, argv: []const []const u8) !ExecResult {
-        var full = std.ArrayList([]const u8).initCapacity(self.allocator, argv.len + 3) catch return error.OutOfMemory;
+        var full = std.ArrayList([]const u8).initCapacity(self.allocator, argv.len + 2) catch return error.OutOfMemory;
         defer full.deinit(self.allocator);
         full.appendAssumeCapacity("exec");
         full.appendAssumeCapacity(id);
         for (argv) |arg| full.appendAssumeCapacity(arg);
-        full.appendAssumeCapacity("--");
         return self.invokeCapture(full.items);
     }
 
@@ -306,6 +363,36 @@ pub const Runtime = struct {
         return .{ .exit_code = exit_code, .stdout = result.stdout, .stderr = result.stderr };
     }
 
+    /// Parses `runsc list` for one container id: the authoritative
+    /// existence check used by stop to decide whether a deletion really
+    /// happened. A failed list cannot verify anything and answers
+    /// RunscFailed — an empty stdout off a broken runsc must never read
+    /// as "container gone".
+    fn containerExists(self: *Runtime, id: []const u8) Error!bool {
+        const result = try self.invokeCapture(&.{"list"});
+        defer result.deinit(self.allocator);
+        if (result.exit_code != 0) return error.RunscFailed;
+        var it = std.mem.splitScalar(u8, result.stdout, '\n');
+        while (it.next()) |line| {
+            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            const first = fields.next() orelse continue;
+            if (std.mem.eql(u8, first, id)) return true;
+        }
+        return false;
+    }
+
+    /// Recursively removes the Actor-owned directory <sandbox_root>/<id>
+    /// (bundle + checkpoint) — no container interaction: call it after
+    /// the container is confirmed gone (stop) or when none ever ran (the
+    /// create-failure paths). Best effort: an incomplete removal is
+    /// logged and left for the reconciliation pass; it never blocks an
+    /// Actor delete whose container is already gone.
+    pub fn removeSandboxFiles(self: *Runtime, id: []const u8) void {
+        const dir = self.sandboxDir(id) catch return;
+        defer self.allocator.free(dir);
+        removeTree(dir);
+    }
+
     const ManagedResult = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
 
     fn runManaged(self: *Runtime, argv: []const []const u8, cwd: ?[]const u8) Error!ManagedResult {
@@ -315,8 +402,16 @@ pub const Runtime = struct {
             .timeout = .{ .duration = .{ .raw = std.Io.Duration.fromNanoseconds(@intCast(self.timeout_ns)), .clock = .awake } },
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.Timeout => return error.RunscTimedOut,
-            else => return error.RunscMissing,
+            error.Timeout => {
+                // Record the attempt: KIP-35 promises every invocation is
+                // logged, including the ones that never exited.
+                self.recordCallFailure(argv, .timed_out) catch {};
+                return error.RunscTimedOut;
+            },
+            else => {
+                self.recordCallFailure(argv, .spawn_failed) catch {};
+                return error.RunscMissing;
+            },
         };
         // The invocation log is diagnostics: a memory failure there must
         // not fail the operation it records.
@@ -325,6 +420,28 @@ pub const Runtime = struct {
     }
 
     fn recordCall(self: *Runtime, argv: []const []const u8, term: std.process.Child.Term) !void {
+        const dup_argv = try self.dupArgv(argv);
+        errdefer self.freeDupArgv(dup_argv);
+        // The run happened: classify how it ended, without inventing an
+        // exit code for the outcomes that have none.
+        const result: Call.Result = switch (term) {
+            .exited => |code| .{ .exited = code },
+            .signal => .signal,
+            // .stopped/.unknown: the subprocess neither exited nor was
+            // signalled in a recognizable way; report it like a signal
+            // (a run that did not exit) rather than a fake exit code.
+            else => .signal,
+        };
+        try self.appendCall(.{ .argv = dup_argv, .result = result });
+    }
+
+    fn recordCallFailure(self: *Runtime, argv: []const []const u8, outcome: Call.Result) !void {
+        const dup_argv = try self.dupArgv(argv);
+        errdefer self.freeDupArgv(dup_argv);
+        try self.appendCall(.{ .argv = dup_argv, .result = outcome });
+    }
+
+    fn dupArgv(self: *Runtime, argv: []const []const u8) ![][]const u8 {
         const dup_argv = try self.allocator.alloc([]const u8, argv.len);
         errdefer self.allocator.free(dup_argv);
         var copied: usize = 0;
@@ -333,11 +450,18 @@ pub const Runtime = struct {
             dst.* = try self.allocator.dupe(u8, src);
             copied += 1;
         }
-        const exit_code: u8 = switch (term) {
-            .exited => |code| code,
-            else => 1,
-        };
-        try self.calls.append(self.allocator, .{ .argv = dup_argv, .exit_code = exit_code });
+        return dup_argv;
+    }
+
+    fn freeDupArgv(self: *Runtime, dup_argv: [][]const u8) void {
+        for (dup_argv) |arg| self.allocator.free(arg);
+        self.allocator.free(dup_argv);
+    }
+
+    fn appendCall(self: *Runtime, call: Call) !void {
+        self.calls_mutex.lock();
+        defer self.calls_mutex.unlock();
+        try self.calls.append(self.allocator, call);
     }
 
     fn validateId(id: []const u8) !void {
@@ -359,9 +483,10 @@ pub fn cstr(buf: anytype, source: []const u8) ?[*:0]const u8 {
     return buf[0..source.len :0].ptr;
 }
 
-/// mkdir -p (libc): creates every missing path component, tolerant of an
-/// existing one. Returns BundleWriteFailed only when a component exists
-/// and is not a directory.
+/// mkdir -p (libc): creates every missing path component. A component
+/// that already exists is accepted only after confirming it is a
+/// directory, so a path below a regular file (or a failed mkdir) fails
+/// here instead of returning success and breaking later in createBundle.
 pub fn mkdirp(path: []const u8) !void {
     if (path.len == 0 or std.mem.eql(u8, path, "/")) return;
     var buf: [512]u8 = undefined;
@@ -369,8 +494,59 @@ pub fn mkdirp(path: []const u8) !void {
     while (i < path.len) : (i += 1) {
         if (path[i] != '/') continue;
         const prefix = cstr(&buf, path[0..i]) orelse return error.BundleWriteFailed;
-        _ = std.c.mkdir(prefix, 0o755);
+        try mkdirComponent(prefix);
     }
     const full = cstr(&buf, path) orelse return error.BundleWriteFailed;
-    _ = std.c.mkdir(full, 0o755);
+    try mkdirComponent(full);
+}
+
+/// One mkdir -p component: create it, or accept an existing component
+/// only when it is verifiably a directory.
+fn mkdirComponent(dir_c: [*:0]const u8) !void {
+    if (std.c.mkdir(dir_c, 0o755) == 0) return;
+    // mkdir failed: the only acceptable cause is an existing directory
+    // (including one raced into being by a concurrent caller). O_DIRECTORY
+    // confirms that — it fails for regular files, symlinks and anything
+    // else, so a bad path fails at the component instead of silently
+    // returning success.
+    const fd = std.c.open(dir_c, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }, @as(c_uint, 0));
+    if (fd < 0) return error.BundleWriteFailed;
+    _ = std.c.close(@intCast(fd));
+}
+
+// Recursive directory removal with libc opendir/readdir: std.fs is not
+// stable across the two Zig versions this builds with. Symlinks are
+// unlinked as links, never followed (a bundle's rootfs link to the
+// staged image is removed, not descended).
+fn removeTree(path: []const u8) void {
+    _removeTree(path, 0);
+    var buf: [512]u8 = undefined;
+    const path_c = cstr(&buf, path) orelse return;
+    if (std.c.access(path_c, 0) == 0) {
+        std.log.err("sandbox file cleanup incomplete under {s}; files remain for reconciliation", .{path});
+    }
+}
+
+fn _removeTree(path: []const u8, depth: u8) void {
+    if (depth > 8) return;
+    var buf: [512]u8 = undefined;
+    const path_c = cstr(&buf, path) orelse return;
+
+    // Files and empty directories go directly.
+    if (std.c.unlink(path_c) == 0) return;
+    if (std.c.rmdir(path_c) == 0) return;
+
+    // A non-empty directory: enumerate and recurse. An unreadable
+    // directory is left in place rather than aborting the walk.
+    const dir = std.c.opendir(path_c) orelse return;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        const name: [*:0]const u8 = @ptrCast(&entry.name);
+        const name_slice = std.mem.span(name);
+        if (std.mem.eql(u8, name_slice, ".") or std.mem.eql(u8, name_slice, "..")) continue;
+        var child_buf: [512]u8 = undefined;
+        const child = std.fmt.bufPrint(&child_buf, "{s}/{s}", .{ path, name_slice }) catch return;
+        _removeTree(child, depth + 1);
+    }
+    _ = std.c.rmdir(path_c);
 }
