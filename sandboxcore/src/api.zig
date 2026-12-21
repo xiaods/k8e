@@ -98,7 +98,7 @@ fn reconcileReport(
     };
     defer report.deinit(allocator);
     if (apply) {
-        const applied = reconcile.heal(r, report) catch return oom();
+        const applied = reconcile.heal(r, store, report) catch return oom();
         // heal reuses the report's items slice; only the counts change.
         report.healed = applied.healed;
         report.unhealed = applied.unhealed;

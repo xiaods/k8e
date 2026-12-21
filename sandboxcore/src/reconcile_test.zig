@@ -68,7 +68,7 @@ test "collect counts policy-needing drift as unhealed" {
 
     const report = try reconcile.collect(allocator, &store, &rt);
     defer report.deinit(allocator);
-    const healed = try reconcile.heal(&rt, report);
+    const healed = try reconcile.heal(&rt, &store, report);
     // healed reuses the items slice: deinit once, via report.
     try std.testing.expectEqual(@as(usize, 0), healed.healed);
     try std.testing.expectEqual(@as(usize, 1), healed.unhealed);
@@ -182,7 +182,7 @@ test "heal stops an orphan container and removes its files" {
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
     const report = try reconcile.collect(allocator, &store, &rt);
     defer report.deinit(allocator);
-    const healed = try reconcile.heal(&rt, report);
+    const healed = try reconcile.heal(&rt, &store, report);
     try std.testing.expectEqual(@as(usize, 1), healed.healed);
     try std.testing.expectEqual(@as(usize, 0), healed.unhealed);
 
@@ -205,6 +205,49 @@ test "heal stops an orphan container and removes its files" {
     var buf: [512]u8 = undefined;
     const dir_c = runtime.cstr(&buf, dir) orelse return error.BundleWriteFailed;
     try std.testing.expect(std.c.access(dir_c, 0) != 0);
+}
+
+test "heal does not stop a container that became owned after collect" {
+    const base = try fixtures.testBase(allocator, "heal-becomes-owned");
+    defer allocator.free(base);
+    var fake = try fixtures.Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+    var store = try seededStore();
+    defer store.deinit();
+    var rt = try runtimeFor(fake, base, &threaded);
+    defer rt.deinit();
+
+    // ac-000002 lists but has no Actor in collect's snapshot: the
+    // created-then-started interleaving (record appended after the
+    // snapshot, container started before the list) reads as orphan.
+    try fake.setContainers("ac-000001 4321 running\nac-000002 2222 running\n");
+    const report = try reconcile.collect(allocator, &store, &rt);
+    defer report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), report.items.len);
+    try std.testing.expectEqual(reconcile.Kind.orphan_container, report.items[0].kind);
+
+    // The second Actor (ac-000002) registers before heal runs: the
+    // premise is stale and the container must not be stopped.
+    const scheduled = try store.scheduleActor("t", "agent2", 1);
+    defer allocator.free(scheduled.id);
+    defer allocator.free(scheduled.worker_id);
+    try std.testing.expectEqualStrings("ac-000002", scheduled.id);
+
+    const healed = try reconcile.heal(&rt, &store, report);
+    try std.testing.expectEqual(@as(usize, 0), healed.healed);
+    try std.testing.expectEqual(@as(usize, 1), healed.unhealed);
+
+    // No kill/delete was issued: collect's list is the only invocation.
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| allocator.free(line);
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualSlices(u8, "list", calls[0]);
 }
 
 test "a failing runsc list refuses to reconcile" {

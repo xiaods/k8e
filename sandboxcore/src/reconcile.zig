@@ -193,12 +193,26 @@ pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.R
 /// and removes their files when runsc confirms they are gone. A stop
 /// that cannot confirm (.present) keeps the item unhealed rather than
 /// dropping a possibly-live container.
-pub fn heal(rt: *runtime.Runtime, report: Report) Error!Report {
+///
+/// Stopping is destructive, so each healable item's premise is
+/// re-verified against a fresh inventory snapshot before acting:
+/// collect's snapshot predates its runsc list, and a lifecycle
+/// transition landing in between (a create whose record append missed
+/// the snapshot but whose container made the list) would otherwise
+/// read as an orphan and kill a live, owned sandbox. Items whose
+/// premise no longer holds stay unhealed with no runsc call issued.
+pub fn heal(rt: *runtime.Runtime, store: *state.Store, report: Report) Error!Report {
+    const fresh = store.actorStatuses(rt.allocator) catch return error.OutOfMemory;
+    defer state.Store.freeActorStatuses(rt.allocator, fresh);
     var healed: usize = 0;
     var unhealed: usize = 0;
     for (report.items) |item| switch (item.kind) {
         .sandbox_missing, .sandbox_not_running => unhealed += 1,
         .unexpected_container, .orphan_container => {
+            if (!premiseHolds(fresh, item)) {
+                unhealed += 1;
+                continue;
+            }
             const outcome = rt.stop(item.container_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -221,6 +235,21 @@ pub fn heal(rt: *runtime.Runtime, report: Report) Error!Report {
         },
     };
     return .{ .items = report.items, .healed = healed, .unhealed = unhealed };
+}
+
+/// Whether a healable item's premise still holds against a fresh
+/// inventory snapshot: an orphan must still have no owning Actor, and
+/// an unexpected container's Actor must still be sleeping (a woken
+/// Actor legitimately owns its restored container).
+fn premiseHolds(fresh: []state.Store.ActorStatus, item: Drift) bool {
+    return switch (item.kind) {
+        .orphan_container => findActor(fresh, item.container_id) == null,
+        .unexpected_container => blk: {
+            const owner = findActor(fresh, item.actor_id) orelse break :blk false;
+            break :blk std.mem.eql(u8, owner.status, state.actor_sleeping);
+        },
+        else => false,
+    };
 }
 
 fn findContainer(containers: []runtime.Runtime.Container, id: []const u8) ?*const runtime.Runtime.Container {
