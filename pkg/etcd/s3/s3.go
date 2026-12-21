@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/ioutil"
+	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -48,6 +49,15 @@ var defaultEtcdS3 = &config.EtcdS3{
 		Duration: 5 * time.Minute,
 	},
 }
+
+// iamClientTimeout bounds each individual IAM (STS / EC2 metadata) credential
+// request. minio-go issues these requests without a context, so neither the
+// caller's deadline nor etcd-s3-timeout reaches them; without a client
+// timeout a metadata endpoint that accepts a connection but never responds
+// would block client creation indefinitely. This bounds each request, not
+// the whole lookup: the credential provider may issue more than one request,
+// so the total can exceed etcd-s3-timeout.
+const iamClientTimeout = 30 * time.Second
 
 var (
 	controller *Controller
@@ -206,11 +216,33 @@ func (c *Controller) GetClient(ctx context.Context, etcdS3 *config.EtcdS3) (*Cli
 		// STS / the EC2 metadata service, whose certificates chain to the
 		// system trust store. This applies to the initial lookup AND to
 		// minio-go's later refreshes, which call the provider with the
-		// S3 transport unless IAM.Client overrides it. Keep the proxy so
-		// etcd-s3-proxy still applies to IAM/STS traffic.
+		// S3 transport unless IAM.Client overrides it.
 		credTransport := http.DefaultTransport.(*http.Transport).Clone()
-		credTransport.Proxy = tr.Proxy
-		credClient := &http.Client{Transport: credTransport}
+
+		// The fixed S3 proxy URL ignores NO_PROXY, while the EC2/ECS
+		// metadata services are link-local: forcing metadata requests
+		// through the external proxy breaks credential retrieval even
+		// with NO_PROXY=169.254.169.254 set. Follow the S3 proxy for STS
+		// traffic, but always bypass it for instance metadata endpoints.
+		// When no S3 proxy is configured, or it is explicitly disabled
+		// with "none", the default ProxyFromEnvironment handling (which
+		// honors NO_PROXY) is kept.
+		if etcdS3.Proxy != "" && etcdS3.Proxy != "none" {
+			s3Proxy := tr.Proxy
+			credTransport.Proxy = func(req *http.Request) (*url.URL, error) {
+				if isInstanceMetadataHost(req.URL.Host) {
+					return nil, nil
+				}
+				return s3Proxy(req)
+			}
+		}
+
+		// The provider issues its requests without a context, so bound
+		// each one with a client timeout.
+		credClient := &http.Client{
+			Transport: credTransport,
+			Timeout:   iamClientTimeout,
+		}
 
 		// IAM.Client overrides the CredContext client on every refresh, so
 		// minio-go's background credential refresh keeps this transport
@@ -435,11 +467,16 @@ func (c *Client) SnapshotRetention(ctx context.Context, retention int, prefix st
 		df := &snapshotFiles[i]
 		logrus.Infof("Removing S3 snapshot: s3://%s/%s", c.etcdS3.Bucket, df.Key)
 
-		key := path.Base(df.Key)
+		// DeleteSnapshot joins the given key back onto the S3 folder, so
+		// pass the listed key relative to the folder. Using the basename
+		// would target the wrong object if a key is nested below the
+		// folder. The reported deleted name keeps the basename, for
+		// consistency with local snapshot retention.
+		key := strings.TrimPrefix(df.Key, c.etcdS3.Folder)
 		if err := c.DeleteSnapshot(ctx, key); err != nil && !snapshot.IsNotExist(err) {
 			return deleted, err
 		}
-		deleted = append(deleted, key)
+		deleted = append(deleted, path.Base(df.Key))
 	}
 
 	return deleted, nil
@@ -597,4 +634,20 @@ func bucketLookupType(endpoint string) minio.BucketLookupType {
 		return minio.BucketLookupDNS
 	}
 	return minio.BucketLookupAuto
+}
+
+// isInstanceMetadataHost reports whether host refers to an AWS EC2 or ECS
+// instance metadata endpoint. These are link-local addresses that an external
+// proxy cannot reach or serve, so requests to them must bypass the configured
+// S3 proxy even when its fixed proxy URL would otherwise ignore NO_PROXY.
+func isInstanceMetadataHost(host string) bool {
+	hostname := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		hostname = h
+	}
+	switch strings.Trim(hostname, "[]") {
+	case "169.254.169.254", "fd00:ec2::254", "169.254.170.2":
+		return true
+	}
+	return false
 }

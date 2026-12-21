@@ -14,7 +14,6 @@ import (
 	"text/template"
 	"time"
 
-	"go.uber.org/mock/gomock"
 	"github.com/gorilla/mux"
 	"github.com/rancher/dynamiclistener/cert"
 	"github.com/rancher/wrangler/v3/pkg/generated/controllers/core"
@@ -23,6 +22,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/xiaods/k8e/pkg/daemons/config"
 	"github.com/xiaods/k8e/pkg/etcd/snapshot"
+	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -1221,6 +1221,32 @@ func Test_UnitClientDeleteSnapshot(t *testing.T) {
 	}
 }
 
+func Test_UnitIsInstanceMetadataHost(t *testing.T) {
+	tests := []struct {
+		name string
+		host string
+		want bool
+	}{
+		{name: "EC2 IMDS IPv4", host: "169.254.169.254", want: true},
+		{name: "EC2 IMDS IPv4 with port", host: "169.254.169.254:80", want: true},
+		{name: "EC2 IMDS IPv6", host: "[fd00:ec2::254]", want: true},
+		{name: "EC2 IMDS IPv6 with port", host: "[fd00:ec2::254]:80", want: true},
+		{name: "ECS task metadata endpoint", host: "169.254.170.2", want: true},
+		{name: "ECS task metadata endpoint with port", host: "169.254.170.2:80", want: true},
+		{name: "AWS STS endpoint is not metadata", host: "sts.us-east-1.amazonaws.com", want: false},
+		{name: "AWS STS endpoint with port is not metadata", host: "sts.us-east-1.amazonaws.com:443", want: false},
+		{name: "S3 endpoint is not metadata", host: "s3.amazonaws.com", want: false},
+		{name: "untargeted link-local address is not metadata", host: "169.254.169.255", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isInstanceMetadataHost(tt.host); got != tt.want {
+				t.Errorf("isInstanceMetadataHost(%q) = %v, want %v", tt.host, got, tt.want)
+			}
+		})
+	}
+}
+
 func Test_UnitClientSnapshotRetention(t *testing.T) {
 	logrus.SetLevel(logrus.DebugLevel)
 
@@ -1383,6 +1409,48 @@ func Test_UnitClientSnapshotRetention(t *testing.T) {
 				prefix:    "snapshot-",
 			},
 			want: []string{"snapshot-05", "snapshot-06"},
+		},
+		{
+			name: "Prune Snapshots keep 2 of 3, nested below folder",
+			fields: fields{
+				etcdS3: &config.EtcdS3{
+					AccessKey: "test",
+					Bucket:    "testbucket",
+					Endpoint:  listenerAddr,
+					Folder:    "testfolder",
+					Insecure:  true,
+					Region:    defaultEtcdS3.Region,
+					Timeout:   *defaultEtcdS3.Timeout.DeepCopy(),
+				},
+				controller: controller,
+			},
+			args: args{
+				ctx:       ctx,
+				retention: 2,
+				prefix:    "netsted",
+			},
+			want: []string{"snapshot-09"},
+		},
+		{
+			name: "Prune Snapshots - keep 1 of 3, nested below folder",
+			fields: fields{
+				etcdS3: &config.EtcdS3{
+					AccessKey: "test",
+					Bucket:    "testbucket",
+					Endpoint:  listenerAddr,
+					Folder:    "testfolder",
+					Insecure:  true,
+					Region:    defaultEtcdS3.Region,
+					Timeout:   *defaultEtcdS3.Timeout.DeepCopy(),
+				},
+				controller: controller,
+			},
+			args: args{
+				ctx:       ctx,
+				retention: 1,
+				prefix:    "netsted",
+			},
+			want: []string{"snapshot-08", "snapshot-09"},
 		},
 		{
 			name: "Fail to Prune from Unauthorized Bucket",
