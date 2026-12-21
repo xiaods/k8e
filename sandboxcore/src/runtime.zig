@@ -397,7 +397,10 @@ pub const Runtime = struct {
             var fields = std.mem.tokenizeAny(u8, line, " \t");
             const id = fields.next() orelse continue;
             const pid = fields.next() orelse continue;
-            _ = pid;
+            // Real `runsc list` prints an "ID PID STATUS" header row —
+            // its three tokens would parse as a phantom container, so
+            // skip it by its first two tokens before allocating.
+            if (std.mem.eql(u8, id, "ID") and std.mem.eql(u8, pid, "PID")) continue;
             const state = fields.next() orelse continue;
             // The current row's copies stay scoped here until append
             // transfers ownership to rows.

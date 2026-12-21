@@ -259,6 +259,29 @@ test "stop answers present when the container still lists" {
     try std.testing.expect(std.c.access(dir_c, 0) == 0);
 }
 
+test "listSandboxes skips the runsc list header row" {
+    const base = try testBase(allocator, "list-header");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Real runsc list output opens with an "ID PID STATUS" header;
+    // only the container row may come back.
+    try fake.setContainers("ID PID STATUS\nac-000015 4321 running\n");
+    const containers = try rt.listSandboxes();
+    defer rt.freeContainers(containers);
+    try std.testing.expectEqual(@as(usize, 1), containers.len);
+    try std.testing.expectEqualStrings("ac-000015", containers[0].id);
+    try std.testing.expectEqualStrings("running", containers[0].state);
+}
+
 test "spawn failure is recorded with its own kind, not an exit code" {
     const base = try testBase(allocator, "spawn-failed");
     defer allocator.free(base);
