@@ -21,7 +21,6 @@ import (
 	"github.com/rancher/wrangler/v3/pkg/merr"
 	"github.com/rancher/wrangler/v3/pkg/objectset"
 	"github.com/sirupsen/logrus"
-	"github.com/xiaods/k8e/pkg/agent/util"
 	apisv1 "github.com/xiaods/k8e/pkg/apis/k8e.sh/v1"
 	controllersv1 "github.com/xiaods/k8e/pkg/generated/controllers/k8e.sh/v1"
 	pkgutil "github.com/xiaods/k8e/pkg/util"
@@ -481,7 +480,7 @@ func shouldSkipFile(fileName string, skips map[string]bool) bool {
 		return true
 	case skips[fileName]:
 		return true
-	case util.HasSuffixI(fileName, ".yaml", ".yml", ".json"):
+	case pkgutil.HasSuffixI(fileName, ".yaml", ".yml", ".json"):
 		return false
 	default:
 		return true
@@ -501,7 +500,7 @@ func shouldDisableFile(base, fileName string, disables map[string]bool) bool {
 			return true
 		}
 	}
-	if !util.HasSuffixI(fileName, ".yaml", ".yml", ".json") {
+	if !pkgutil.HasSuffixI(fileName, ".yaml", ".yml", ".json") {
 		return false
 	}
 	// Check the basename against the disables map

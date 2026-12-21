@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/urfave/cli"
-	"github.com/xiaods/k8e/pkg/daemons/config"
 	"github.com/xiaods/k8e/pkg/sandbox/apikey"
+	"github.com/xiaods/k8e/pkg/sandboxmatrix/config"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"

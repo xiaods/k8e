@@ -1,14 +1,7 @@
 package metrics
 
 import (
-	"context"
-	"errors"
-
-	"github.com/gorilla/mux"
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	lassometrics "github.com/rancher/lasso/pkg/metrics"
-	"github.com/xiaods/k8e/pkg/agent/https"
-	"github.com/xiaods/k8e/pkg/daemons/config"
 	"k8s.io/component-base/metrics/legacyregistry"
 )
 
@@ -22,30 +15,7 @@ var DefaultRegisterer = legacyregistry.Registerer()
 // will use.
 var DefaultGatherer = legacyregistry.DefaultGatherer
 
-// DefaultMetrics is the default instance of a Metrics server
-var DefaultMetrics = &Config{
-	Router: func(context.Context, *config.Node) (*mux.Router, error) {
-		return nil, errors.New("not implemented")
-	},
-}
-
 func init() {
 	// ensure that lasso exposes metrics through the same registry used by Kubernetes components
 	lassometrics.MustRegister(DefaultRegisterer)
-}
-
-// Config holds fields for the metrics listener
-type Config struct {
-	// Router will be called to add the metrics API handler to an existing router.
-	Router https.RouterFunc
-}
-
-// Start starts binds the metrics API to an existing HTTP router.
-func (c *Config) Start(ctx context.Context, nodeConfig *config.Node) error {
-	mRouter, err := c.Router(ctx, nodeConfig)
-	if err != nil {
-		return err
-	}
-	mRouter.Handle("/metrics", promhttp.HandlerFor(DefaultGatherer, promhttp.HandlerOpts{}))
-	return nil
 }

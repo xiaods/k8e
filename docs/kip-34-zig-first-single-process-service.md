@@ -112,26 +112,39 @@ standalone Worker, `sandboxd`, `pkg/sandbox`/`sandboxcli`/`sandboxmcp`/
 
 Before deleting the Remove set, Phase 0 must first extract or replace
 the shared dependencies the kept surface still imports (direct and
-transitive):
+transitive). **Done in the shared-dependency extraction PR (#702)**:
 
 - `pkg/daemons/config.SandboxConfig` is the type of
   `pkg/sandboxmatrix.Register`'s `cfg` argument
   (`pkg/sandboxmatrix/controller.go`) — move the type into a kept
   package (e.g. `pkg/sandboxmatrix/config`) and update the signature.
+  → moved to `pkg/sandboxmatrix/config` (old package aliases it for
+  the remaining control-plane consumers).
 - `config.DefaultSandboxNamespace` is used by the CLI
   (`pkg/cli/cmds/server.go`) and the controller — preserve the shared
-  namespace default in a kept package.
+  namespace default in a kept package. → `pkg/sandboxmatrix/config`.
 - `config.ValidateAdvertiseHostname` is used by the gateway
   (`pkg/sandboxmatrix/grpc/cert.go`) — preserve hostname validation
-  in a kept package.
+  in a kept package. → `pkg/sandboxmatrix/config`.
 - Transitive: `pkg/sandboxmatrix/controller.go` imports `pkg/metrics`,
   which imports both removed packages `pkg/daemons/config` **and**
   `pkg/agent/https` (`pkg/metrics/metrics.go:10`); `pkg/util` also
   imports the config package — break all these edges (move the shared
   constants/validation, or the importing helpers, into kept packages)
-  before deleting `pkg/daemons/config` or `pkg/agent`.
+  before deleting `pkg/daemons/config` or `pkg/agent`. → the agent
+  metrics router moved to `pkg/agent/https` (pkg/metrics keeps the
+  shared registry); `util.GetTokenHash` now takes the token fields
+  plainly instead of `*config.Control`.
 - `pkg/deploy` imports `pkg/agent/util` (`pkg/deploy/controller.go`) —
   move that helper into a kept package before removing `pkg/agent`.
+  → `HasSuffixI` moved to `pkg/util` (also unblocks
+  `pkg/configfilearg`, the other kept importer).
+
+After #702, `go list -deps` on `pkg/sandboxmatrix`, `cmd/sandboxcli`,
+`pkg/deploy`, `pkg/configfilearg` and `pkg/metrics` contains none of
+`pkg/daemons/*`, `pkg/agent/*`, `pkg/server` or `pkg/etcd` — the
+deletion PR can remove the Remove set without touching the kept
+surface.
 
 Ordering: add a Phase 0 step that **names the replacement entrypoint
 for `sandboxmatrix.Register`** before deleting `pkg/server` wiring —

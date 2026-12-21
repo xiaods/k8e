@@ -22,7 +22,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 
-	"github.com/xiaods/k8e/pkg/daemons/config"
+	"github.com/xiaods/k8e/pkg/sandboxmatrix/config"
 )
 
 const caOrg = "K8E Sandbox"
@@ -138,12 +138,12 @@ func ensureServerCert(caKey *ecdsa.PrivateKey, caCert *x509.Certificate, certFil
 		// the client has no way to recover: it retries a handshake that cannot
 		// succeed until the server's clock catches up. Clients on other hosts
 		// routinely skew this way. One hour costs nothing and covers it.
-		NotBefore: time.Now().Add(-1 * time.Hour),
-		NotAfter:  time.Now().Add(90 * 24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     sans.dnsNames,
-		IPAddresses:  sans.ips,
+		NotBefore:   time.Now().Add(-1 * time.Hour),
+		NotAfter:    time.Now().Add(90 * 24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:    sans.dnsNames,
+		IPAddresses: sans.ips,
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)

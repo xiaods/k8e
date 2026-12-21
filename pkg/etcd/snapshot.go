@@ -354,7 +354,7 @@ func (e *ETCD) Snapshot(ctx context.Context) (*managed.SnapshotResult, error) {
 		return nil, errors.Wrap(err, "failed to get config for etcd snapshot")
 	}
 
-	tokenHash, err := util.GetTokenHash(e.config)
+	tokenHash, err := util.GetTokenHash(e.config.Token, e.config.Runtime.ServerToken, e.config.Runtime.ServerCA, e.config.DataDir)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get server token hash for etcd snapshot")
 	}

@@ -22,7 +22,7 @@ import (
 	"k8s.io/client-go/tools/leaderelection"
 	"k8s.io/client-go/tools/leaderelection/resourcelock"
 
-	"github.com/xiaods/k8e/pkg/daemons/config"
+	"github.com/xiaods/k8e/pkg/sandboxmatrix/config"
 )
 
 // leaderElectionLeaseName is the Lease object name the reconcilers contend

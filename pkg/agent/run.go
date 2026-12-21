@@ -16,6 +16,7 @@ import (
 	"github.com/sirupsen/logrus"
 	"github.com/xiaods/k8e/pkg/agent/config"
 	"github.com/xiaods/k8e/pkg/agent/containerd"
+	"github.com/xiaods/k8e/pkg/agent/https"
 	"github.com/xiaods/k8e/pkg/agent/proxy"
 	"github.com/xiaods/k8e/pkg/agent/syssetup"
 	"github.com/xiaods/k8e/pkg/agent/tunnel"
@@ -27,7 +28,6 @@ import (
 	"github.com/xiaods/k8e/pkg/daemons/agent"
 	daemonconfig "github.com/xiaods/k8e/pkg/daemons/config"
 	"github.com/xiaods/k8e/pkg/daemons/executor"
-	"github.com/xiaods/k8e/pkg/metrics"
 	"github.com/xiaods/k8e/pkg/nodeconfig"
 	"github.com/xiaods/k8e/pkg/profile"
 	"github.com/xiaods/k8e/pkg/rootless"
@@ -67,7 +67,7 @@ func run(ctx context.Context, cfg cmds.Agent, proxy proxy.Proxy) error {
 	}
 
 	if nodeConfig.SupervisorMetrics {
-		if err := metrics.DefaultMetrics.Start(ctx, nodeConfig); err != nil {
+		if err := https.DefaultMetrics.Start(ctx, nodeConfig); err != nil {
 			return errors.Wrap(err, "failed to serve metrics")
 		}
 	}
@@ -169,7 +169,7 @@ func RunStandalone(ctx context.Context, cfg cmds.Agent) error {
 	}
 
 	if nodeConfig.SupervisorMetrics {
-		if err := metrics.DefaultMetrics.Start(ctx, nodeConfig); err != nil {
+		if err := https.DefaultMetrics.Start(ctx, nodeConfig); err != nil {
 			return errors.Wrap(err, "failed to serve metrics")
 		}
 	}

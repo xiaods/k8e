@@ -49,6 +49,15 @@ var defaultEtcdS3 = &config.EtcdS3{
 	},
 }
 
+// iamClientTimeout bounds each individual IAM (STS / EC2 metadata) credential
+// request. minio-go issues these requests without a context, so neither the
+// caller's deadline nor etcd-s3-timeout reaches them; without a client
+// timeout a metadata endpoint that accepts a connection but never responds
+// would block client creation indefinitely. This bounds each request, not
+// the whole lookup: the credential provider may issue more than one request,
+// so the total can exceed etcd-s3-timeout.
+const iamClientTimeout = 30 * time.Second
+
 var (
 	controller *Controller
 	cErr       error
@@ -103,7 +112,7 @@ func Start(ctx context.Context, config *config.Control) (*Controller, error) {
 				}
 				c.clusterID = string(ns.UID)
 
-				tokenHash, err := util.GetTokenHash(config)
+				tokenHash, err := util.GetTokenHash(config.Token, config.Runtime.ServerToken, config.Runtime.ServerCA, config.DataDir)
 				if err != nil {
 					return false, errors.Wrap(err, "failed to set S3 snapshot server token hash")
 				}
@@ -201,8 +210,31 @@ func (c *Controller) GetClient(ctx context.Context, etcdS3 *config.EtcdS3) (*Cli
 
 	var creds *credentials.Credentials
 	if len(etcdS3.AccessKey) == 0 && len(etcdS3.SecretKey) == 0 {
-		creds = credentials.NewIAM("") // for running on ec2 instance
-		if _, err := creds.Get(); err != nil {
+		// The IAM provider must not use `tr`: that transport trusts only
+		// the S3 endpoint's CA bundle and follows the fixed etcd-s3-proxy,
+		// while IAM credentials come from AWS STS / the EC2 metadata
+		// service. Those chain to the system trust store and route over
+		// the node's own network, so the credential client uses the
+		// default transport, whose ProxyFromEnvironment handling honors
+		// NO_PROXY - the documented scope of etcd-s3-proxy is S3 traffic.
+		// This applies to the initial lookup AND to minio-go's later
+		// refreshes, which call the provider with the S3 transport unless
+		// IAM.Client overrides it.
+		credClient := &http.Client{
+			Transport: http.DefaultTransport.(*http.Transport).Clone(),
+			Timeout:   iamClientTimeout,
+		}
+
+		// IAM.Client overrides the CredContext client on every refresh, so
+		// minio-go's background credential refresh keeps this transport
+		// instead of the S3 one. NewIAM() returns *Credentials, so build
+		// the provider explicitly to set Client.
+		creds = credentials.New(&credentials.IAM{Client: credClient})
+		// Get() is deprecated and ignores the HTTP client entirely; use
+		// GetWithContext with the same credential client.
+		if _, err := creds.GetWithContext(&credentials.CredContext{
+			Client: credClient,
+		}); err != nil {
 			return nil, errors.Wrap(err, "failed to get IAM credentials")
 		}
 	} else {
@@ -412,25 +444,43 @@ func (c *Client) SnapshotRetention(ctx context.Context, retention int, prefix st
 	})
 
 	deleted := []string{}
-	for _, df := range snapshotFiles[retention:] {
+	for i := retention; i < len(snapshotFiles); i++ {
+		df := &snapshotFiles[i]
 		logrus.Infof("Removing S3 snapshot: s3://%s/%s", c.etcdS3.Bucket, df.Key)
 
-		key := path.Base(df.Key)
-		if err := c.DeleteSnapshot(ctx, key); err != nil && !snapshot.IsNotExist(err) {
+		// Delete the object at its exact listed key. Deriving a basename or
+		// folder-relative key and rejoining it onto the folder retargets the
+		// deletion for keys nested below the folder or spelled with "." or
+		// ".." segments, while a noncanonical folder spelling would leave
+		// the snapshot stored yet still report it as deleted. The reported
+		// deleted name keeps the basename, for consistency with local
+		// snapshot retention.
+		if err := c.deleteSnapshotKey(ctx, df.Key); err != nil && !snapshot.IsNotExist(err) {
 			return deleted, err
 		}
-		deleted = append(deleted, key)
+		deleted = append(deleted, path.Base(df.Key))
 	}
 
 	return deleted, nil
 }
 
-// DeleteSnapshot deletes the selected snapshot (and its metadata) from S3
+// DeleteSnapshot deletes the selected snapshot (and its metadata) from S3.
+// The key is resolved relative to the configured S3 folder, matching the
+// snapshot names returned by ListSnapshots.
 func (c *Client) DeleteSnapshot(ctx context.Context, key string) error {
+	return c.deleteSnapshotKey(ctx, path.Join(c.etcdS3.Folder, key))
+}
+
+// deleteSnapshotKey deletes the snapshot stored at the exact S3 object key,
+// along with its sibling metadata object. The key is used as given: it is not
+// rejoined onto the folder or passed through path normalization, so the
+// object removed is exactly the one the caller identified. S3 keys are opaque
+// strings, so normalizing one that is nested below the folder or contains
+// "." / ".." segments would retarget the deletion elsewhere in the bucket.
+func (c *Client) deleteSnapshotKey(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.etcdS3.Timeout.Duration)
 	defer cancel()
 
-	key = path.Join(c.etcdS3.Folder, key)
 	_, err := c.mc.StatObject(ctx, c.etcdS3.Bucket, key, minio.StatObjectOptions{})
 	if err == nil {
 		if err := c.mc.RemoveObject(ctx, c.etcdS3.Bucket, key, minio.RemoveObjectOptions{}); err != nil {
@@ -442,7 +492,10 @@ func (c *Client) DeleteSnapshot(ctx context.Context, key string) error {
 	// snapshot existed, just to ensure that things are cleaned up in the case of
 	// ephemeral errors. Metadata delete errors are only exposed if the object
 	// exists and fails to delete.
-	metadataKey := path.Join(path.Dir(key), snapshot.MetadataDir, path.Base(key))
+	// The metadata key is derived from the exact key without path normalization
+	// so cleanup targets the same location.
+	base := path.Base(key)
+	metadataKey := strings.TrimSuffix(key, base) + snapshot.MetadataDir + "/" + base
 	_, merr := c.mc.StatObject(ctx, c.etcdS3.Bucket, metadataKey, minio.StatObjectOptions{})
 	if merr == nil {
 		if err := c.mc.RemoveObject(ctx, c.etcdS3.Bucket, metadataKey, minio.RemoveObjectOptions{}); err != nil {
