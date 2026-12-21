@@ -16,6 +16,14 @@ Shipped here:
 - **Store** (`src/state.zig`) — sandbox records with sequential ids
   (`sb-000001`, ...), mutex-guarded, JSON round-trip tested. Pure logic:
   no file/socket I/O, so it builds and tests on any host.
+- **Standalone Worker runtime** (`src/runtime.zig`) — the gVisor driver
+  for standalone mode: a pure-Zig subprocess supervisor over the `runsc`
+  binary (no containerd, no Kubernetes). Actor lifecycle routes call it:
+  schedule = OCI bundle + `runsc create`/`start`, sleep = `runsc
+  checkpoint`, wake = `runsc restore -detach`, delete = `runsc
+  kill`+`delete`, exec = `runsc exec --`. Failures answer 502 with the
+  store untouched; a failed start rolls the scheduling back. Unit tests
+  drive a fake `runsc` script so they run on any POSIX host.
 - **Request framing** (`src/httpio.zig`) — HTTP/1.x parser mirroring
   sandboxd's (kept as a separate copy until a shared Zig lib lands).
 - **Server** (`src/main.zig`) — raw-socket accept loop, one thread per

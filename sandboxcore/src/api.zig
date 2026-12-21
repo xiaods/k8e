@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const runtime = @import("runtime.zig");
 const state = @import("state.zig");
 
 /// Rollback payload for a mutating response: everything main.zig needs to
@@ -78,6 +79,27 @@ pub const Response = struct {
 
 const oom_body = "{\"error\":\"out of memory\"}";
 
+/// A runtime operation failed before the store changed: report it without
+/// mutating anything.
+fn actorRuntimeError(allocator: std.mem.Allocator, err: runtime.Error, op: []const u8) Response {
+    const msg = std.fmt.allocPrint(allocator, "{{\"error\":\"{s} failed\",\"reason\":\"{s}\"}}", .{ op, @errorName(err) }) catch return oom();
+    return json("502 Bad Gateway", msg);
+}
+
+/// A runtime operation failed after the Actor was scheduled: roll the
+/// scheduling back (no sandbox runs, no record remains) and report the
+/// failure. A rollback that itself fails keeps the Actor and persists
+/// rather than diverging (rollback = .none, the store's convention).
+fn actorRuntimeFailed(allocator: std.mem.Allocator, store: *state.Store, id: []const u8, err: runtime.Error, op: []const u8) Response {
+    var resp = actorRuntimeError(allocator, err, op);
+    // Undo the scheduling: no sandbox runs and no record remains. The
+    // store changed, so the response is mutated with rollback = .none —
+    // the store's convention for a change that must persist as-is.
+    _ = store.deleteActor(id) catch {};
+    resp.mutated = true;
+    return resp;
+}
+
 fn oom() Response {
     return .{ .status = "500 Internal Server Error", .body = oom_body, .owned = false };
 }
@@ -103,6 +125,7 @@ const CreateRequest = struct {
 pub fn route(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     method: []const u8,
     path: []const u8,
     body: []const u8,
@@ -209,7 +232,7 @@ pub fn route(
     }
 
     if (std.mem.eql(u8, path, "/v1/actors")) {
-        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, body, now_secs);
+        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, rt, body, now_secs);
         if (std.mem.eql(u8, method, "GET")) {
             const list = store.listActorsJSON(allocator) catch return oom();
             return json("200 OK", list);
@@ -221,10 +244,10 @@ pub fn route(
         const sub = path["/v1/actors/".len..];
         if (sub.len == 0) return notFound(allocator);
         if (std.mem.endsWith(u8, sub, "/sleep") and std.mem.eql(u8, method, "POST")) {
-            return sleepActor(allocator, store, sub[0 .. sub.len - "/sleep".len], now_secs);
+            return sleepActor(allocator, store, rt, sub[0 .. sub.len - "/sleep".len], now_secs);
         }
         if (std.mem.endsWith(u8, sub, "/wake") and std.mem.eql(u8, method, "POST")) {
-            return wakeActor(allocator, store, sub[0 .. sub.len - "/wake".len], now_secs);
+            return wakeActor(allocator, store, rt, sub[0 .. sub.len - "/wake".len], now_secs);
         }
         if (std.mem.indexOfScalar(u8, sub, '/') != null) return notFound(allocator);
         if (std.mem.eql(u8, method, "GET")) {
@@ -232,6 +255,9 @@ pub fn route(
             return notFound(allocator);
         }
         if (std.mem.eql(u8, method, "DELETE")) {
+            // Standalone mode: stop the gVisor sandbox (tolerant of an
+            // already-gone container) before removing the Actor record.
+            if (rt) |r| r.stop(sub) catch |err| return actorRuntimeError(allocator, err, "stop");
             // Render the response body BEFORE the delete (same ordering
             // rule as the other mutating routes).
             const msg = std.fmt.allocPrint(allocator, "{{\"deleted\":true,\"id\":\"{s}\"}}", .{sub}) catch return oom();
@@ -356,11 +382,15 @@ fn createWorker(
 const ActorRequest = struct {
     name: []const u8 = "",
     tenantId: []const u8 = "",
+    /// Optional sandbox image rootfs (standalone mode); defaults to the
+    /// shipped sandbox image.
+    image: []const u8 = "",
 };
 
 fn createActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     body: []const u8,
     now_secs: i64,
 ) Response {
@@ -390,6 +420,14 @@ fn createActor(
         allocator.free(scheduled.id);
         allocator.free(scheduled.worker_id);
     }
+    // With a runtime attached (standalone mode), start the gVisor
+    // sandbox for the new Actor. A failed start rolls the scheduling
+    // back: the Actor never exists with a sandbox that is not running.
+    if (rt) |r| {
+        const rootfs = if (req.image.len > 0) req.image else config.default_rootfs;
+        r.createBundle(scheduled.id, rootfs) catch |err| return actorRuntimeFailed(allocator, store, scheduled.id, err, "create bundle");
+        r.start(scheduled.id) catch |err| return actorRuntimeFailed(allocator, store, scheduled.id, err, "start");
+    }
     const record = (store.getActorJSON(allocator, scheduled.id) catch null) orelse {
         var resp = oom();
         // Cleanup can fail if the store is exhausted before we could undo
@@ -408,10 +446,15 @@ fn createActor(
 fn sleepActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     id: []const u8,
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
+    // Checkpoint stops the sandbox; only then does the Actor claim its
+    // sleeping state. A failed checkpoint leaves the Actor running —
+    // the correct user-visible outcome.
+    if (rt) |r| r.checkpoint(id) catch |err| return actorRuntimeError(allocator, err, "checkpoint");
     switch (store.sleepActor(id, now_secs) catch return oom()) {
         .missing => return notFound(allocator),
         .wrong_state => return errorResponse(allocator, "409 Conflict", "actor is not running"),
@@ -434,10 +477,15 @@ fn sleepActor(
 fn wakeActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
+    rt: ?*runtime.Runtime,
     id: []const u8,
     now_secs: i64,
 ) Response {
     if (id.len == 0) return notFound(allocator);
+    // Restore resumes the sandbox from its checkpoint; only then does
+    // the Actor claim running again. A failed restore leaves it
+    // sleeping with its checkpoint intact.
+    if (rt) |r| r.restore(id) catch |err| return actorRuntimeError(allocator, err, "restore");
     const outcome = store.wakeActor(id, now_secs) catch |err| switch (err) {
         error.NoCapacity => return errorResponse(allocator, "503 Service Unavailable", "no worker capacity available"),
         else => return oom(),

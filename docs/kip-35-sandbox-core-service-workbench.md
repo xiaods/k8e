@@ -298,6 +298,27 @@ apiserver/etcd/kubelet.
   containerd/runsc Workers is the Worker implementation's job
   (Spike-A-follow-up); the prototype proves scheduling, capacity
   accounting, persistence, and the API surface.
+- Standalone Worker (runsc driver) — **delivered 2026-12-21**
+  (`sandboxcore/src/runtime.zig`, wired into the Actor routes): the
+  Worker seam Spike A/C defined, as a pure-Zig subprocess supervisor
+  over the `runsc` binary — no containerd, no Kubernetes. The Actor
+  lifecycle now performs the real operations: schedule creates the OCI
+  bundle + `runsc create/start`; sleep runs `runsc checkpoint
+  -image-path=<ckpt>` (Spike C's suspend); wake runs `runsc restore
+  -detach` from that image into the Actor's own id; delete kills and
+  deletes the container; exec is `runsc exec --`. Host prerequisites
+  stay Spike A's (downloaded, arch-matched runsc; cgroup v2 without
+  internal processes; iproute2/iptables). Every invocation is
+  recorded for diagnostics; failures map to 502 with the store left
+  un-modified, and a failed start rolls the scheduling back. 7 unit
+  tests drive a fake `runsc` shell script, so they run anywhere
+  (59/59 sandboxcore tests pass on both Zig 0.16.0 and 0.17.1). The
+  containerd-shim path Spike A found flaky is not used: the Worker
+  talks runsc directly. What remains: real-host validation of the
+  whole lifecycle (the unit tests prove the command surface, not
+  gVisor itself — OrbStack is unavailable in this environment), the
+  sandbox image staging the bundle rootfs consumes, and Worker
+  capacity reconciliation against `runsc list`.
 - Control-plane stress framework — **delivered 2026-12-19**
   (`zig build stress`, `sandboxcore/src/stress.zig`): concurrent mixed
   lifecycle + growth-ramp harness with per-op latency and snapshot-cost

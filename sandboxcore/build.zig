@@ -44,6 +44,11 @@ pub fn build(b: *std.Build) void {
     const httpio_tests = b.addTest(.{ .root_module = httpio_mod });
     test_step.dependOn(&b.addRunArtifact(httpio_tests).step);
 
+    // Standalone Worker runtime (runsc driver, KIP-35 Phase 1)
+    const runtime_mod = b.createModule(.{ .root_source_file = b.path("src/runtime_test.zig"), .target = native });
+    const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
+    test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
+
     // Control-plane stress benchmark (roadmap pillar 3, Phase 0): run with
     // `zig build stress`. ReleaseFast — the numbers are the JSON-state
     // baseline the dedicated control plane is measured against.
