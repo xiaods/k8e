@@ -303,17 +303,29 @@ apiserver/etcd/kubelet.
   Worker seam Spike A/C defined, as a pure-Zig subprocess supervisor
   over the `runsc` binary — no containerd, no Kubernetes. The Actor
   lifecycle now performs the real operations: schedule creates the OCI
-  bundle + `runsc create/start`; sleep runs `runsc checkpoint
-  -image-path=<ckpt>` (Spike C's suspend); wake runs `runsc restore
-  -detach` from that image into the Actor's own id; delete kills and
-  deletes the container; exec is `runsc exec --`. Host prerequisites
-  stay Spike A's (downloaded, arch-matched runsc; cgroup v2 without
-  internal processes; iproute2/iptables). Every invocation is
-  recorded for diagnostics; failures map to 502 with the store left
-  un-modified, and a failed start rolls the scheduling back. 7 unit
+  bundle + `runsc create/start` (a failed `start` deletes the created
+  container); sleep runs `runsc checkpoint -image-path=<ckpt>` (Spike
+  C's suspend); wake runs `runsc restore -detach` from that image into
+  the Actor's own id; delete kills and deletes the container, then
+  `runsc list` must confirm it is gone before the record may be
+  removed (a still-present container keeps the Actor tracked) and the
+  Actor-owned bundle/checkpoint files are dropped. `exec` (`runsc exec
+  <id> <argv...>`) is a driver helper, not a delivered Actor route:
+  Actor `/exec` requests return 404 — it is the primitive the
+  reconciliation/heartbeat work builds on. Host prerequisites stay
+  Spike A's (downloaded, arch-matched runsc; cgroup v2 without
+  internal processes; iproute2/iptables). Every invocation is recorded
+  for diagnostics, with its actual outcome (exit code, timeout, or
+  spawn failure); failures map to 502 with the store left un-modified,
+  and a failed start rolls the scheduling back. Each Actor lifecycle
+  route (create/sleep/wake/delete) holds a per-Actor lock across
+  validation, the runsc effect, and the store commit, so concurrent
+  requests for one actor cannot interleave; sleep/wake pre-reserve
+  Worker capacity and prepare the store transition before invoking
+  runsc, then commit allocation-free once the sandbox obeyed. 12 unit
   tests drive a fake `runsc` shell script, so they run anywhere
-  (59/59 sandboxcore tests pass on both Zig 0.16.0 and 0.17.1). The
-  containerd-shim path Spike A found flaky is not used: the Worker
+  (66/66 sandboxcore tests pass on Zig 0.17.1, the version CI pins).
+  The containerd-shim path Spike A found flaky is not used: the Worker
   talks runsc directly. What remains: real-host validation of the
   whole lifecycle (the unit tests prove the command surface, not
   gVisor itself — OrbStack is unavailable in this environment), the

@@ -21,9 +21,14 @@ Shipped here:
   binary (no containerd, no Kubernetes). Actor lifecycle routes call it:
   schedule = OCI bundle + `runsc create`/`start`, sleep = `runsc
   checkpoint`, wake = `runsc restore -detach`, delete = `runsc
-  kill`+`delete`, exec = `runsc exec --`. Failures answer 502 with the
-  store untouched; a failed start rolls the scheduling back. Unit tests
-  drive a fake `runsc` script so they run on any POSIX host.
+  kill`+`delete` (confirmed by `runsc list`, then the Actor-owned files
+  are removed). `exec` (`runsc exec <id> <argv...>`) is a driver helper,
+  not a delivered Actor route: Actor `/exec` requests return 404 — it is
+  the primitive the reconciliation/heartbeat work builds on. Every
+  invocation is recorded (outcome included: exit code, timeout, or spawn
+  failure). Failures answer 502 with the store untouched; a failed start
+  rolls the scheduling back. Unit tests drive a fake `runsc` script so
+  they run on any POSIX host.
 - **Request framing** (`src/httpio.zig`) — HTTP/1.x parser mirroring
   sandboxd's (kept as a separate copy until a shared Zig lib lands).
 - **Server** (`src/main.zig`) — raw-socket accept loop, one thread per

@@ -263,23 +263,17 @@ pub const Store = struct {
     // whose record is already gone. Striped (not per-id map) so the table
     // is bounded and never needs cleanup; two ids colliding on a stripe
     // simply take turns.
-    gates: [gate_count]StoreLock,
+    gates: [gate_count]StoreLock = @splat(.{}),
 
     pub fn init(allocator: std.mem.Allocator) Store {
-        var store: Store = .{
+        return .{
             .allocator = allocator,
             .sandboxes = std.array_list.Managed(Sandbox).init(allocator),
             .workers = std.array_list.Managed(Worker).init(allocator),
             .actors = std.array_list.Managed(Actor).init(allocator),
-            .gates = undefined,
+            // gates default to @splat(.{}) (each stripe StoreLock's own
+            // .unlocked default).
         };
-        // Each stripe takes StoreLock's own (.unlocked) default; a
-        // comptime array repeat spells `**` differently between the two
-        // Zig versions this builds with (0.17.1's tokenizer rejects the
-        // spaced form, 0.16 reformats to it), so the loop is the
-        // portable initializer.
-        for (&store.gates) |*gate| gate.* = .{};
-        return store;
     }
 
     pub fn deinit(self: *Store) void {
@@ -736,8 +730,12 @@ pub const Store = struct {
     /// rollbackWake undoes a failed restore: the Actor returns to
     /// sleeping on its original Worker with its checkpoint_ref intact
     /// (it was never cleared), releasing the reserved slot. Like commit,
-    /// allocation-free. A missing Actor (deleted mid-flight, impossible
-    /// under the lifecycle gate) frees the reservation instead.
+    /// allocation-free. The transition advances `mutations` like every
+    /// other record change so the persist path picks the rolled-back
+    /// state up; a crash before the next mutation would otherwise leave
+    /// the transient waking status on disk. A missing Actor (deleted
+    /// mid-flight, impossible under the lifecycle gate) frees the
+    /// reservation instead.
     pub fn rollbackWake(self: *Store, id: []const u8, res: *WakeReservation) void {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -753,6 +751,7 @@ pub const Store = struct {
             res.final_checkpoint = "";
             res.original_status = "";
             res.original_worker_id = "";
+            self.mutations += 1;
             return;
         }
         res.deinit(self.allocator);

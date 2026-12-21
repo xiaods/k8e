@@ -405,6 +405,41 @@ test "wake with no capacity returns NoCapacity" {
     try testing.expectError(error.NoCapacity, store.wakeActor(a.id, 4));
 }
 
+test "rollbackWake restores sleeping and advances the mutation count" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+
+    const w = try store.createWorker(1, 1);
+    defer testing.allocator.free(w);
+    const a = try store.scheduleActor("t", "a", 1);
+    defer {
+        testing.allocator.free(a.id);
+        testing.allocator.free(a.worker_id);
+    }
+    try testing.expectEqual(.transitioned, try store.sleepActor(a.id, 2));
+
+    // A failed restore (the API rolls back after runsc restore fails):
+    // the reservation is opened, then rolled back.
+    const before = store.mutations;
+    var res = switch (try store.beginWake(a.id, 3)) {
+        .missing => return error.UnexpectedMissing,
+        .wrong_state => return error.UnexpectedWrongState,
+        .reserved => |r| r,
+    };
+    store.rollbackWake(a.id, &res);
+    // beginWake and rollback are both record changes: the persist path
+    // keys off the count, so the rolled-back (sleeping) state is the one
+    // the next snapshot reflects.
+    try testing.expectEqual(@as(u64, before + 2), store.mutations);
+
+    const record = (try store.getActorJSON(testing.allocator, a.id)).?;
+    defer testing.allocator.free(record);
+    try testing.expect(std.mem.indexOf(u8, record, "\"status\":\"sleeping\"") != null);
+    // The original Worker and checkpoint survive the failed wake.
+    try testing.expect(std.mem.indexOf(u8, record, "\"workerId\":\"wk-000001\"") != null);
+    try testing.expect(std.mem.indexOf(u8, record, "\"checkpointRef\":\"/var/lib/k8e-sandbox/checkpoints/ac-000001.state\"") != null);
+}
+
 test "deleteWorker rejects assigned Workers and removes free ones" {
     var store = state.Store.init(testing.allocator);
     defer store.deinit();

@@ -15,9 +15,10 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = .ReleaseSafe,
-            // runtime.zig drives the sandbox through libc (std.c) because
-            // the std fs surface is not stable across the Zig versions this
-            // builds with; the exe reaches it via api.zig.
+            // runtime.zig drives the sandbox through libc (std.c): the
+            // repo's Zig 0.17.1 std reworked std.fs (no cwd/portable
+            // recursive delete), so libc is the stable surface; the exe
+            // reaches it via api.zig.
             .link_libc = true,
         });
         const exe = b.addExecutable(.{

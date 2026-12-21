@@ -86,14 +86,21 @@ fn actorRuntimeError(allocator: std.mem.Allocator, err: runtime.Error, op: []con
     return json("502 Bad Gateway", msg);
 }
 
+/// Whether a failed Actor lifecycle operation may have left a container
+/// behind: a bundle failure happens before any runsc invocation (nothing
+/// was created), while a start failure may have a created container in
+/// runsc (start's own compensating delete is best effort, unverified).
+const ContainerEffect = enum { nothing_created, maybe_created };
+
 /// A runtime operation failed after the Actor was scheduled: roll the
 /// scheduling back (no sandbox runs, no record remains, no files stay)
-/// and report the failure. The rollback is conditional: only a sandbox
-/// that is confirmed gone (or never created) licenses removing the
-/// record — when the container cannot be confirmed gone the Actor is
-/// KEPT and persisted (rollback = .none, the store's convention) so the
-/// live sandbox stays tracked for recovery. A rollback that itself
-/// fails keeps the Actor and persists rather than diverging.
+/// and report the failure. The rollback is conditional on what the
+/// operation could have created: only a sandbox that is confirmed gone
+/// (or never created) licenses removing the record — when the container
+/// cannot be confirmed gone the Actor is KEPT and persisted (rollback =
+/// .none, the store's convention) so the live sandbox stays tracked for
+/// recovery. A rollback that itself fails keeps the Actor and persists
+/// rather than diverging.
 fn actorRuntimeFailed(
     allocator: std.mem.Allocator,
     store: *state.Store,
@@ -101,27 +108,45 @@ fn actorRuntimeFailed(
     id: []const u8,
     err: runtime.Error,
     op: []const u8,
+    effect: ContainerEffect,
 ) Response {
     var resp = actorRuntimeError(allocator, err, op);
-    if (rt) |r| {
-        const outcome = r.stop(id) catch {
-            // stop could not verify the container: keep the Actor so the
-            // (unknown-state) sandbox stays tracked.
+    switch (effect) {
+        // Nothing was created: no runsc inventory is needed — and none
+        // may be required, or a broken runsc would wedge the rollback of
+        // a bundle that never ran. The partially-written bundle files
+        // (if any) and the record are dropped directly.
+        .nothing_created => {
+            if (rt) |r| r.removeSandboxFiles(id);
+            _ = store.deleteActor(id) catch {};
             resp.mutated = true;
             return resp;
-        };
-        switch (outcome) {
-            .present => {
-                // The container survived: the record must survive with it.
-                resp.mutated = true;
-                return resp;
-            },
-            .gone => r.removeSandboxFiles(id),
-        }
+        },
+        // A container may exist: only a stop confirmed .gone (runsc list
+        // shows nothing) licenses removing the record; the container
+        // that survives keeps the Actor tracking it.
+        .maybe_created => {
+            if (rt) |r| {
+                const outcome = r.stop(id) catch {
+                    // stop could not verify the container: keep the Actor so the
+                    // (unknown-state) sandbox stays tracked.
+                    resp.mutated = true;
+                    return resp;
+                };
+                switch (outcome) {
+                    .present => {
+                        // The container survived: the record must survive with it.
+                        resp.mutated = true;
+                        return resp;
+                    },
+                    .gone => r.removeSandboxFiles(id),
+                }
+            }
+            _ = store.deleteActor(id) catch {};
+            resp.mutated = true;
+            return resp;
+        },
     }
-    _ = store.deleteActor(id) catch {};
-    resp.mutated = true;
-    return resp;
 }
 
 fn oom() Response {
@@ -485,8 +510,10 @@ fn createActor(
     // back: the Actor never exists with a sandbox that is not running.
     if (rt) |r| {
         const rootfs = if (req.image.len > 0) req.image else config.default_rootfs;
-        r.createBundle(scheduled.id, rootfs) catch |err| return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "create bundle");
-        r.start(scheduled.id) catch |err| return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "start");
+        r.createBundle(scheduled.id, rootfs) catch |err|
+            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "create bundle", .nothing_created);
+        r.start(scheduled.id) catch |err|
+            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "start", .maybe_created);
     }
     const record = (store.getActorJSON(allocator, scheduled.id) catch null) orelse {
         var resp = oom();
@@ -587,11 +614,16 @@ fn wakeActor(
     defer res.deinit(store.allocator);
     // Restore resumes the sandbox from its checkpoint; failure rolls the
     // reservation back so the Actor stays sleeping on its original Worker
-    // with its checkpoint intact (the slot is released with it).
+    // with its checkpoint intact (the slot is released with it). The
+    // rollback is a store mutation: the response carries mutated so the
+    // rolled-back sleeping state persists — otherwise a crash before the
+    // next mutation would leave the transient waking status on disk.
     if (rt) |r| {
         r.restore(id) catch |err| {
             store.rollbackWake(id, &res);
-            return actorRuntimeError(allocator, err, "restore");
+            var resp = actorRuntimeError(allocator, err, "restore");
+            resp.mutated = true;
+            return resp;
         };
     }
     if (!store.commitWake(id, &res)) return notFound(allocator);

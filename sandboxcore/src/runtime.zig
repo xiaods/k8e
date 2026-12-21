@@ -68,10 +68,11 @@ pub const Call = struct {
     };
 };
 
-/// Blocking lock over std.atomic.Mutex, spin + yield: neither Zig version
-/// this builds with exposes a portable blocking Mutex (same shape as
-/// state.StoreLock). Held only around the short append to `calls`, never
-/// while a subprocess runs.
+/// Blocking lock over std.atomic.Mutex, spin + yield: the repo's Zig
+/// 0.17.1 std exposes no portable blocking Mutex for this use (std.Io
+/// needs an Io instance; the spin+yield shape mirrors state.StoreLock).
+/// Held only around the short append to `calls`, never while a
+/// subprocess runs.
 const Lock = struct {
     state: std.atomic.Mutex = .unlocked,
 
@@ -474,8 +475,8 @@ pub const Runtime = struct {
 };
 
 /// Copies `source` into `buf` with a NUL terminator, returning the
-/// C-string pointer. `std.fmt.bufPrintZ` is gone in newer std, so the
-/// runtime builds its own (both Zig versions the repo builds with).
+/// C-string pointer. `std.fmt.bufPrintZ` is gone in the repo's Zig
+/// 0.17.1 std, so the runtime builds its own.
 pub fn cstr(buf: anytype, source: []const u8) ?[*:0]const u8 {
     if (source.len + 1 > buf.len) return null;
     @memcpy(buf[0..source.len], source);
@@ -514,16 +515,16 @@ fn mkdirComponent(dir_c: [*:0]const u8) !void {
     _ = std.c.close(@intCast(fd));
 }
 
-// Recursive directory removal with libc opendir/readdir: std.fs is not
-// stable across the two Zig versions this builds with. Symlinks are
-// unlinked as links, never followed (a bundle's rootfs link to the
-// staged image is removed, not descended).
+// Recursive directory removal with libc opendir/readdir: std.fs is
+// reworked in the repo's Zig 0.17.1 (no portable recursive-delete path
+// remains). Symlinks are unlinked as links, never followed (a bundle's
+// rootfs link to the staged image is removed, not descended).
 fn removeTree(path: []const u8) void {
     _removeTree(path, 0);
     var buf: [512]u8 = undefined;
     const path_c = cstr(&buf, path) orelse return;
     if (std.c.access(path_c, 0) == 0) {
-        std.log.err("sandbox file cleanup incomplete under {s}; files remain for reconciliation", .{path});
+        std.log.warn("sandbox file cleanup incomplete under {s}; files remain for reconciliation", .{path});
     }
 }
 
@@ -532,11 +533,28 @@ fn _removeTree(path: []const u8, depth: u8) void {
     var buf: [512]u8 = undefined;
     const path_c = cstr(&buf, path) orelse return;
 
-    // Files and empty directories go directly.
+    // Files and symlinks go directly: unlink never follows a symlink —
+    // the link itself is removed, the staged image it points to is
+    // never touched.
     if (std.c.unlink(path_c) == 0) return;
-    if (std.c.rmdir(path_c) == 0) return;
 
-    // A non-empty directory: enumerate and recurse. An unreadable
+    // The unlink failed. The only thing safe to recurse into is a real
+    // directory: opendir FOLLOWS symlinks, so a rootfs link whose unlink
+    // failed must never reach it — O_NOFOLLOW|O_DIRECTORY is the gate
+    // (it refuses the link itself with ELOOP, and non-directories with
+    // ENOTDIR). rmdir likewise refuses both, keeping the walk honest.
+    const fd = std.c.open(path_c, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .NOFOLLOW = true }, @as(c_uint, 0));
+    if (fd < 0) {
+        // Not a real directory (regular file, or a symlink that could
+        // not be unlinked): the entry stays put — the root's existence
+        // check below reports the incomplete cleanup, and the symlink's
+        // target is never traversed.
+        std.log.warn("sandbox file cleanup could not remove {s}; left for reconciliation", .{path});
+        return;
+    }
+    _ = std.c.close(@intCast(fd));
+
+    // A confirmed real directory: enumerate and recurse. An unreadable
     // directory is left in place rather than aborting the walk.
     const dir = std.c.opendir(path_c) orelse return;
     defer _ = std.c.closedir(dir);
