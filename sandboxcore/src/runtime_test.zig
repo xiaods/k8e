@@ -9,164 +9,20 @@
 
 const std = @import("std");
 const runtime = @import("runtime.zig");
+const fixtures = @import("test_fixtures.zig");
 
 const allocator = std.testing.allocator;
-
-/// One fake-runsc fixture: a directory holding an executable `runsc`
-/// script, a `calls.log` the script appends its argv to, and optional
-/// markers: `exit-code` fails every invocation, `fail-on` fails one
-/// subcommand, `containers` provides `runsc list` output.
-const Fake = struct {
-    dir: []u8,
-    script: []u8,
-    log: []u8,
-    exit_marker: []u8,
-    fail_on: []u8,
-    containers: []u8,
-
-    fn create(base: []const u8) !Fake {
-        const dir = try std.fmt.allocPrint(allocator, "{s}/fake", .{base});
-        errdefer allocator.free(dir);
-        try runtime.mkdirp(dir);
-        return shim(dir);
-    }
-
-    fn shim(dir: []u8) !Fake {
-        const script = try std.fmt.allocPrint(allocator, "{s}/runsc", .{dir});
-        errdefer allocator.free(script);
-        const log = try std.fmt.allocPrint(allocator, "{s}/calls.log", .{dir});
-        errdefer allocator.free(log);
-        const exit_marker = try std.fmt.allocPrint(allocator, "{s}/exit-code", .{dir});
-        errdefer allocator.free(exit_marker);
-        const fail_on = try std.fmt.allocPrint(allocator, "{s}/fail-on", .{dir});
-        errdefer allocator.free(fail_on);
-        const containers = try std.fmt.allocPrint(allocator, "{s}/containers", .{dir});
-        errdefer allocator.free(containers);
-
-        // The script resolves its own directory: no environment or fixed
-        // paths, so the fixture works from any cwd.
-        const body =
-            \\#!/bin/sh
-            \\D=`dirname "$0"`
-            \\printf '%s\n' "$*" >> "$D/calls.log"
-            \\if [ -f "$D/fail-on" ] && [ "$1" = "`cat "$D/fail-on"`" ]; then exit 1; fi
-            \\if [ -f "$D/exit-code" ]; then exit `cat "$D/exit-code"`; fi
-            \\if [ "$1" = "list" ]; then if [ -f "$D/containers" ]; then cat "$D/containers"; fi; exit 0; fi
-            \\if [ "$1" = "exec" ]; then printf 'fake-stdout\n'; fi
-            \\exit 0
-            \\
-        ;
-        try writeFile(script, body);
-        try chmod(script, @as(u16, 0o755));
-
-        return .{ .dir = dir, .script = script, .log = log, .exit_marker = exit_marker, .fail_on = fail_on, .containers = containers };
-    }
-
-    fn deinit(self: *Fake) void {
-        allocator.free(self.dir);
-        allocator.free(self.script);
-        allocator.free(self.log);
-        allocator.free(self.exit_marker);
-        allocator.free(self.fail_on);
-        allocator.free(self.containers);
-    }
-
-    /// Every recorded argv line, one per invocation.
-    fn calls(self: Fake) ![][]u8 {
-        const bytes = try readFile(self.log, 64 * 1024);
-        defer allocator.free(bytes);
-        var out = try std.ArrayList([]u8).initCapacity(allocator, 0);
-        defer out.deinit(allocator);
-        var it = std.mem.splitScalar(u8, bytes, '\n');
-        while (it.next()) |line| {
-            if (line.len == 0) continue;
-            try out.append(allocator, try allocator.dupe(u8, line));
-        }
-        return try out.toOwnedSlice(allocator);
-    }
-
-    fn setExitCode(self: Fake, code: u8) !void {
-        const text = try std.fmt.allocPrint(allocator, "{d}", .{code});
-        defer allocator.free(text);
-        try writeFile(self.exit_marker, text);
-    }
-
-    fn clearExitCode(self: Fake) void {
-        var buf: [512]u8 = undefined;
-        const c = runtime.cstr(&buf, self.exit_marker) orelse return;
-        _ = std.c.unlink(c);
-    }
-
-    /// Makes invocations of one runsc subcommand (e.g. "start") exit 1
-    /// while the others succeed — for the compensating-cleanup path.
-    fn failOn(self: Fake, arg: []const u8) !void {
-        try writeFile(self.fail_on, arg);
-    }
-
-    /// Provides `runsc list` output: one "id status" line per container.
-    fn setContainers(self: Fake, text: []const u8) !void {
-        try writeFile(self.containers, text);
-    }
-};
-
-fn writeFile(path: []const u8, content: []const u8) !void {
-    var buf: [512]u8 = undefined;
-    const c = runtime.cstr(&buf, path) orelse return error.BundleWriteFailed;
-    const fd = std.c.open(c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-    if (fd < 0) return error.BundleWriteFailed;
-    defer _ = std.c.close(@intCast(fd));
-    var written: usize = 0;
-    while (written < content.len) {
-        const n = std.c.write(@intCast(fd), content.ptr + written, content.len - written);
-        if (n < 0) return error.BundleWriteFailed;
-        written += @intCast(n);
-    }
-}
-
-fn readFile(path: []const u8, max: usize) ![]u8 {
-    var buf: [512]u8 = undefined;
-    const c = runtime.cstr(&buf, path) orelse return error.BundleWriteFailed;
-    const fd = std.c.open(c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    if (fd < 0) return error.BundleWriteFailed;
-    defer _ = std.c.close(@intCast(fd));
-    var out = try std.ArrayList(u8).initCapacity(allocator, 0);
-    defer out.deinit(allocator);
-    var chunk: [4096]u8 = undefined;
-    while (out.items.len < max) {
-        const n = std.c.read(@intCast(fd), &chunk, chunk.len);
-        if (n == 0) break;
-        if (n < 0) return error.BundleWriteFailed;
-        try out.appendSlice(allocator, chunk[0..@intCast(n)]);
-    }
-    return try out.toOwnedSlice(allocator);
-}
-
-fn chmod(path: []const u8, mode: u16) !void {
-    var buf: [512]u8 = undefined;
-    const c = runtime.cstr(&buf, path) orelse return error.BundleWriteFailed;
-    if (std.c.chmod(c, mode) != 0) return error.BundleWriteFailed;
-}
-
-fn ioForTests() !std.Io.Threaded {
-    return std.Io.Threaded.init(allocator, .{});
-}
-
-/// /tmp/k8e-rt-test-<pid>: one base per test process; tests use their
-/// own subdirectories inside it.
-fn testBase(sub: []const u8) ![]u8 {
-    const base = try std.fmt.allocPrint(allocator, "/tmp/k8e-rt-test-{d}", .{std.c.getpid()});
-    defer allocator.free(base);
-    try runtime.mkdirp(base);
-    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, sub });
-}
+const Fake = fixtures.Fake;
+const ioForTests = fixtures.ioForTests;
+const testBase = fixtures.testBase;
 
 test "start invokes runsc create and start in the bundle directory" {
-    const base = try testBase("start");
+    const base = try testBase(allocator, "start");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -187,19 +43,19 @@ test "start invokes runsc create and start in the bundle directory" {
     // The bundle skeleton exists with the config the create needed.
     const config_path = try std.fmt.allocPrint(allocator, "{s}/ac-000001/bundle/config.json", .{sb_root});
     defer allocator.free(config_path);
-    const config = try readFile(config_path, 8192);
+    const config = try fixtures.readFile(allocator, config_path, 8192);
     defer allocator.free(config);
     try std.testing.expect(std.mem.indexOf(u8, config, "ociVersion") != null);
     try std.testing.expect(std.mem.indexOf(u8, config, "/usr/local/bin/sandboxd") != null);
 }
 
 test "checkpoint passes the image path" {
-    const base = try testBase("checkpoint");
+    const base = try testBase(allocator, "checkpoint");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -219,12 +75,12 @@ test "checkpoint passes the image path" {
 }
 
 test "restore reuses the Actor id after a checkpoint" {
-    const base = try testBase("restore");
+    const base = try testBase(allocator, "restore");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -249,12 +105,12 @@ test "restore reuses the Actor id after a checkpoint" {
 }
 
 test "exec captures stdout and exit code" {
-    const base = try testBase("exec");
+    const base = try testBase(allocator, "exec");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -279,13 +135,13 @@ test "exec captures stdout and exit code" {
 }
 
 test "nonzero runsc exit surfaces as RunscFailed" {
-    const base = try testBase("failure");
+    const base = try testBase(allocator, "failure");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
     try fake.setExitCode(3);
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -310,12 +166,12 @@ test "nonzero runsc exit surfaces as RunscFailed" {
 }
 
 test "start failure deletes the created container" {
-    const base = try testBase("start-compensate");
+    const base = try testBase(allocator, "start-compensate");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -341,12 +197,12 @@ test "start failure deletes the created container" {
 }
 
 test "stop answers gone when runsc list confirms and drops sandbox files" {
-    const base = try testBase("stop-gone");
+    const base = try testBase(allocator, "stop-gone");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -375,12 +231,12 @@ test "stop answers gone when runsc list confirms and drops sandbox files" {
 }
 
 test "stop answers present when the container still lists" {
-    const base = try testBase("stop-present");
+    const base = try testBase(allocator, "stop-present");
     defer allocator.free(base);
-    var fake = try Fake.create(base);
+    var fake = try Fake.create(allocator, base);
     defer fake.deinit();
 
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -390,10 +246,12 @@ test "stop answers present when the container still lists" {
     try rt.createBundle("ac-000013", "/opt/k8e-sandbox/images/default");
     const dir = try rt.sandboxDir("ac-000013");
     defer allocator.free(dir);
-    try fake.setContainers("ac-000013 RUNNING\n");
-    // The container still shows in runsc list: the record-keeping caller
-    // must keep the Actor, so stop answers .present and leaves the
-    // Actor-owned files in place.
+    try fake.setContainers("ac-000013 4321 RUNNING\n");
+    // kill fails (the sandbox refuses to die — the case that motivated
+    // fail-closed deletion): the container still shows in runsc list, so
+    // the record-keeping caller must keep the Actor. stop answers
+    // .present and leaves the Actor-owned files in place.
+    try fake.failOn("kill");
     try std.testing.expectEqual(runtime.Runtime.StopOutcome.present, try rt.stop("ac-000013"));
 
     var buf: [512]u8 = undefined;
@@ -401,10 +259,33 @@ test "stop answers present when the container still lists" {
     try std.testing.expect(std.c.access(dir_c, 0) == 0);
 }
 
-test "spawn failure is recorded with its own kind, not an exit code" {
-    const base = try testBase("spawn-failed");
+test "listSandboxes skips the runsc list header row" {
+    const base = try testBase(allocator, "list-header");
     defer allocator.free(base);
-    var threaded = try ioForTests();
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Real runsc list output opens with an "ID PID STATUS" header;
+    // only the container row may come back.
+    try fake.setContainers("ID PID STATUS\nac-000015 4321 running\n");
+    const containers = try rt.listSandboxes();
+    defer rt.freeContainers(containers);
+    try std.testing.expectEqual(@as(usize, 1), containers.len);
+    try std.testing.expectEqualStrings("ac-000015", containers[0].id);
+    try std.testing.expectEqualStrings("running", containers[0].state);
+}
+
+test "spawn failure is recorded with its own kind, not an exit code" {
+    const base = try testBase(allocator, "spawn-failed");
+    defer allocator.free(base);
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
@@ -421,14 +302,14 @@ test "spawn failure is recorded with its own kind, not an exit code" {
 }
 
 test "mkdirp fails when a path component is a regular file" {
-    const base = try testBase("mkdirp-fail");
+    const base = try testBase(allocator, "mkdirp-fail");
     defer allocator.free(base);
     try runtime.mkdirp(base);
     // A regular file on the path: mkdirp must fail at that component
     // rather than returning success and breaking inside createBundle.
     const file = try std.fmt.allocPrint(allocator, "{s}/regular-file", .{base});
     defer allocator.free(file);
-    try writeFile(file, "x");
+    try fixtures.writeFile(file, "x");
     const below = try std.fmt.allocPrint(allocator, "{s}/regular-file/sub", .{base});
     defer allocator.free(below);
     try std.testing.expectError(error.BundleWriteFailed, runtime.mkdirp(below));
@@ -443,7 +324,7 @@ test "removeTree leaves an un-unlinkable rootfs symlink in place, never follows 
     // there.
     if (std.c.geteuid() == 0) return;
 
-    const base = try testBase("symlink-nofollow");
+    const base = try testBase(allocator, "symlink-nofollow");
     defer allocator.free(base);
     try runtime.mkdirp(base);
 
@@ -453,13 +334,13 @@ test "removeTree leaves an un-unlinkable rootfs symlink in place, never follows 
     try runtime.mkdirp(image);
     const image_file = try std.fmt.allocPrint(allocator, "{s}/image-file", .{image});
     defer allocator.free(image_file);
-    try writeFile(image_file, "image-content");
+    try fixtures.writeFile(image_file, "image-content");
 
     // <sandbox_root>/<id>: the Actor-owned directory; createBundle puts
     // a rootfs symlink into the image inside it.
     const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
     defer allocator.free(sb_root);
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, "/nonexistent-runsc", 1_000_000_000);
     defer rt.deinit();
@@ -478,7 +359,7 @@ test "removeTree leaves an un-unlinkable rootfs symlink in place, never follows 
     // reported — and the image was never traversed.
     rt.removeSandboxFiles("ac-000015");
     try std.testing.expect(std.c.access(dir_c, 0) == 0);
-    const intact = try readFile(image_file, 64);
+    const intact = try fixtures.readFile(allocator, image_file, 64);
     defer allocator.free(intact);
     try std.testing.expectEqualSlices(u8, "image-content", intact);
 
@@ -488,13 +369,13 @@ test "removeTree leaves an un-unlinkable rootfs symlink in place, never follows 
     _ = std.c.chmod(dir_c, @as(u16, 0o755));
     rt.removeSandboxFiles("ac-000015");
     try std.testing.expect(std.c.access(dir_c, 0) != 0);
-    const intact2 = try readFile(image_file, 64);
+    const intact2 = try fixtures.readFile(allocator, image_file, 64);
     defer allocator.free(intact2);
     try std.testing.expectEqualSlices(u8, "image-content", intact2);
 }
 
 test "explicit override wins for the runsc binary" {
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     var rt = try runtime.Runtime.init(allocator, threaded.io(), "/tmp/k8e-rt-override", "/opt/bin/runsc-custom", 1_000_000_000);
     defer rt.deinit();
@@ -502,7 +383,7 @@ test "explicit override wins for the runsc binary" {
 }
 
 test "sandbox ids must be filesystem- and runsc-safe" {
-    var threaded = try ioForTests();
+    var threaded = try ioForTests(allocator);
     defer threaded.deinit();
     var rt = try runtime.Runtime.init(allocator, threaded.io(), "/tmp/k8e-rt-ids", "runsc", 1_000_000_000);
     defer rt.deinit();

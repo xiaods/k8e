@@ -318,6 +318,49 @@ pub const Store = struct {
     /// The lifecycle-relevant state of one Actor (no allocation): for
     /// pre-flight validation before any runsc invocation, and for the
     /// create path's re-validation under its gate.
+    /// One row of the Actor inventory for reconciliation: the id and the
+    /// status string the store holds. Owned by the caller.
+    pub const ActorStatus = struct { id: []const u8, status: []const u8 };
+
+    /// Snapshots every Actor's (id, status) under one mutex hold, so
+    /// reconciliation sees a consistent inventory instead of reading
+    /// mid-transition. Caller owns each row's strings.
+    pub fn actorStatuses(self: *Store, allocator: std.mem.Allocator) ![]ActorStatus {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const rows = try allocator.alloc(ActorStatus, self.actors.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (rows[0..copied]) |row| {
+                allocator.free(row.id);
+                allocator.free(row.status);
+            }
+            allocator.free(rows);
+        }
+        for (self.actors.items) |rec| {
+            // Duplicate the id first with its own cleanup, then the
+            // status: a failure in the second copy must release the
+            // first, which neither the errdefer above (rows[copied] is
+            // not assigned yet) nor the caller can reach.
+            const id_dup = try allocator.dupe(u8, rec.id);
+            errdefer allocator.free(id_dup);
+            const status_dup = try allocator.dupe(u8, rec.status);
+            errdefer allocator.free(status_dup);
+            rows[copied] = .{ .id = id_dup, .status = status_dup };
+            copied += 1;
+        }
+        return rows;
+    }
+
+    /// Frees an actorStatuses snapshot.
+    pub fn freeActorStatuses(allocator: std.mem.Allocator, rows: []ActorStatus) void {
+        for (rows) |row| {
+            allocator.free(row.id);
+            allocator.free(row.status);
+        }
+        allocator.free(rows);
+    }
+
     pub fn actorState(self: *Store, id: []const u8) ActorState {
         self.mutex.lock();
         defer self.mutex.unlock();

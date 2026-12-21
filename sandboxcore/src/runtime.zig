@@ -369,15 +369,64 @@ pub const Runtime = struct {
     /// happened. A failed list cannot verify anything and answers
     /// RunscFailed — an empty stdout off a broken runsc must never read
     /// as "container gone".
-    fn containerExists(self: *Runtime, id: []const u8) Error!bool {
+    /// One row of `runsc list`: the container id and runsc's own status
+    /// word for it. Owned by the caller.
+    pub const Container = struct { id: []const u8, state: []const u8 };
+
+    /// `runsc list` — the Worker's sandbox inventory, the ground truth
+    /// reconciliation compares the Actor state machine against. Rows are
+    /// `<id> <pid> <status> ...` (Spike C greps field 1 and awk's field
+    /// 3); anything too short to carry both is skipped. A failing list
+    /// is RunscFailed — reconciliation must never read silence as "no
+    /// containers".
+    pub fn listSandboxes(self: *Runtime) Error![]Container {
         const result = try self.invokeCapture(&.{"list"});
         defer result.deinit(self.allocator);
         if (result.exit_code != 0) return error.RunscFailed;
+        var rows = std.ArrayList(Container).initCapacity(self.allocator, 0) catch return error.OutOfMemory;
+        defer rows.deinit(self.allocator);
+        // A failed dupe, append or toOwnedSlice must release the strings
+        // of every row already built: rows.deinit frees only the backing
+        // array, and freeContainers is the success-path release.
+        errdefer for (rows.items) |built| {
+            self.allocator.free(built.id);
+            self.allocator.free(built.state);
+        };
         var it = std.mem.splitScalar(u8, result.stdout, '\n');
         while (it.next()) |line| {
             var fields = std.mem.tokenizeAny(u8, line, " \t");
-            const first = fields.next() orelse continue;
-            if (std.mem.eql(u8, first, id)) return true;
+            const id = fields.next() orelse continue;
+            const pid = fields.next() orelse continue;
+            // Real `runsc list` prints an "ID PID STATUS" header row —
+            // its three tokens would parse as a phantom container, so
+            // skip it by its first two tokens before allocating.
+            if (std.mem.eql(u8, id, "ID") and std.mem.eql(u8, pid, "PID")) continue;
+            const state = fields.next() orelse continue;
+            // The current row's copies stay scoped here until append
+            // transfers ownership to rows.
+            const id_dup = self.allocator.dupe(u8, id) catch return error.OutOfMemory;
+            errdefer self.allocator.free(id_dup);
+            const state_dup = self.allocator.dupe(u8, state) catch return error.OutOfMemory;
+            errdefer self.allocator.free(state_dup);
+            rows.append(self.allocator, .{ .id = id_dup, .state = state_dup }) catch return error.OutOfMemory;
+        }
+        return rows.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+    }
+
+    /// Frees a listSandboxes inventory.
+    pub fn freeContainers(self: *Runtime, rows: []Container) void {
+        for (rows) |row| {
+            self.allocator.free(row.id);
+            self.allocator.free(row.state);
+        }
+        self.allocator.free(rows);
+    }
+
+    fn containerExists(self: *Runtime, id: []const u8) Error!bool {
+        const containers = try self.listSandboxes();
+        defer self.freeContainers(containers);
+        for (containers) |row| {
+            if (std.mem.eql(u8, row.id, id)) return true;
         }
         return false;
     }
