@@ -1517,13 +1517,16 @@ func Test_UnitClientSnapshotRetentionDeletesListedKey(t *testing.T) {
 			// Fresh stateful mock per subtest: pristine fixtures and no
 			// cross-subtest state. Its own endpoint keeps the subtest's client
 			// out of the controller's shared client cache.
-			server := &http.Server{Handler: s3StatefulRouter(t)}
-			listener, err := net.Listen("tcp", ":0")
+			server := &http.Server{
+				Handler:           s3StatefulRouter(t),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatalf("Listen() error = %v", err)
 			}
 			_, port, _ := net.SplitHostPort(listener.Addr().String())
-			listenerAddr := net.JoinHostPort("localhost", port)
+			listenerAddr := net.JoinHostPort("127.0.0.1", port)
 			go server.Serve(listener)
 			t.Cleanup(func() { server.Close() })
 
@@ -1552,7 +1555,7 @@ func Test_UnitClientSnapshotRetentionDeletesListedKey(t *testing.T) {
 			// and metadata) under the folder is what distinguishes the exact
 			// nested key from a flat folder key, and catches a deletion that
 			// only reported success (IsNotExist counts as deleted).
-			remaining := s3RemainingKeys(t, ctx, c, "testfolder")
+			remaining := s3RemainingKeys(ctx, t, c, "testfolder")
 			for _, g := range tt.gone {
 				for _, key := range remaining {
 					if strings.Contains(key, g) {
@@ -1579,9 +1582,9 @@ func Test_UnitClientSnapshotRetentionDeletesListedKey(t *testing.T) {
 
 // s3RemainingKeys lists the raw object keys (snapshots and their metadata)
 // still stored under prefix, for asserting what a bucket operation removed.
-func s3RemainingKeys(t *testing.T, ctx context.Context, c *Client, prefix string) []string {
+func s3RemainingKeys(ctx context.Context, t *testing.T, c *Client, prefix string) []string {
 	t.Helper()
-	keys := []string{}
+	var keys []string
 	for info := range c.mc.ListObjects(ctx, c.etcdS3.Bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if info.Err != nil {
 			t.Fatalf("ListObjects() error = %v", info.Err)
@@ -1751,36 +1754,111 @@ func s3StatefulRouter(t *testing.T) http.Handler {
 	return s3RouterWithState(t, true)
 }
 
+// mockS3Object is an object served by the mock S3 router.
+type mockS3Object struct {
+	Key          string
+	LastModified string
+	ETag         string
+	Size         int
+}
+
+// mockS3Bucket is the ListObjectsV2 payload the mock renders.
+type mockS3Bucket struct {
+	Name    string
+	Prefix  string
+	Objects []mockS3Object
+}
+
+// mockS3HeadBucket answers HeadBucket: badbucket is the only missing bucket.
+func mockS3HeadBucket(rw http.ResponseWriter, r *http.Request) {
+	if mux.Vars(r)["bucket"] == "badbucket" {
+		rw.WriteHeader(http.StatusNotFound)
+	}
+}
+
+// mockS3ListObjects answers ListObjectsV2: badbucket is missing, authbucket
+// denies access, and any other bucket lists the fixtures that still exist.
+func mockS3ListObjects(t *testing.T, listResponse *template.Template, objects []mockS3Object, objectExists func(string) bool) http.HandlerFunc {
+	return func(rw http.ResponseWriter, r *http.Request) {
+		vars := mux.Vars(r)
+		switch vars["bucket"] {
+		case "badbucket":
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		case "authbucket":
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		prefix := r.URL.Query().Get("prefix")
+		var filtered []mockS3Object
+		for _, object := range objects {
+			if strings.HasPrefix(object.Key, prefix) && objectExists(object.Key) {
+				filtered = append(filtered, object)
+			}
+		}
+		if err := listResponse.Execute(rw, mockS3Bucket{Name: vars["bucket"], Prefix: prefix, Objects: filtered}); err != nil {
+			t.Errorf("Failed to generate ListObjectsV2 response, error = %v", err)
+			rw.WriteHeader(http.StatusInternalServerError)
+		}
+	}
+}
+
+// mockS3ObjectHandler answers HeadObject, GetObject, PutObject and
+// DeleteObject for the snapshot and metadata objects. keyFn builds the
+// affected object key from the route vars, and body is what GetObject
+// returns. badbucket and authbucket behave as for the other routes.
+func mockS3ObjectHandler(keyFn func(map[string]string) string, body string, objectExists func(string) bool, deleteObject, putObject func(string)) http.HandlerFunc {
+	return func(rw http.ResponseWriter, r *http.Request) {
+		vars := mux.Vars(r)
+		switch vars["bucket"] {
+		case "badbucket":
+			rw.WriteHeader(http.StatusNotFound)
+			return
+		case "authbucket":
+			rw.WriteHeader(http.StatusForbidden)
+			return
+		}
+		key := keyFn(vars)
+		switch r.Method {
+		case http.MethodHead:
+			if objectExists(key) {
+				rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
+			} else {
+				rw.WriteHeader(http.StatusNotFound)
+			}
+		case http.MethodGet:
+			if !objectExists(key) {
+				rw.WriteHeader(http.StatusNotFound)
+				return
+			}
+			rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
+			rw.Write([]byte(body))
+		case http.MethodDelete:
+			deleteObject(key)
+			rw.WriteHeader(http.StatusNoContent)
+		default: // PutObject
+			putObject(key)
+		}
+	}
+}
+
 func s3RouterWithState(t *testing.T, stateful bool) http.Handler {
 	var listResponse = template.Must(template.New("listObjectsV2").Parse(listObjectsV2ResponseTemplate))
 
-	type object struct {
-		Key          string
-		LastModified string
-		ETag         string
-		Size         int
-	}
-
-	type bucket struct {
-		Name    string
-		Prefix  string
-		Objects []object
-	}
-
+	var objects []mockS3Object
 	snapshotId := 0
-	objects := []object{}
 	timestamp := time.Now().Format(time.RFC3339)
 	for _, prefix := range []string{"", "testfolder", "testfolder/netsted", "otherfolder"} {
 		for idx := range []int{0, 1, 2} {
 			snapshotId++
-			objects = append(objects, object{
+			objects = append(objects, mockS3Object{
 				Key:          path.Join(prefix, fmt.Sprintf("snapshot-%02d", snapshotId)),
 				LastModified: timestamp,
 				ETag:         "0000",
 				Size:         100,
 			})
 			if idx != 0 {
-				objects = append(objects, object{
+				objects = append(objects, mockS3Object{
 					Key:          path.Join(prefix, fmt.Sprintf(".metadata/snapshot-%02d", snapshotId)),
 					LastModified: timestamp,
 					ETag:         "0000",
@@ -1837,137 +1915,22 @@ func s3RouterWithState(t *testing.T, stateful bool) http.Handler {
 	// badbucket returns 404 for all requests
 	// authbucket returns 200 for HeadBucket, 403 for all others
 	// others return 200 for objects with name prefix snapshot, 404 for all others
+	// The snapshot route is registered before the metadata route, so a
+	// metadata path matches it with the .metadata/ segment inside the prefix
+	// variable - the reconstructed key is the metadata key either way.
 	router := mux.NewRouter().SkipClean(true)
 	// HeadBucket
-	router.Path("/{bucket}/").Methods(http.MethodHead).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		}
-	})
+	router.Path("/{bucket}/").Methods(http.MethodHead).HandlerFunc(mockS3HeadBucket)
 	// ListObjectsV2
-	router.Path("/{bucket}/").Methods(http.MethodGet).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			prefix := r.URL.Query().Get("prefix")
-			filtered := []object{}
-			for _, object := range objects {
-				if strings.HasPrefix(object.Key, prefix) && objectExists(object.Key) {
-					filtered = append(filtered, object)
-				}
-			}
-			if err := listResponse.Execute(rw, bucket{Name: vars["bucket"], Prefix: prefix, Objects: filtered}); err != nil {
-				t.Errorf("Failed to generate ListObjectsV2 response, error = %v", err)
-				rw.WriteHeader(http.StatusInternalServerError)
-			}
-		}
-	})
-	// HeadObject - snapshot
-	router.Path("/{bucket}/{prefix:.*}snapshot-{snapshot}").Methods(http.MethodHead).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if objectExists(snapshotKey(vars)) {
-				rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
-			} else {
-				rw.WriteHeader(http.StatusNotFound)
-			}
-		}
-	})
-	// GetObject - snapshot
-	router.Path("/{bucket}/{prefix:.*}snapshot-{snapshot}").Methods(http.MethodGet).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if !objectExists(snapshotKey(vars)) {
-				rw.WriteHeader(http.StatusNotFound)
-				return
-			}
-			rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
-			rw.Write([]byte("test snapshot file\n"))
-		}
-	})
-	// PutObject/DeleteObject - snapshot
-	router.Path("/{bucket}/{prefix:.*}snapshot-{snapshot}").Methods(http.MethodPut, http.MethodDelete).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if r.Method == http.MethodDelete {
-				deleteObject(snapshotKey(vars))
-				rw.WriteHeader(http.StatusNoContent)
-			} else {
-				putObject(snapshotKey(vars))
-			}
-		}
-	})
-	// HeadObject - snapshot metadata
-	router.Path("/{bucket}/{prefix:.*}.metadata/snapshot-{snapshot}").Methods(http.MethodHead).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if objectExists(snapshotMetadataKey(vars)) {
-				rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
-			} else {
-				rw.WriteHeader(http.StatusNotFound)
-			}
-		}
-	})
-	// GetObject - snapshot metadata
-	router.Path("/{bucket}/{prefix:.*}.metadata/snapshot-{snapshot}").Methods(http.MethodGet).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if !objectExists(snapshotMetadataKey(vars)) {
-				rw.WriteHeader(http.StatusNotFound)
-				return
-			}
-			rw.Header().Add("last-modified", time.Now().In(gmt).Format(time.RFC1123))
-			rw.Write([]byte("test snapshot metadata\n"))
-		}
-	})
-	// PutObject/DeleteObject - snapshot metadata
-	router.Path("/{bucket}/{prefix:.*}.metadata/snapshot-{snapshot}").Methods(http.MethodPut, http.MethodDelete).HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
-		vars := mux.Vars(r)
-		switch vars["bucket"] {
-		case "badbucket":
-			rw.WriteHeader(http.StatusNotFound)
-		case "authbucket":
-			rw.WriteHeader(http.StatusForbidden)
-		default:
-			if r.Method == http.MethodDelete {
-				deleteObject(snapshotMetadataKey(vars))
-				rw.WriteHeader(http.StatusNoContent)
-			} else {
-				putObject(snapshotMetadataKey(vars))
-			}
-		}
-	})
+	router.Path("/{bucket}/").Methods(http.MethodGet).HandlerFunc(mockS3ListObjects(t, listResponse, objects, objectExists))
+	// HeadObject/GetObject/PutObject/DeleteObject - snapshot
+	router.Path("/{bucket}/{prefix:.*}snapshot-{snapshot}").
+		Methods(http.MethodHead, http.MethodGet, http.MethodPut, http.MethodDelete).
+		HandlerFunc(mockS3ObjectHandler(snapshotKey, "test snapshot file\n", objectExists, deleteObject, putObject))
+	// HeadObject/GetObject/PutObject/DeleteObject - snapshot metadata
+	router.Path("/{bucket}/{prefix:.*}.metadata/snapshot-{snapshot}").
+		Methods(http.MethodHead, http.MethodGet, http.MethodPut, http.MethodDelete).
+		HandlerFunc(mockS3ObjectHandler(snapshotMetadataKey, "test snapshot metadata\n", objectExists, deleteObject, putObject))
 	return http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		scheme := "http"
 		if r.TLS != nil {
