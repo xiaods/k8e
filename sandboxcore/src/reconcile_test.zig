@@ -266,6 +266,9 @@ test "GET /v1/reconcile reports without healing" {
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"healed\":0") != null);
+    // The orphan row carries the container id the operator must act on
+    // (actorId is empty for orphans — containerId is the only handle).
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"containerId\":\"ac-999999\"") != null);
     // No kill was issued: the GET is dry-run.
     const calls = try fake.calls();
     defer {

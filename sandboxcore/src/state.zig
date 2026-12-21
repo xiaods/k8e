@@ -338,10 +338,15 @@ pub const Store = struct {
             allocator.free(rows);
         }
         for (self.actors.items) |rec| {
-            rows[copied] = .{
-                .id = try allocator.dupe(u8, rec.id),
-                .status = try allocator.dupe(u8, rec.status),
-            };
+            // Duplicate the id first with its own cleanup, then the
+            // status: a failure in the second copy must release the
+            // first, which neither the errdefer above (rows[copied] is
+            // not assigned yet) nor the caller can reach.
+            const id_dup = try allocator.dupe(u8, rec.id);
+            errdefer allocator.free(id_dup);
+            const status_dup = try allocator.dupe(u8, rec.status);
+            errdefer allocator.free(status_dup);
+            rows[copied] = .{ .id = id_dup, .status = status_dup };
             copied += 1;
         }
         return rows;

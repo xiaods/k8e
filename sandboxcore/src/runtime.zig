@@ -385,6 +385,13 @@ pub const Runtime = struct {
         if (result.exit_code != 0) return error.RunscFailed;
         var rows = std.ArrayList(Container).initCapacity(self.allocator, 0) catch return error.OutOfMemory;
         defer rows.deinit(self.allocator);
+        // A failed dupe, append or toOwnedSlice must release the strings
+        // of every row already built: rows.deinit frees only the backing
+        // array, and freeContainers is the success-path release.
+        errdefer for (rows.items) |built| {
+            self.allocator.free(built.id);
+            self.allocator.free(built.state);
+        };
         var it = std.mem.splitScalar(u8, result.stdout, '\n');
         while (it.next()) |line| {
             var fields = std.mem.tokenizeAny(u8, line, " \t");
@@ -392,10 +399,13 @@ pub const Runtime = struct {
             const pid = fields.next() orelse continue;
             _ = pid;
             const state = fields.next() orelse continue;
-            rows.append(self.allocator, .{
-                .id = self.allocator.dupe(u8, id) catch return error.OutOfMemory,
-                .state = self.allocator.dupe(u8, state) catch return error.OutOfMemory,
-            }) catch return error.OutOfMemory;
+            // The current row's copies stay scoped here until append
+            // transfers ownership to rows.
+            const id_dup = self.allocator.dupe(u8, id) catch return error.OutOfMemory;
+            errdefer self.allocator.free(id_dup);
+            const state_dup = self.allocator.dupe(u8, state) catch return error.OutOfMemory;
+            errdefer self.allocator.free(state_dup);
+            rows.append(self.allocator, .{ .id = id_dup, .state = state_dup }) catch return error.OutOfMemory;
         }
         return rows.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
     }

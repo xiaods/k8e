@@ -59,15 +59,18 @@ pub const Report = struct {
     unhealed: usize = 0,
 
     pub fn deinit(self: Report, allocator: std.mem.Allocator) void {
-        for (self.items) |item| {
-            allocator.free(item.actor_id);
-            allocator.free(item.actor_status);
-            allocator.free(item.container_id);
-            allocator.free(item.container_state);
-        }
+        for (self.items) |item| freeDriftFields(allocator, item);
         allocator.free(self.items);
     }
 };
+
+/// Releases one drift item's owned (possibly empty) strings.
+fn freeDriftFields(allocator: std.mem.Allocator, item: Drift) void {
+    allocator.free(item.actor_id);
+    allocator.free(item.actor_status);
+    allocator.free(item.container_id);
+    allocator.free(item.container_state);
+}
 
 /// Collects the drift between the store's Actor inventory and runsc's
 /// container list. Both authorities are read once each, so the report is
@@ -83,12 +86,7 @@ pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.R
 
     var items = std.ArrayList(Drift).initCapacity(allocator, 0) catch return error.OutOfMemory;
     errdefer {
-        for (items.items) |item| {
-            allocator.free(item.actor_id);
-            allocator.free(item.actor_status);
-            allocator.free(item.container_id);
-            allocator.free(item.container_state);
-        }
+        for (items.items) |item| freeDriftFields(allocator, item);
         items.deinit(allocator);
     }
 
@@ -97,32 +95,63 @@ pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.R
         const row = findContainer(containers, actor.id);
         if (std.mem.eql(u8, actor.status, state.actor_running)) {
             if (row == null) {
-                items.append(allocator, .{
-                    .kind = .sandbox_missing,
-                    .actor_id = try allocator.dupe(u8, actor.id),
-                    .actor_status = try allocator.dupe(u8, actor.status),
-                    .container_id = try allocator.dupe(u8, actor.id),
-                }) catch return error.OutOfMemory;
+                const item = blk: {
+                    const actor_id = try allocator.dupe(u8, actor.id);
+                    errdefer allocator.free(actor_id);
+                    const actor_status = try allocator.dupe(u8, actor.status);
+                    errdefer allocator.free(actor_status);
+                    const container_id = try allocator.dupe(u8, actor.id);
+                    break :blk Drift{
+                        .kind = .sandbox_missing,
+                        .actor_id = actor_id,
+                        .actor_status = actor_status,
+                        .container_id = container_id,
+                    };
+                };
+                errdefer freeDriftFields(allocator, item);
+                items.append(allocator, item) catch return error.OutOfMemory;
             } else if (!std.mem.eql(u8, row.?.state, "running")) {
-                items.append(allocator, .{
-                    .kind = .sandbox_not_running,
-                    .actor_id = try allocator.dupe(u8, actor.id),
-                    .actor_status = try allocator.dupe(u8, actor.status),
-                    .container_id = try allocator.dupe(u8, actor.id),
-                    .container_state = try allocator.dupe(u8, row.?.state),
-                }) catch return error.OutOfMemory;
+                const item = blk: {
+                    const actor_id = try allocator.dupe(u8, actor.id);
+                    errdefer allocator.free(actor_id);
+                    const actor_status = try allocator.dupe(u8, actor.status);
+                    errdefer allocator.free(actor_status);
+                    const container_id = try allocator.dupe(u8, actor.id);
+                    errdefer allocator.free(container_id);
+                    const container_state = try allocator.dupe(u8, row.?.state);
+                    break :blk Drift{
+                        .kind = .sandbox_not_running,
+                        .actor_id = actor_id,
+                        .actor_status = actor_status,
+                        .container_id = container_id,
+                        .container_state = container_state,
+                    };
+                };
+                errdefer freeDriftFields(allocator, item);
+                items.append(allocator, item) catch return error.OutOfMemory;
             }
         } else if (std.mem.eql(u8, actor.status, state.actor_sleeping)) {
             // A checkpoint already saved the sandbox's state: anything
             // still listing is stale.
             if (row != null) {
-                items.append(allocator, .{
-                    .kind = .unexpected_container,
-                    .actor_id = try allocator.dupe(u8, actor.id),
-                    .actor_status = try allocator.dupe(u8, actor.status),
-                    .container_id = try allocator.dupe(u8, actor.id),
-                    .container_state = try allocator.dupe(u8, row.?.state),
-                }) catch return error.OutOfMemory;
+                const item = blk: {
+                    const actor_id = try allocator.dupe(u8, actor.id);
+                    errdefer allocator.free(actor_id);
+                    const actor_status = try allocator.dupe(u8, actor.status);
+                    errdefer allocator.free(actor_status);
+                    const container_id = try allocator.dupe(u8, actor.id);
+                    errdefer allocator.free(container_id);
+                    const container_state = try allocator.dupe(u8, row.?.state);
+                    break :blk Drift{
+                        .kind = .unexpected_container,
+                        .actor_id = actor_id,
+                        .actor_status = actor_status,
+                        .container_id = container_id,
+                        .container_state = container_state,
+                    };
+                };
+                errdefer freeDriftFields(allocator, item);
+                items.append(allocator, item) catch return error.OutOfMemory;
             }
         }
         // waking is transient and protected by the lifecycle gate; a
@@ -132,13 +161,24 @@ pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.R
     // Container → Actor cross-check: containers nothing claims.
     for (containers) |container| {
         if (findActor(actors, container.id) != null) continue;
-        items.append(allocator, .{
-            .kind = .orphan_container,
-            .actor_id = try allocator.dupe(u8, ""),
-            .actor_status = try allocator.dupe(u8, ""),
-            .container_id = try allocator.dupe(u8, container.id),
-            .container_state = try allocator.dupe(u8, container.state),
-        }) catch return error.OutOfMemory;
+        const item = blk: {
+            const actor_id = try allocator.dupe(u8, "");
+            errdefer allocator.free(actor_id);
+            const actor_status = try allocator.dupe(u8, "");
+            errdefer allocator.free(actor_status);
+            const container_id = try allocator.dupe(u8, container.id);
+            errdefer allocator.free(container_id);
+            const container_state = try allocator.dupe(u8, container.state);
+            break :blk Drift{
+                .kind = .orphan_container,
+                .actor_id = actor_id,
+                .actor_status = actor_status,
+                .container_id = container_id,
+                .container_state = container_state,
+            };
+        };
+        errdefer freeDriftFields(allocator, item);
+        items.append(allocator, item) catch return error.OutOfMemory;
     }
 
     const owned = items.toOwnedSlice(allocator) catch return error.OutOfMemory;
@@ -210,6 +250,8 @@ pub fn reportJSON(allocator: std.mem.Allocator, report: Report) ![]u8 {
         try out.appendSlice(item.actor_id);
         try out.appendSlice("\",\"actorStatus\":\"");
         try out.appendSlice(item.actor_status);
+        try out.appendSlice("\",\"containerId\":\"");
+        try out.appendSlice(item.container_id);
         try out.appendSlice("\",\"containerState\":\"");
         try out.appendSlice(item.container_state);
         try out.appendSlice("\"}");
