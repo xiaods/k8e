@@ -298,6 +298,19 @@ apiserver/etcd/kubelet.
   containerd/runsc Workers is the Worker implementation's job
   (Spike-A-follow-up); the prototype proves scheduling, capacity
   accounting, persistence, and the API surface.
+- Worker reconciliation — **delivered 2026-12-21**
+  (`sandboxcore/src/reconcile.zig`, `GET|POST /v1/reconcile`): converges
+  the Actor state machine with `runsc list`'s ground truth. collect()
+  builds the drift — a running Actor whose sandbox is gone (crash/lost
+  host), a container that is not running, a container past a sleeping
+  Actor (post-checkpoint stale), and orphan containers nothing owns.
+  heal() applies only the safe healings: stopping containers no live
+  Actor owns and removing their files once runsc confirms they are
+  gone (.present keeps them unhealed, never counted as cleaned up).
+  The policy-needing kinds (restart vs mark-lost) are reported, never
+  auto-applied. Healing changes no Actor record, so the POST is not a
+  store mutation. 11 unit tests on the shared fake-runsc fixture
+  (77/77 sandboxcore tests pass on both Zig versions).
 - Standalone Worker (runsc driver) — **delivered 2026-12-21**
   (`sandboxcore/src/runtime.zig`, wired into the Actor routes): the
   Worker seam Spike A/C defined, as a pure-Zig subprocess supervisor

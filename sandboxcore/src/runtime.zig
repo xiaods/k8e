@@ -369,15 +369,51 @@ pub const Runtime = struct {
     /// happened. A failed list cannot verify anything and answers
     /// RunscFailed — an empty stdout off a broken runsc must never read
     /// as "container gone".
-    fn containerExists(self: *Runtime, id: []const u8) Error!bool {
+    /// One row of `runsc list`: the container id and runsc's own status
+    /// word for it. Owned by the caller.
+    pub const Container = struct { id: []const u8, state: []const u8 };
+
+    /// `runsc list` — the Worker's sandbox inventory, the ground truth
+    /// reconciliation compares the Actor state machine against. Rows are
+    /// `<id> <pid> <status> ...` (Spike C greps field 1 and awk's field
+    /// 3); anything too short to carry both is skipped. A failing list
+    /// is RunscFailed — reconciliation must never read silence as "no
+    /// containers".
+    pub fn listSandboxes(self: *Runtime) Error![]Container {
         const result = try self.invokeCapture(&.{"list"});
         defer result.deinit(self.allocator);
         if (result.exit_code != 0) return error.RunscFailed;
+        var rows = std.ArrayList(Container).initCapacity(self.allocator, 0) catch return error.OutOfMemory;
+        defer rows.deinit(self.allocator);
         var it = std.mem.splitScalar(u8, result.stdout, '\n');
         while (it.next()) |line| {
             var fields = std.mem.tokenizeAny(u8, line, " \t");
-            const first = fields.next() orelse continue;
-            if (std.mem.eql(u8, first, id)) return true;
+            const id = fields.next() orelse continue;
+            const pid = fields.next() orelse continue;
+            _ = pid;
+            const state = fields.next() orelse continue;
+            rows.append(self.allocator, .{
+                .id = self.allocator.dupe(u8, id) catch return error.OutOfMemory,
+                .state = self.allocator.dupe(u8, state) catch return error.OutOfMemory,
+            }) catch return error.OutOfMemory;
+        }
+        return rows.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+    }
+
+    /// Frees a listSandboxes inventory.
+    pub fn freeContainers(self: *Runtime, rows: []Container) void {
+        for (rows) |row| {
+            self.allocator.free(row.id);
+            self.allocator.free(row.state);
+        }
+        self.allocator.free(rows);
+    }
+
+    fn containerExists(self: *Runtime, id: []const u8) Error!bool {
+        const containers = try self.listSandboxes();
+        defer self.freeContainers(containers);
+        for (containers) |row| {
+            if (std.mem.eql(u8, row.id, id)) return true;
         }
         return false;
     }

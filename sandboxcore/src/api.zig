@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const reconcile = @import("reconcile.zig");
 const runtime = @import("runtime.zig");
 const state = @import("state.zig");
 
@@ -78,6 +79,33 @@ pub const Response = struct {
 };
 
 const oom_body = "{\"error\":\"out of memory\"}";
+
+/// Worker reconciliation (standalone mode): reports the drift between
+/// the Actor state machine and `runsc list`. POST applies the safe
+/// healings (containers no live Actor owns); the policy-needing kinds
+/// (a running Actor whose sandbox is gone) are reported only. Healing
+/// changes no Actor record, so the response is not a store mutation.
+fn reconcileReport(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    apply: bool,
+) Response {
+    const r = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+    var report = reconcile.collect(allocator, store, r) catch |err| switch (err) {
+        error.OutOfMemory => return oom(),
+        error.RunscFailed => return errorResponse(allocator, "502 Bad Gateway", "runsc list failed; reconciliation refused"),
+    };
+    defer report.deinit(allocator);
+    if (apply) {
+        const applied = reconcile.heal(r, report) catch return oom();
+        // heal reuses the report's items slice; only the counts change.
+        report.healed = applied.healed;
+        report.unhealed = applied.unhealed;
+    }
+    const body = reconcile.reportJSON(allocator, report) catch return oom();
+    return json("200 OK", body);
+}
 
 /// A runtime operation failed before the store changed: report it without
 /// mutating anything.
@@ -344,6 +372,12 @@ pub fn route(
             resp.mutated = true;
             return resp;
         }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.eql(u8, path, "/v1/reconcile")) {
+        if (std.mem.eql(u8, method, "GET")) return reconcileReport(allocator, store, rt, false);
+        if (std.mem.eql(u8, method, "POST")) return reconcileReport(allocator, store, rt, true);
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 

@@ -51,6 +51,10 @@ pub fn build(b: *std.Build) void {
 
     // Standalone Worker runtime (runsc driver, KIP-35 Phase 1)
     const runtime_mod = b.createModule(.{ .root_source_file = b.path("src/runtime_test.zig"), .target = native, .link_libc = true });
+    // Worker reconciliation (Actor store vs runsc list, KIP-35 Phase 1)
+    const reconcile_mod = b.createModule(.{ .root_source_file = b.path("src/reconcile_test.zig"), .target = native, .link_libc = true });
+    const reconcile_tests = b.addTest(.{ .root_module = reconcile_mod });
+    test_step.dependOn(&b.addRunArtifact(reconcile_tests).step);
     const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
