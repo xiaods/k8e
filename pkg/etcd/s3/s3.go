@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io/ioutil"
-	"net"
 	"net/http"
 	"net/textproto"
 	"net/url"
@@ -212,35 +211,17 @@ func (c *Controller) GetClient(ctx context.Context, etcdS3 *config.EtcdS3) (*Cli
 	var creds *credentials.Credentials
 	if len(etcdS3.AccessKey) == 0 && len(etcdS3.SecretKey) == 0 {
 		// The IAM provider must not use `tr`: that transport trusts only
-		// the S3 endpoint's CA bundle, while IAM credentials come from AWS
-		// STS / the EC2 metadata service, whose certificates chain to the
-		// system trust store. This applies to the initial lookup AND to
-		// minio-go's later refreshes, which call the provider with the
-		// S3 transport unless IAM.Client overrides it.
-		credTransport := http.DefaultTransport.(*http.Transport).Clone()
-
-		// The fixed S3 proxy URL ignores NO_PROXY, while the EC2/ECS
-		// metadata services are link-local: forcing metadata requests
-		// through the external proxy breaks credential retrieval even
-		// with NO_PROXY=169.254.169.254 set. Follow the S3 proxy for STS
-		// traffic, but always bypass it for instance metadata endpoints.
-		// When no S3 proxy is configured, or it is explicitly disabled
-		// with "none", the default ProxyFromEnvironment handling (which
-		// honors NO_PROXY) is kept.
-		if etcdS3.Proxy != "" && etcdS3.Proxy != "none" {
-			s3Proxy := tr.Proxy
-			credTransport.Proxy = func(req *http.Request) (*url.URL, error) {
-				if isInstanceMetadataHost(req.URL.Host) {
-					return nil, nil
-				}
-				return s3Proxy(req)
-			}
-		}
-
-		// The provider issues its requests without a context, so bound
-		// each one with a client timeout.
+		// the S3 endpoint's CA bundle and follows the fixed etcd-s3-proxy,
+		// while IAM credentials come from AWS STS / the EC2 metadata
+		// service. Those chain to the system trust store and route over
+		// the node's own network, so the credential client uses the
+		// default transport, whose ProxyFromEnvironment handling honors
+		// NO_PROXY - the documented scope of etcd-s3-proxy is S3 traffic.
+		// This applies to the initial lookup AND to minio-go's later
+		// refreshes, which call the provider with the S3 transport unless
+		// IAM.Client overrides it.
 		credClient := &http.Client{
-			Transport: credTransport,
+			Transport: http.DefaultTransport.(*http.Transport).Clone(),
 			Timeout:   iamClientTimeout,
 		}
 
@@ -467,13 +448,14 @@ func (c *Client) SnapshotRetention(ctx context.Context, retention int, prefix st
 		df := &snapshotFiles[i]
 		logrus.Infof("Removing S3 snapshot: s3://%s/%s", c.etcdS3.Bucket, df.Key)
 
-		// DeleteSnapshot joins the given key back onto the S3 folder, so
-		// pass the listed key relative to the folder. Using the basename
-		// would target the wrong object if a key is nested below the
-		// folder. The reported deleted name keeps the basename, for
-		// consistency with local snapshot retention.
-		key := strings.TrimPrefix(df.Key, c.etcdS3.Folder)
-		if err := c.DeleteSnapshot(ctx, key); err != nil && !snapshot.IsNotExist(err) {
+		// Delete the object at its exact listed key. Deriving a basename or
+		// folder-relative key and rejoining it onto the folder retargets the
+		// deletion for keys nested below the folder or spelled with "." or
+		// ".." segments, while a noncanonical folder spelling would leave
+		// the snapshot stored yet still report it as deleted. The reported
+		// deleted name keeps the basename, for consistency with local
+		// snapshot retention.
+		if err := c.deleteSnapshotKey(ctx, df.Key); err != nil && !snapshot.IsNotExist(err) {
 			return deleted, err
 		}
 		deleted = append(deleted, path.Base(df.Key))
@@ -482,12 +464,23 @@ func (c *Client) SnapshotRetention(ctx context.Context, retention int, prefix st
 	return deleted, nil
 }
 
-// DeleteSnapshot deletes the selected snapshot (and its metadata) from S3
+// DeleteSnapshot deletes the selected snapshot (and its metadata) from S3.
+// The key is resolved relative to the configured S3 folder, matching the
+// snapshot names returned by ListSnapshots.
 func (c *Client) DeleteSnapshot(ctx context.Context, key string) error {
+	return c.deleteSnapshotKey(ctx, path.Join(c.etcdS3.Folder, key))
+}
+
+// deleteSnapshotKey deletes the snapshot stored at the exact S3 object key,
+// along with its sibling metadata object. The key is used as given: it is not
+// rejoined onto the folder or passed through path normalization, so the
+// object removed is exactly the one the caller identified. S3 keys are opaque
+// strings, so normalizing one that is nested below the folder or contains
+// "." / ".." segments would retarget the deletion elsewhere in the bucket.
+func (c *Client) deleteSnapshotKey(ctx context.Context, key string) error {
 	ctx, cancel := context.WithTimeout(ctx, c.etcdS3.Timeout.Duration)
 	defer cancel()
 
-	key = path.Join(c.etcdS3.Folder, key)
 	_, err := c.mc.StatObject(ctx, c.etcdS3.Bucket, key, minio.StatObjectOptions{})
 	if err == nil {
 		if err := c.mc.RemoveObject(ctx, c.etcdS3.Bucket, key, minio.RemoveObjectOptions{}); err != nil {
@@ -499,7 +492,10 @@ func (c *Client) DeleteSnapshot(ctx context.Context, key string) error {
 	// snapshot existed, just to ensure that things are cleaned up in the case of
 	// ephemeral errors. Metadata delete errors are only exposed if the object
 	// exists and fails to delete.
-	metadataKey := path.Join(path.Dir(key), snapshot.MetadataDir, path.Base(key))
+	// The metadata key is derived from the exact key without path normalization
+	// so cleanup targets the same location.
+	base := path.Base(key)
+	metadataKey := strings.TrimSuffix(key, base) + snapshot.MetadataDir + "/" + base
 	_, merr := c.mc.StatObject(ctx, c.etcdS3.Bucket, metadataKey, minio.StatObjectOptions{})
 	if merr == nil {
 		if err := c.mc.RemoveObject(ctx, c.etcdS3.Bucket, metadataKey, minio.RemoveObjectOptions{}); err != nil {
@@ -634,20 +630,4 @@ func bucketLookupType(endpoint string) minio.BucketLookupType {
 		return minio.BucketLookupDNS
 	}
 	return minio.BucketLookupAuto
-}
-
-// isInstanceMetadataHost reports whether host refers to an AWS EC2 or ECS
-// instance metadata endpoint. These are link-local addresses that an external
-// proxy cannot reach or serve, so requests to them must bypass the configured
-// S3 proxy even when its fixed proxy URL would otherwise ignore NO_PROXY.
-func isInstanceMetadataHost(host string) bool {
-	hostname := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		hostname = h
-	}
-	switch strings.Trim(hostname, "[]") {
-	case "169.254.169.254", "fd00:ec2::254", "169.254.170.2":
-		return true
-	}
-	return false
 }
