@@ -60,6 +60,11 @@ pub fn build(b: *std.Build) void {
     const images_mod = b.createModule(.{ .root_source_file = b.path("src/images_test.zig"), .target = native, .link_libc = true });
     const images_tests = b.addTest(.{ .root_module = images_mod });
     test_step.dependOn(&b.addRunArtifact(images_tests).step);
+
+    // Warm pool (KIP-25 semantics on the Actor store, KIP-35 Phase 1)
+    const warm_pool_mod = b.createModule(.{ .root_source_file = b.path("src/warm_pool_test.zig"), .target = native, .link_libc = true });
+    const warm_pool_tests = b.addTest(.{ .root_module = warm_pool_mod });
+    test_step.dependOn(&b.addRunArtifact(warm_pool_tests).step);
     const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 

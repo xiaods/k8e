@@ -298,6 +298,18 @@ apiserver/etcd/kubelet.
   containerd/runsc Workers is the Worker implementation's job
   (Spike-A-follow-up); the prototype proves scheduling, capacity
   accounting, persistence, and the API surface.
+- Warm pool — **delivered 2026-12-21** (`sandboxcore/src/warm_pool.zig`,
+  `POST /v1/warm-pool/claim|reconcile`): KIP-25's warm-pool semantics on
+  the Actor store — pre-started running Actors (tenant-less, warm-marked)
+  that a create request adopts atomically instead of paying the
+  cold-start bundle+create+start path. ensure() tops the pool up to its
+  target through the Worker runtime; claim() binds the oldest warm Actor
+  to a tenant (FIFO, under the Actor's lifecycle gate — a racing
+  delete/reconcile cannot interleave); reclaim() drops warm Actors idle
+  past the TTL (stop + file removal + delete, fail-closed on unverified
+  stops). The pool pass is a store mutation and is intended for the
+  daemon's periodic tick. 6 unit tests on the shared fake-runsc fixture
+  (105/105 sandboxcore tests pass on both Zig versions).
 - Worker reconciliation — **delivered 2026-12-21**
   (`sandboxcore/src/reconcile.zig`, `GET|POST /v1/reconcile`): converges
   the Actor state machine with `runsc list`'s ground truth. collect()

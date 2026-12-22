@@ -40,6 +40,7 @@ const config = @import("config.zig");
 const images = @import("images.zig");
 const reconcile = @import("reconcile.zig");
 const runtime = @import("runtime.zig");
+const warm_pool = @import("warm_pool.zig");
 const state = @import("state.zig");
 
 /// Rollback payload for a mutating response: everything main.zig needs to
@@ -80,6 +81,98 @@ pub const Response = struct {
 };
 
 const oom_body = "{\"error\":\"out of memory\"}";
+
+/// Warm pool claim (standalone mode): binds the oldest warm Actor to
+/// the request's tenant and name. The claimed sandbox is already
+/// running — the caller skips the cold-start bundle+create+start path.
+/// An empty pool answers 409 so the caller can cold-start (or retry
+/// after the next ensure pass).
+fn claimWarmActor(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    _ = rt;
+    const Parsed = struct { tenantId: []const u8 = "", name: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.tenantId.len == 0 or parsed.value.name.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "tenantId and name are required");
+    }
+    const claimed = warm_pool.claim(store, parsed.value.tenantId, parsed.value.name, now_secs) catch return oom();
+    if (claimed == null) {
+        return errorResponse(allocator, "409 Conflict", "warm pool is empty; cold-start or retry after the next ensure pass");
+    }
+    defer allocator.free(claimed.?);
+    // The claim already bound the Actor in the store: a rendering
+    // failure after that point must still report the mutation so
+    // main.zig persists the binding instead of resurrecting the
+    // tenant-less warm record on restart.
+    const rec = (store.getActorJSON(allocator, claimed.?) catch null) orelse {
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
+    var resp = json("200 OK", rec);
+    resp.mutated = true;
+    return resp;
+}
+
+/// Warm pool pass (standalone mode): reclaim warm Actors idle past
+/// the TTL, then top the pool up to its target. Intended for the
+/// daemon's periodic tick, not per-request.
+fn warmPoolReconcile(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    now_secs: i64,
+) Response {
+    const r = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+    const cfg = warm_pool.Config{};
+    // Error responses after the pass may have partially mutated the
+    // store (started some Actors, reclaimed others, rolled some
+    // back): report mutated=true so main.zig persists whatever
+    // partial progress stands, same as the create rollback paths.
+    // Reclaim runs first so expired Actors free their scheduling
+    // capacity before the top-up counts and schedules against it.
+    const reclaimed = warm_pool.reclaim(allocator, store, r, cfg, now_secs) catch |err| switch (err) {
+        error.OutOfMemory => {
+            var resp = oom();
+            resp.mutated = true;
+            return resp;
+        },
+        error.RunscFailed => {
+            var resp = errorResponse(allocator, "502 Bad Gateway", "runsc failed during reclaim");
+            resp.mutated = true;
+            return resp;
+        },
+    };
+    const started = warm_pool.ensure(allocator, store, r, cfg, now_secs) catch |err| switch (err) {
+        error.OutOfMemory => {
+            var resp = oom();
+            resp.mutated = true;
+            return resp;
+        },
+        error.RunscFailed => {
+            var resp = errorResponse(allocator, "502 Bad Gateway", "runsc failed during warm-up");
+            resp.mutated = true;
+            return resp;
+        },
+    };
+    const body = std.fmt.allocPrint(allocator, "{{\"started\":{d},\"reclaimed\":{d},\"size\":{d}}}", .{ started, reclaimed, cfg.size }) catch {
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
+    var resp = json("200 OK", body);
+    // The pool pass starts/stops sandboxes and mutates Actor records.
+    resp.mutated = true;
+    return resp;
+}
 
 /// Image staging (standalone mode): unpacks an OCI rootfs tarball into
 /// the images directory so Actor bundles can use it as their rootfs.
@@ -434,6 +527,15 @@ pub fn routeWithOrigin(
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
+    if (std.mem.eql(u8, path, "/v1/warm-pool/claim")) {
+        if (std.mem.eql(u8, method, "POST")) return claimWarmActor(allocator, store, rt, body, now_secs);
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+    if (std.mem.eql(u8, path, "/v1/warm-pool/reconcile")) {
+        if (std.mem.eql(u8, method, "POST")) return warmPoolReconcile(allocator, store, rt, now_secs);
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
     if (std.mem.eql(u8, path, "/v1/images")) {
         if (std.mem.eql(u8, method, "POST")) {
             // Staging replaces the rootfs future Actors boot by default,
@@ -593,6 +695,12 @@ fn createActor(
     }
     if (req.name.len == 0) {
         return errorResponse(allocator, "400 Bad Request", "name is required");
+    }
+    // The warm-pool name namespaces are reserved: an ordinary
+    // tenant-less Actor carrying one would be indistinguishable from
+    // pool membership and could be claimed or TTL-reclaimed.
+    if (warm_pool.isReservedName(req.name)) {
+        return errorResponse(allocator, "400 Bad Request", "name is reserved for warm pool actors");
     }
 
     const scheduled = store.scheduleActor(req.tenantId, req.name, now_secs) catch |err| switch (err) {
