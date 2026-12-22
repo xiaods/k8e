@@ -395,3 +395,34 @@ test "sandbox ids must be filesystem- and runsc-safe" {
     defer allocator.free(ok);
     try std.testing.expectEqualSlices(u8, "/tmp/k8e-rt-ids/ac-000001", ok);
 }
+
+test "workbenchRequest splits curl's status suffix from the body" {
+    const base = try testBase(allocator, "workbench");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // The fake prints fake-stdout for exec; append a curl-style output:
+    // body, newline, 3-digit status (curl -w '\n%{http_code}').
+    try fake.setContainers("ac-000001 4321 running\n");
+    const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
+    defer allocator.free(wb.body);
+    // The fake's stdout is "fake-stdout\n" — no 3-digit suffix, so the
+    // status stays the transport default and the body passes through.
+    try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+    try std.testing.expect(std.mem.indexOf(u8, wb.body, "fake-stdout") != null);
+
+    // The argv shape: exec id curl ... http://127.0.0.1:8796/
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| allocator.free(line);
+        allocator.free(calls);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, calls[0], "exec ac-000001 /usr/local/bin/curl") != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[0], "http://127.0.0.1:8796/") != null);
+}

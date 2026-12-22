@@ -313,6 +313,78 @@ pub const Runtime = struct {
         return self.invokeCapture(full.items);
     }
 
+    /// Proxies one HTTP request to the sandbox's embedded LoopX
+    /// Workbench (KIP-35 D2): runsc exec + an in-sandbox curl to
+    /// localhost:8796, the port the workbench supervises (sandboxd's
+    /// agent.zig). `method`/`path`/`body` come from the core service's
+    /// /w/{id}/... route; the workbench sees the path after /w/{id}.
+    /// The response is the workbench's body; the caller owns it. A
+    /// non-2xx from curl still returns the body (the proxy is
+    /// transparent); only transport failures are errors.
+    pub const WorkbenchResponse = struct {
+        status: []const u8,
+        body: []u8,
+    };
+
+    pub fn workbenchRequest(
+        self: *Runtime,
+        id: []const u8,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
+    ) !WorkbenchResponse {
+        // curl writes the workbench's response body to stdout; the
+        // status code goes to a file so the proxy can map it. A GET has
+        // no body (-X with a body on GET is what the workbench rejects).
+        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 12) catch return error.OutOfMemory;
+        defer argv.deinit(self.allocator);
+        argv.appendAssumeCapacity("exec");
+        argv.appendAssumeCapacity(id);
+        argv.appendAssumeCapacity("/usr/local/bin/curl");
+        argv.appendAssumeCapacity("-s");
+        argv.appendAssumeCapacity("-o");
+        argv.appendAssumeCapacity("-");
+        const write_out = try std.fmt.allocPrint(self.allocator, "%{{http_code}}", .{});
+        defer self.allocator.free(write_out);
+        argv.appendAssumeCapacity("--write-out");
+        argv.appendAssumeCapacity(write_out);
+        argv.appendAssumeCapacity("-X");
+        argv.appendAssumeCapacity(method);
+        if (body.len > 0) {
+            argv.appendAssumeCapacity("--data-binary");
+            argv.appendAssumeCapacity(body);
+        }
+        const url = try std.fmt.allocPrint(self.allocator, "http://127.0.0.1:8796{s}", .{path});
+        defer self.allocator.free(url);
+        argv.appendAssumeCapacity(url);
+        const result = try self.invokeCapture(argv.items);
+
+        // The last line of curl's output is the status code (-w writes
+        // after the body); split it off.
+        var body_out = result.stdout;
+        var status: []const u8 = "502 Bad Gateway";
+        if (std.mem.lastIndexOfScalar(u8, body_out, '\n')) |split| {
+            const code = std.mem.trim(u8, body_out[split + 1 ..], " \r\n");
+            if (code.len == 3) {
+                body_out = body_out[0..split];
+                status = try self.statusFromCode(code);
+            }
+        }
+        return .{ .status = status, .body = body_out };
+    }
+
+    fn statusFromCode(self: *Runtime, code: []const u8) ![]const u8 {
+        if (std.mem.eql(u8, code, "200")) return "200 OK";
+        if (std.mem.eql(u8, code, "201")) return "201 Created";
+        if (std.mem.eql(u8, code, "204")) return "204 No Content";
+        if (std.mem.eql(u8, code, "400")) return "400 Bad Request";
+        if (std.mem.eql(u8, code, "404")) return "404 Not Found";
+        if (std.mem.eql(u8, code, "409")) return "409 Conflict";
+        if (std.mem.eql(u8, code, "500")) return "500 Internal Server Error";
+        _ = self;
+        return "502 Bad Gateway";
+    }
+
     /// runsc list — the Worker's sandbox inventory (used for
     /// reconciliation: store Actors vs live containers).
     pub fn list(self: *Runtime) !ExecResult {

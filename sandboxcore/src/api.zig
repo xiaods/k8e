@@ -561,15 +561,28 @@ pub fn routeWithOrigin(
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
-    // Workbench proxy seam (KIP-35 D2): each sandbox's embedded LoopX
-    // Workbench becomes reachable at /w/{id}/ once Spike B wires the
-    // authenticated proxy through the core service.
+    // Workbench proxy (KIP-35 D2): /w/{id}/... proxies into the
+    // sandbox's embedded LoopX Workbench (:8796, supervised by sandboxd)
+    // through the Worker runtime's exec path. The proxy is transparent
+    // — the workbench's status and body pass through; transport failures
+    // (unknown Actor, dead sandbox) answer 502.
     if (std.mem.startsWith(u8, path, "/w/")) {
-        return errorResponse(
-            allocator,
-            "501 Not Implemented",
-            "workbench proxy not wired yet; lands with KIP-35 Spike B",
-        );
+        const rest = path["/w/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return notFound(allocator);
+        const id = rest[0..slash];
+        const wb_path = rest[slash..];
+        const rt_v = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+        // An Actor state check before the exec: a missing Actor answers
+        // 404 without invoking runsc.
+        if (store.actorState(id) == .missing) return notFound(allocator);
+        const wb = rt_v.workbenchRequest(id, method, wb_path, body) catch |err| switch (err) {
+            error.OutOfMemory => return oom(),
+            else => return errorResponse(allocator, "502 Bad Gateway", "workbench request failed"),
+        };
+        defer allocator.free(wb.body);
+        var resp = json(wb.status, wb.body);
+        resp.owned = true;
+        return resp;
     }
 
     return notFound(allocator);

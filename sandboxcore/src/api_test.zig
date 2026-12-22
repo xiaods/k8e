@@ -127,14 +127,26 @@ test "fleet index renders html" {
     try testing.expect(std.mem.indexOf(u8, index.body, "sb-000001") != null);
 }
 
-test "workbench proxy seam returns 501" {
+test "workbench proxy without a runtime answers 503" {
     var h = Harness.init();
     defer h.deinit();
 
     var resp = api.route(testing.allocator, &h.store, null, null, "GET", "/w/sb-000001/", "", 0);
     defer freeResp(&resp);
-    try testing.expectEqualStrings("501 Not Implemented", resp.status);
-    try testing.expect(std.mem.indexOf(u8, resp.body, "Spike B") != null);
+    try testing.expectEqualStrings("503 Service Unavailable", resp.status);
+}
+
+test "workbench proxy 404s an unknown Actor before invoking runsc" {
+    var h = Harness.init();
+    defer h.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), "/tmp/k8e-wb-404", "runsc", 10_000_000_000);
+    defer rt.deinit();
+
+    var resp = api.route(testing.allocator, &h.store, &rt, null, "GET", "/w/ac-999999/", "", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("404 Not Found", resp.status);
 }
 
 test "routing rejects unknown paths and wrong methods" {
