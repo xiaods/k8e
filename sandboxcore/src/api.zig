@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const images = @import("images.zig");
 const reconcile = @import("reconcile.zig");
 const runtime = @import("runtime.zig");
 const state = @import("state.zig");
@@ -79,6 +80,44 @@ pub const Response = struct {
 };
 
 const oom_body = "{\"error\":\"out of memory\"}";
+
+/// Image staging (standalone mode): unpacks an OCI rootfs tarball into
+/// the images directory so Actor bundles can use it as their rootfs.
+/// The stager is shared across handler threads (its calls are
+/// serialized internally); staging failures answer 502 with the last
+/// good image untouched.
+fn stageImage(
+    allocator: std.mem.Allocator,
+    st: ?*images.Stager,
+    body: []const u8,
+) Response {
+    const s = st orelse return errorResponse(allocator, "503 Service Unavailable", "image stager not attached");
+    const Parsed = struct { name: []const u8 = "", tarball: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.name.len == 0 or parsed.value.tarball.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name and tarball are required");
+    }
+    // Build the success body BEFORE staging: allocating it after a
+    // successful publish could fail and report 500 for an image that
+    // is already live (the name charset is validated, so embedding it
+    // here is safe). It is freed on every staging-failure return below
+    // and owned by the 201 Response on success.
+    const body_ok = std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\"}}", .{parsed.value.name}) catch return oom();
+    s.stage(parsed.value.name, parsed.value.tarball) catch |err| {
+        allocator.free(body_ok);
+        return switch (err) {
+            error.InvalidImageName => errorResponse(allocator, "400 Bad Request", "invalid image name"),
+            error.TarballUnreadable => errorResponse(allocator, "400 Bad Request", "tarball unreadable"),
+            error.UnpackFailed, error.UnpackTimedOut => errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
+            error.StagingWriteFailed => errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
+            error.OutOfMemory => oom(),
+        };
+    };
+    return json("201 Created", body_ok);
+}
 
 /// Worker reconciliation (standalone mode): reports the drift between
 /// the Actor state machine and `runsc list`. POST applies the safe
@@ -203,9 +242,29 @@ pub fn route(
     allocator: std.mem.Allocator,
     store: *state.Store,
     rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
     method: []const u8,
     path: []const u8,
     body: []const u8,
+    now_secs: i64,
+) Response {
+    return routeWithOrigin(allocator, store, rt, st, method, path, body, false, now_secs);
+}
+
+/// route() with whether the request carried an Origin header at all
+/// (presence, not value: even an empty Origin header counts, as
+/// browsers send one on POSTs; headerless non-browser clients pass).
+/// main.zig passes the parsed presence so the router itself can
+/// refuse browser-mediated writes: see /v1/images.
+pub fn routeWithOrigin(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin_present: bool,
     now_secs: i64,
 ) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
@@ -371,6 +430,25 @@ pub fn route(
             var resp = json("200 OK", msg);
             resp.mutated = true;
             return resp;
+        }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.eql(u8, path, "/v1/images")) {
+        if (std.mem.eql(u8, method, "POST")) {
+            // Staging replaces the rootfs future Actors boot by default,
+            // so a browser page must never drive it — not even a
+            // loopback one the user happens to visit: a malicious page
+            // could otherwise POST here (the request parses as JSON
+            // without a preflight-triggering Content-Type) and point
+            // the stager at a daemon-readable tarball. Browsers always
+            // send Origin on POSTs and no browser client of this route
+            // exists, so any present Origin is refused; requests
+            // without one (curl, the control plane) are unaffected.
+            if (origin_present) {
+                return errorResponse(allocator, "403 Forbidden", "cross-origin browser requests are not accepted");
+            }
+            return stageImage(allocator, st, body);
         }
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }

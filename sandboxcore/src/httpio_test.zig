@@ -42,6 +42,45 @@ test "readRequest parses single-read GET" {
     try testing.expectEqual(@as(usize, 0), req.body.len);
 }
 
+test "readRequest parses the Origin header" {
+    const allocator = testing.allocator;
+    const raw_req = "POST /v1/images HTTP/1.1\r\nHost: core\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}";
+
+    var rf = try ReqFile.init(raw_req);
+    defer rf.deinit();
+
+    const req = (try httpio.readRequest(allocator, rf.file.handle)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(req.alloc);
+    try testing.expectEqualStrings("https://evil.example", req.origin);
+    try testing.expect(req.origin_present);
+}
+
+test "readRequest reports a present-but-empty Origin as present" {
+    const allocator = testing.allocator;
+    const raw_req = "POST /v1/images HTTP/1.1\r\nHost: core\r\nOrigin:\r\nContent-Length: 2\r\n\r\n{}";
+
+    var rf = try ReqFile.init(raw_req);
+    defer rf.deinit();
+
+    const req = (try httpio.readRequest(allocator, rf.file.handle)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(req.alloc);
+    try testing.expectEqualStrings("", req.origin);
+    try testing.expect(req.origin_present);
+}
+
+test "readRequest reports no Origin when absent" {
+    const allocator = testing.allocator;
+    const raw_req = "POST /v1/images HTTP/1.1\r\nHost: core\r\nContent-Length: 2\r\n\r\n{}";
+
+    var rf = try ReqFile.init(raw_req);
+    defer rf.deinit();
+
+    const req = (try httpio.readRequest(allocator, rf.file.handle)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(req.alloc);
+    try testing.expectEqualStrings("", req.origin);
+    try testing.expect(!req.origin_present);
+}
+
 test "readRequest reassembles body split across reads" {
     const allocator = testing.allocator;
 

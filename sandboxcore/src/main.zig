@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const api = @import("api.zig");
+const images = @import("images.zig");
 const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const httpio = @import("httpio.zig");
@@ -49,7 +50,7 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     // through @enumFromInt.
     const Errno = std.posix.E;
     const Backing = @typeInfo(Errno).@"enum".tag_type;
-    return @enumFromInt(@as(Backing, @intCast(-signed)));
+    return @fromBackingInt(@intCast(@as(Backing, @intCast(-signed))));
 }
 
 pub fn main() !void {
@@ -106,6 +107,14 @@ pub fn main() !void {
     defer rt.deinit();
     std.log.info("standalone worker runtime ready (runsc: {s}, sandbox root: {s})", .{ rt.runsc, config.sandbox_root });
 
+    // Image stager: unpacks sandbox image tarballs into the images dir
+    // (the rootfs a Worker bundle consumes). Stateless per request.
+    var st = images.Stager.init(allocator, threaded_rt.io(), config.images_dir, null, config.runsc_timeout_ns) catch |err| {
+        std.log.err("image stager init failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer st.deinit();
+
     // Raw socket: create, bind, listen (sandboxd's proven loop), with the
     // syscall results decoded before any narrowing.
     const sock_rc = std.os.linux.socket(
@@ -159,7 +168,7 @@ pub fn main() !void {
             continue;
         }
         const client_fd_i32: i32 = @intCast(accepted);
-        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, &rt, client_fd_i32 }) catch {
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, &rt, &st, client_fd_i32 }) catch {
             _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
             continue;
         };
@@ -181,16 +190,16 @@ fn ignoreSigpipe() void {
     if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
 }
 
-fn handleConn(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, client_fd: i32) void {
+fn handleConn(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, st: *images.Stager, client_fd: i32) void {
     defer _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd)));
-    handleRequest(allocator, store, rt, client_fd) catch |err| {
+    handleRequest(allocator, store, rt, st, client_fd) catch |err| {
         std.log.err("request error: {s}", .{@errorName(err)});
     };
 }
 
 const persist_failed_body = "{\"error\":\"state persist failed; mutation not committed\"}";
 
-fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, client_fd: i32) !void {
+fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, st: *images.Stager, client_fd: i32) !void {
     const maybe = httpio.readRequest(allocator, client_fd) catch |err| switch (err) {
         error.TooLarge => {
             try writeResponse(client_fd, "413 Payload Too Large", "application/json", "{\"error\":\"request too large\"}");
@@ -205,7 +214,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.route(allocator, store, rt, req.method, req.path, req.body, nowSecs());
+    var resp = api.routeWithOrigin(allocator, store, rt, st, req.method, req.path, req.body, req.origin_present, nowSecs());
     defer if (resp.owned) allocator.free(resp.body);
 
     if (!resp.mutated) {

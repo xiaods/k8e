@@ -24,6 +24,10 @@ pub const state_dir = "/var/lib/k8e-sandbox";
 /// A request may override per Actor with "image".
 pub const default_rootfs = "/var/lib/k8e-sandbox/images/default";
 
+/// Staged sandbox images live under <images_dir>/<name>; POST /v1/images
+/// unpacks a tarball here atomically.
+pub const images_dir = "/var/lib/k8e-sandbox/images";
+
 /// Standalone sandboxes live under <sandbox_root>/<id>/ (bundle +
 /// checkpoint); runsc is resolved from --runsc-bin/RUNSC_BIN, the
 /// conventional /usr/local/bin, or PATH.
