@@ -83,8 +83,9 @@ const oom_body = "{\"error\":\"out of memory\"}";
 
 /// Image staging (standalone mode): unpacks an OCI rootfs tarball into
 /// the images directory so Actor bundles can use it as their rootfs.
-/// The stager is per-request (stateless); staging failures answer 502
-/// with the last good image untouched.
+/// The stager is shared across handler threads (its calls are
+/// serialized internally); staging failures answer 502 with the last
+/// good image untouched.
 fn stageImage(
     allocator: std.mem.Allocator,
     st: ?*images.Stager,
@@ -237,6 +238,23 @@ pub fn route(
     method: []const u8,
     path: []const u8,
     body: []const u8,
+    now_secs: i64,
+) Response {
+    return routeWithOrigin(allocator, store, rt, st, method, path, body, "", now_secs);
+}
+
+/// route() with the request's Origin header value ("" when absent, as
+/// non-browser clients send). main.zig passes the parsed header so the
+/// router itself can refuse browser-mediated writes: see /v1/images.
+pub fn routeWithOrigin(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin: []const u8,
     now_secs: i64,
 ) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
@@ -407,7 +425,21 @@ pub fn route(
     }
 
     if (std.mem.eql(u8, path, "/v1/images")) {
-        if (std.mem.eql(u8, method, "POST")) return stageImage(allocator, st, body);
+        if (std.mem.eql(u8, method, "POST")) {
+            // Staging replaces the rootfs future Actors boot by default,
+            // so a browser page must never drive it — not even a
+            // loopback one the user happens to visit: a malicious page
+            // could otherwise POST here (the request parses as JSON
+            // without a preflight-triggering Content-Type) and point
+            // the stager at a daemon-readable tarball. Browsers always
+            // send Origin on POSTs and no browser client of this route
+            // exists, so any present Origin is refused; requests
+            // without one (curl, the control plane) are unaffected.
+            if (origin.len != 0) {
+                return errorResponse(allocator, "403 Forbidden", "cross-origin browser requests are not accepted");
+            }
+            return stageImage(allocator, st, body);
+        }
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 

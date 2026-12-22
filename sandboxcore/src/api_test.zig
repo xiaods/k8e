@@ -528,6 +528,26 @@ test "POST /v1/images validates the body" {
     try std.testing.expect(std.mem.eql(u8, resp3.status, "400 Bad Request"));
 }
 
+test "POST /v1/images rejects a browser Origin but not non-browser callers" {
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var st = try images.Stager.init(testing.allocator, threaded.io(), "/tmp/k8e-route-images-origin", "tar", 30_000_000_000);
+    defer st.deinit();
+    const body = "{\"name\":\"x\",\"tarball\":\"/tmp/x\"}";
+
+    // Any present Origin means a browser drove this write: refused
+    // before the stager is consulted (503/400 would otherwise apply).
+    var resp = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, "https://evil.example", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("403 Forbidden", resp.status);
+
+    // No Origin (curl/control plane): preserved — here it reaches the
+    // stager and answers 400 for the missing tarball.
+    var no_origin = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, "", 0);
+    defer freeResp(&no_origin);
+    try testing.expectEqualStrings("400 Bad Request", no_origin.status);
+}
+
 test "POST /v1/images without a stager answers 503" {
     const resp = api.route(testing.allocator, store_holder.get(), null, null, "POST", "/v1/images", "{\"name\":\"x\",\"tarball\":\"/tmp/x\"}", 0);
     defer if (resp.owned) testing.allocator.free(resp.body);

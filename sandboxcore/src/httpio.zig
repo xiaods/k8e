@@ -31,6 +31,12 @@ pub const Request = struct {
     method: []const u8,
     path: []const u8,
     query: []const u8,
+    /// Value of the Origin header (first one), or "" when absent.
+    /// Browsers always send Origin on POSTs; non-browser clients
+    /// normally omit it. api.routeWithOrigin uses it to reject
+    /// browser-mediated writes to the image endpoint. Points into
+    /// `alloc`, like the other fields.
+    origin: []const u8 = "",
     body: []const u8,
     /// Full backing allocation: headers + the complete declared body (plus
     /// any pipelined bytes past it).
@@ -147,5 +153,21 @@ pub fn readRequest(allocator: std.mem.Allocator, fd: i32) !?Request {
     // declared body stay in the allocation but are not part of the body.
     const body = raw[body_start .. body_start + content_length];
 
-    return .{ .method = method, .path = path, .query = query, .body = body, .alloc = buf, .raw = raw };
+    // Origin, scanned in the assembled head only (a body line must not
+    // spoof it). First occurrence wins; slicing into `raw` keeps the
+    // usual alloc-lifetime invariant.
+    var origin: []const u8 = "";
+    {
+        var origin_lines = std.mem.splitScalar(u8, raw[0..header_end], '\n');
+        _ = origin_lines.next(); // request line
+        while (origin_lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+            if (std.ascii.startsWithIgnoreCase(trimmed, "origin:")) {
+                origin = std.mem.trim(u8, trimmed["origin:".len..], &std.ascii.whitespace);
+                break;
+            }
+        }
+    }
+
+    return .{ .method = method, .path = path, .query = query, .origin = origin, .body = body, .alloc = buf, .raw = raw };
 }
