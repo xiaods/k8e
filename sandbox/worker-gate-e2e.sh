@@ -4,7 +4,7 @@
 # cannot provide (they prove the runsc command surface; this proves
 # gVisor itself obeys it).
 #
-# Runs the core service binary (bin/k8e-sandbox-<arch>) as a local
+# Runs the core service binary (zig-out/bin/k8e-sandbox-<arch>) as a local
 # daemon and drives it through the same sequence the production paths
 # use:
 #
@@ -24,7 +24,8 @@
 #
 # Usage (Linux host, root or a user namespace with cgroup v2 delegation):
 #   sandbox/worker-gate-e2e.sh [CORE_BIN]
-#   CORE_BIN defaults to bin/k8e-sandbox-$(uname -m | sed x86_64->x86_64...).
+#   CORE_BIN defaults to zig-out/bin/k8e-sandbox-<triple> (the `zig build
+#   sandboxcore` output; see build.zig).
 # Env: GV_VERSION (gVisor release tag), RUNSC_BIN, WORKDIR.
 #
 # Findings are recorded in docs/kip-35-sandbox-core-service-workbench.md.
@@ -51,7 +52,7 @@ if [ "$(uname -s)" != "Linux" ]; then
   echo "binaries cross-compile everywhere but runsc only executes on Linux." >&2
   exit 1
 fi
-CORE_BIN="${1:-bin/$CORE_ARCH}"
+CORE_BIN="${1:-zig-out/bin/k8e-sandbox-$CORE_ARCH}"
 
 echo "== Worker gate E2E: arch=$ARCH core=$CORE_BIN runsc=$RUNSC_BIN"
 

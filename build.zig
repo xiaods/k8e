@@ -329,6 +329,11 @@ pub fn build(b: *std.Build) !void {
             .root_source_file = b.path("sandboxcore/src/main.zig"),
             .target = sandboxcore_target,
             .optimize = .ReleaseSafe,
+            // runtime.zig drives the sandbox through libc (std.c.getenv,
+            // opendir/readdir): without this the musl build fails with
+            // "dependency on libc must be explicitly specified". Mirrors
+            // sandboxcore/build.zig's standalone step.
+            .link_libc = true,
         });
         const sandboxcore_exe = b.addExecutable(.{
             .name = b.fmt("k8e-sandbox-{s}", .{triple}),
