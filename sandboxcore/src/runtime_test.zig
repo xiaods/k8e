@@ -472,3 +472,22 @@ test "workbenchRequest preserves upstream status, content type, and body newline
         }
     }
 }
+
+test "workbenchRequest treats a nonzero curl exit as transport failure" {
+    const base = try testBase(allocator, "workbench-exit");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Partial body with a success-looking suffix, but curl exits 7
+    // (connection failed): the suffix must not become a 200.
+    try fake.setExecStdout("partial\n200 text/plain");
+    try fake.setExitCode(7);
+    const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
+    defer wb.deinit(allocator);
+    try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+}

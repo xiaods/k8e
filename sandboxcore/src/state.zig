@@ -361,6 +361,19 @@ pub const Store = struct {
         allocator.free(rows);
     }
 
+    /// Whether the Actor exists and is bound to a tenant. Tenantless
+    /// records are warm-pool Actors awaiting claim: no tenant owns
+    /// their sandbox yet, so tenant-facing traffic (the workbench
+    /// proxy) must not be admitted to them before the claim binds.
+    pub fn actorAssigned(self: *Store, id: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) return rec.tenant_id.len > 0;
+        }
+        return false;
+    }
+
     pub fn actorState(self: *Store, id: []const u8) ActorState {
         self.mutex.lock();
         defer self.mutex.unlock();

@@ -42,6 +42,20 @@ test "readRequest parses single-read GET" {
     try testing.expectEqual(@as(usize, 0), req.body.len);
 }
 
+test "readRequest keeps later question marks in the query" {
+    const allocator = testing.allocator;
+    const raw_req = "GET /w/ac-000001/api?next=/a?b=1 HTTP/1.1\r\nHost: core\r\nContent-Length: 0\r\n\r\n";
+
+    var rf = try ReqFile.init(raw_req);
+    defer rf.deinit();
+
+    const req = (try httpio.readRequest(allocator, rf.file.handle)) orelse return error.TestUnexpectedResult;
+    defer allocator.free(req.alloc);
+
+    try testing.expectEqualStrings("/w/ac-000001/api", req.path);
+    try testing.expectEqualStrings("next=/a?b=1", req.query);
+}
+
 test "readRequest parses the Origin header" {
     const allocator = testing.allocator;
     const raw_req = "POST /v1/images HTTP/1.1\r\nHost: core\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{}";

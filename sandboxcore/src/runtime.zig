@@ -347,10 +347,10 @@ pub const Runtime = struct {
         path: []const u8,
         body: []const u8,
     ) !WorkbenchResponse {
-        // curl writes the workbench's response body to stdout; the
-        // status code goes to a file so the proxy can map it. A GET has
-        // no body (-X with a body on GET is what the workbench rejects).
-        // 11 fixed entries + the optional --data-binary pair = 13 max.
+        // curl writes the response body plus a "\n<code> <type>" suffix
+        // to stdout (see --write-out below). A GET has no body (-X with
+        // a body on GET is what the workbench rejects).
+        // 11 fixed entries + the optional --data-raw pair = 13 max.
         var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 13) catch return error.OutOfMemory;
         defer argv.deinit(self.allocator);
         argv.appendAssumeCapacity("exec");
@@ -369,7 +369,10 @@ pub const Runtime = struct {
         argv.appendAssumeCapacity("-X");
         argv.appendAssumeCapacity(method);
         if (body.len > 0) {
-            argv.appendAssumeCapacity("--data-binary");
+            // --data-raw, not --data-binary: the latter interprets a
+            // leading '@' as a file reference inside the sandbox, which
+            // would turn literal body bytes into a file read by curl.
+            argv.appendAssumeCapacity("--data-raw");
             argv.appendAssumeCapacity(body);
         }
         const url = try std.fmt.allocPrint(self.allocator, "http://127.0.0.1:8796{s}", .{path});
@@ -393,20 +396,29 @@ pub const Runtime = struct {
         var status_alloc: ?[]u8 = null;
         var content_type: []const u8 = "";
         var content_type_alloc: ?[]u8 = null;
-        if (std.mem.lastIndexOfScalar(u8, result.stdout, '\n')) |split| {
-            const suffix = std.mem.trim(u8, result.stdout[split + 1 ..], " \r\n");
-            const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
-            const code = suffix[0..space];
-            if (validHttpCode(code)) {
-                body_slice = result.stdout[0..split];
-                const mapped = try self.statusFromCode(code, &status_alloc);
-                errdefer if (status_alloc) |s| self.allocator.free(s);
-                status = mapped;
-                const ct = std.mem.trim(u8, suffix[space..], " \r\n");
-                if (ct.len > 0) {
-                    content_type_alloc = try self.allocator.dupe(u8, ct);
-                    errdefer if (content_type_alloc) |c| self.allocator.free(c);
-                    content_type = content_type_alloc.?;
+        // Function-scope cleanup: inner-block errdefers would be popped
+        // at block exit and miss a later failure (e.g. the body dupe
+        // below). On success these never fire — ownership of both
+        // allocations transfers to the caller with the response.
+        errdefer if (status_alloc) |s| self.allocator.free(s);
+        errdefer if (content_type_alloc) |c| self.allocator.free(c);
+        // A nonzero curl exit is a transport failure: never accept a
+        // (possibly partial) body's suffix as a successful status.
+        // Completed HTTP error responses exit 0 under curl (no --fail),
+        // so their status codes still pass through below.
+        if (result.exit_code == 0) {
+            if (std.mem.lastIndexOfScalar(u8, result.stdout, '\n')) |split| {
+                const suffix = std.mem.trim(u8, result.stdout[split + 1 ..], " \r\n");
+                const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
+                const code = suffix[0..space];
+                if (validHttpCode(code)) {
+                    body_slice = result.stdout[0..split];
+                    status = try self.statusFromCode(code, &status_alloc);
+                    const ct = std.mem.trim(u8, suffix[space..], " \r\n");
+                    if (ct.len > 0) {
+                        content_type_alloc = try self.allocator.dupe(u8, ct);
+                        content_type = content_type_alloc.?;
+                    }
                 }
             }
         }
@@ -667,10 +679,19 @@ pub const Runtime = struct {
         self.allocator.free(dup_argv);
     }
 
+    /// Retained call-history bound: diagnostics stay available without
+    /// unbounded growth when ordinary traffic (e.g. workbench proxy
+    /// requests) appends entries for the daemon's whole lifetime.
+    const max_retained_calls: usize = 1024;
+
     fn appendCall(self: *Runtime, call: Call) !void {
         self.calls_mutex.lock();
         defer self.calls_mutex.unlock();
         try self.calls.append(self.allocator, call);
+        while (self.calls.items.len > max_retained_calls) {
+            const evicted = self.calls.orderedRemove(0);
+            self.freeDupArgv(evicted.argv);
+        }
     }
 
     fn validateId(id: []const u8) !void {

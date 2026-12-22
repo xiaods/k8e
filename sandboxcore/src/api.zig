@@ -600,6 +600,16 @@ pub fn routeWithQuery(
         // An Actor state check before the exec: a missing Actor answers
         // 404 without invoking runsc.
         if (store.actorState(id) == .missing) return notFound(allocator);
+        // Hold the Actor's lifecycle gate across the proxy call so a
+        // claim/sleep/wake/delete cannot interleave with an admitted
+        // request, and refuse tenantless warm-pool Actors: no tenant
+        // owns them yet, and work admitted before a claim binds would
+        // be inherited by the claiming tenant.
+        store.lockActor(id);
+        defer store.unlockActor(id);
+        if (!store.actorAssigned(id)) {
+            return errorResponse(allocator, "403 Forbidden", "actor is not assigned to a tenant");
+        }
         // The workbench receives the full request target: the path
         // after /w/{id} plus "?query" only when a query was present
         // (a path-only target stays path-only).

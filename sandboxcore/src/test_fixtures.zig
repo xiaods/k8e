@@ -54,7 +54,7 @@ pub const Fake = struct {
             \\D=`dirname "$0"`
             \\printf '%s\n' "$*" >> "$D/calls.log"
             \\if [ -f "$D/fail-on" ] && [ "$1" = "`cat "$D/fail-on"`" ]; then exit 1; fi
-            \\if [ -f "$D/exit-code" ]; then exit `cat "$D/exit-code"`; fi
+            \\if [ "$1" != "exec" ] && [ -f "$D/exit-code" ]; then exit `cat "$D/exit-code"`; fi
             \\if [ "$1" = "kill" ]; then
             \\  if [ -f "$D/fail-on" ] && [ "$1" = "`cat "$D/fail-on"`" ]; then exit 1; fi
             \\  printf '%s\n' "$2" >> "$D/gone"
@@ -77,6 +77,7 @@ pub const Fake = struct {
             \\fi
             \\if [ "$1" = "exec" ]; then
             \\  if [ -f "$D/exec-stdout" ]; then cat "$D/exec-stdout"; else printf 'fake-stdout\n'; fi
+            \\  if [ -f "$D/exit-code" ]; then exit `cat "$D/exit-code"`; fi
             \\fi
             \\exit 0
             \\
