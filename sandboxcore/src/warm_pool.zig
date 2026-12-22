@@ -137,6 +137,23 @@ pub fn ensure(
             _ = store.deleteActor(scheduled.id) catch {};
             continue;
         }
+        // Prepare the post-startup names BEFORE any runtime effect:
+        // after a successful start, publication must not depend on a
+        // fresh allocation succeeding, or an OOM there would strand
+        // a running container under the warming marker forever
+        // (invisible to claim, count, and reclaim alike).
+        const ready_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ warm_prefix, now_secs }) catch {
+            rt.removeSandboxFiles(scheduled.id);
+            _ = store.deleteActor(scheduled.id) catch {};
+            return error.OutOfMemory;
+        };
+        defer allocator.free(ready_name);
+        const recovery_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ recovery_prefix, now_secs }) catch {
+            rt.removeSandboxFiles(scheduled.id);
+            _ = store.deleteActor(scheduled.id) catch {};
+            return error.OutOfMemory;
+        };
+        defer allocator.free(recovery_name);
         const rootfs = if (config.image.len > 0) config.image else rootfs_config.default_rootfs;
         rt.createBundle(scheduled.id, rootfs) catch |err| {
             // No container was created: remove partial bundle files
@@ -160,19 +177,28 @@ pub fn ensure(
             if (gone) {
                 rt.removeSandboxFiles(scheduled.id);
                 _ = store.deleteActor(scheduled.id) catch {};
-            } else if (std.fmt.allocPrint(allocator, "{s}{d}", .{ recovery_prefix, now_secs })) |rec_name| {
-                defer allocator.free(rec_name);
-                _ = store.bindActor(scheduled.id, "", rec_name, now_secs) catch {};
-            } else |_| {}
+            } else {
+                _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
+            }
             if (err == error.OutOfMemory) return error.OutOfMemory;
             continue;
         };
         // Startup succeeded: publish as ready warm membership under
-        // the gate. On allocation failure the record stays warming
-        // (tracked, non-claimable) and the caller sees OOM.
-        const ready_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ warm_prefix, now_secs }) catch return error.OutOfMemory;
-        defer allocator.free(ready_name);
-        if (!(store.bindActor(scheduled.id, "", ready_name, now_secs) catch return error.OutOfMemory)) continue;
+        // the gate using the pre-allocated name. bindActor can still
+        // fail allocating its internal copies; that failure gets the
+        // same verified cleanup as a failed start (stop, delete only
+        // once gone, else retain under the recovery marker) so a
+        // running Actor is never stranded under the warming marker.
+        if (!(store.bindActor(scheduled.id, "", ready_name, now_secs) catch false)) {
+            const gone = (rt.stop(scheduled.id) catch null) == .gone;
+            if (gone) {
+                rt.removeSandboxFiles(scheduled.id);
+                _ = store.deleteActor(scheduled.id) catch {};
+            } else {
+                _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
+            }
+            return error.OutOfMemory;
+        }
         started += 1;
     }
     return started;
@@ -194,6 +220,11 @@ pub fn claim(store: *state.Store, tenant_id: []const u8, name: []const u8, now_s
         const rows = try store.actorStatuses(store.allocator);
         defer state.Store.freeActorStatuses(store.allocator, rows);
         var best: ?[]const u8 = null;
+        // The scan must release the current candidate on every error
+        // exit (a later getActorCopy or replacement allocation can
+        // fail after best was set). Ownership moves to `id` below:
+        // best is nulled there so this errdefer cannot double-free.
+        errdefer if (best) |b| store.allocator.free(b);
         var best_created: i64 = std.math.maxInt(i64);
         for (rows) |row| {
             if (!std.mem.eql(u8, row.status, state.actor_running)) continue;
@@ -206,12 +237,17 @@ pub fn claim(store: *state.Store, tenant_id: []const u8, name: []const u8, now_s
             defer state.freeActorFields(store.allocator, rec);
             if (!isWarm(rec.tenant_id, rec.name)) continue;
             if (rec.created_at < best_created) {
+                // Allocate the replacement BEFORE freeing the current
+                // candidate: on allocation failure the errdefer above
+                // releases the still-valid best exactly once.
+                const replacement = try store.allocator.dupe(u8, row.id);
                 if (best) |prev| store.allocator.free(prev);
+                best = replacement;
                 best_created = rec.created_at;
-                best = try store.allocator.dupe(u8, row.id);
             }
         }
         const id = best orelse return null;
+        best = null;
         defer store.allocator.free(id);
 
         store.lockActor(id);

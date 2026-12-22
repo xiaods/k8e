@@ -210,3 +210,42 @@ test "failed warm start rolls back without leaving a claimable record" {
     defer state.Store.freeActorStatuses(allocator, rows);
     try std.testing.expectEqual(@as(usize, 0), rows.len);
 }
+
+test "allocation failure around startup never strands a warming Actor" {
+    // Sweep every allocation point ensure makes on its own allocator
+    // (warming/ready/recovery names). Whatever fails, no record may
+    // remain stuck in the warming state: each surviving Actor must
+    // be a published, claimable warm member, and a fully successful
+    // pass tops the pool up to size.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        const base = try fixtures.testBase(allocator, "pool-oom-success");
+        defer allocator.free(base);
+        var fake = try fixtures.Fake.create(allocator, base);
+        defer fake.deinit();
+        var threaded = try fixtures.ioForTests(allocator);
+        defer threaded.deinit();
+        var store = try seededStore();
+        defer store.deinit();
+        var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+        defer rt.deinit();
+
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        const started = warm_pool.ensure(failing.allocator(), &store, &rt, pool_config, 100) catch |err| blk: {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            break :blk null;
+        };
+        const rows = try store.actorStatuses(allocator);
+        defer state.Store.freeActorStatuses(allocator, rows);
+        for (rows) |row| {
+            const rec = (try store.getActorCopy(row.id)).?;
+            defer state.freeActorFields(allocator, rec);
+            try std.testing.expect(warm_pool.isWarm(rec.tenant_id, rec.name));
+        }
+        if (started) |n| {
+            try std.testing.expectEqual(pool_config.size, n);
+            try std.testing.expectEqual(pool_config.size, rows.len);
+            return;
+        }
+    }
+}
