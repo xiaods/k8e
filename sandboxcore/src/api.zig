@@ -37,6 +37,7 @@
 
 const std = @import("std");
 const config = @import("config.zig");
+const images = @import("images.zig");
 const reconcile = @import("reconcile.zig");
 const runtime = @import("runtime.zig");
 const state = @import("state.zig");
@@ -79,6 +80,35 @@ pub const Response = struct {
 };
 
 const oom_body = "{\"error\":\"out of memory\"}";
+
+/// Image staging (standalone mode): unpacks an OCI rootfs tarball into
+/// the images directory so Actor bundles can use it as their rootfs.
+/// The stager is per-request (stateless); staging failures answer 502
+/// with the last good image untouched.
+fn stageImage(
+    allocator: std.mem.Allocator,
+    st: ?*images.Stager,
+    body: []const u8,
+) Response {
+    const s = st orelse return errorResponse(allocator, "503 Service Unavailable", "image stager not attached");
+    const Parsed = struct { name: []const u8 = "", tarball: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.name.len == 0 or parsed.value.tarball.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name and tarball are required");
+    }
+    s.stage(parsed.value.name, parsed.value.tarball) catch |err| switch (err) {
+        error.InvalidImageName => return errorResponse(allocator, "400 Bad Request", "invalid image name"),
+        error.TarballUnreadable => return errorResponse(allocator, "400 Bad Request", "tarball unreadable"),
+        error.UnpackFailed, error.UnpackTimedOut => return errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
+        error.StagingWriteFailed => return errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
+        error.OutOfMemory => return oom(),
+    };
+    const body_ok = std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\"}}", .{parsed.value.name}) catch return oom();
+    return json("201 Created", body_ok);
+}
 
 /// Worker reconciliation (standalone mode): reports the drift between
 /// the Actor state machine and `runsc list`. POST applies the safe
@@ -203,6 +233,7 @@ pub fn route(
     allocator: std.mem.Allocator,
     store: *state.Store,
     rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
     method: []const u8,
     path: []const u8,
     body: []const u8,
@@ -372,6 +403,11 @@ pub fn route(
             resp.mutated = true;
             return resp;
         }
+        return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
+    }
+
+    if (std.mem.eql(u8, path, "/v1/images")) {
+        if (std.mem.eql(u8, method, "POST")) return stageImage(allocator, st, body);
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 

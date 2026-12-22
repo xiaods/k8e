@@ -55,6 +55,11 @@ pub fn build(b: *std.Build) void {
     const reconcile_mod = b.createModule(.{ .root_source_file = b.path("src/reconcile_test.zig"), .target = native, .link_libc = true });
     const reconcile_tests = b.addTest(.{ .root_module = reconcile_mod });
     test_step.dependOn(&b.addRunArtifact(reconcile_tests).step);
+
+    // Sandbox image staging (OCI rootfs unpack, KIP-35 Phase 1)
+    const images_mod = b.createModule(.{ .root_source_file = b.path("src/images_test.zig"), .target = native, .link_libc = true });
+    const images_tests = b.addTest(.{ .root_module = images_mod });
+    test_step.dependOn(&b.addRunArtifact(images_tests).step);
     const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 

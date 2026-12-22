@@ -282,7 +282,7 @@ test "POST /v1/reconcile heals through the route" {
 
     // One orphan to heal, plus the Actor's own container accounted for.
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const resp = api.route(allocator, &store, &rt, "POST", "/v1/reconcile", "", 0);
+    const resp = api.route(allocator, &store, &rt, null, "POST", "/v1/reconcile", "", 0);
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"healed\":1") != null);
@@ -305,7 +305,7 @@ test "GET /v1/reconcile reports without healing" {
     defer rt.deinit();
 
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const resp = api.route(allocator, &store, &rt, "GET", "/v1/reconcile", "", 0);
+    const resp = api.route(allocator, &store, &rt, null, "GET", "/v1/reconcile", "", 0);
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"healed\":0") != null);
@@ -325,7 +325,7 @@ test "GET /v1/reconcile reports without healing" {
 test "reconcile without a runtime answers 503" {
     var store = try seededStore();
     defer store.deinit();
-    const resp = api.route(allocator, &store, null, "GET", "/v1/reconcile", "", 0);
+    const resp = api.route(allocator, &store, null, null, "GET", "/v1/reconcile", "", 0);
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "503 Service Unavailable"));
 }

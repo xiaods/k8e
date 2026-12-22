@@ -179,6 +179,8 @@ pub fn chmod(path: []const u8, mode: u16) !void {
     if (std.c.chmod(c, mode) != 0) return error.BundleWriteFailed;
 }
 
+pub const mkdirp = runtime.mkdirp;
+
 pub fn ioForTests(alloc: std.mem.Allocator) !std.Io.Threaded {
     return std.Io.Threaded.init(alloc, .{});
 }
