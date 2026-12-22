@@ -633,3 +633,17 @@ test "POST /v1/warm-pool/reconcile tops up and reports" {
     defer if (resp2.owned) testing.allocator.free(resp2.body);
     try std.testing.expect(std.mem.indexOf(u8, resp2.body, "\"started\":0") != null);
 }
+
+test "POST /v1/actors rejects warm-pool reserved names" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+
+    const resp = api.route(testing.allocator, &store, null, null, "POST", "/v1/actors", "{\"tenantId\":\"\",\"name\":\"warm:evil\"}", 0);
+    defer if (resp.owned) testing.allocator.free(resp.body);
+    try std.testing.expect(std.mem.eql(u8, resp.status, "400 Bad Request"));
+    const rows = try store.actorStatuses(testing.allocator);
+    defer state.Store.freeActorStatuses(testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+}

@@ -6,7 +6,10 @@
 //! A warm Actor is a real running Actor in the store whose tenant is
 //! empty and whose name carries the pool marker — the same shape
 //! KIP-25 uses (pods labeled `state=warm` are not sessions until
-//! claimed). The pool owns three operations:
+//! claimed). An Actor still starting carries the warming marker
+//! instead: it occupies scheduling capacity but is invisible to
+//! claim/count/reclaim until startup succeeds and it is published
+//! under the ready marker. The pool owns three operations:
 //!
 //!   ensure()  — top the pool up to its target size (schedule warm
 //!               Actors through the Worker runtime, exactly like a
@@ -31,6 +34,33 @@ pub const Error = error{ OutOfMemory, RunscFailed };
 /// only free string once the tenant is stripped; the marker is what
 /// actorStatuses-based scans and the reconcile report see).
 pub const warm_prefix = "warm:";
+/// Marker for a scheduled Actor whose bundle/start has not succeeded
+/// yet. Deliberately NOT a `warm:` prefix match, so claim, reclaim,
+/// and the pool count all ignore it until ensure publishes it.
+pub const warming_prefix = "warming:";
+/// Marker for a startup failure whose container could not be
+/// confirmed gone: the record stays tracked for Worker reconciliation
+/// but is claimable by nobody and never reclaimed by the pool.
+pub const recovery_prefix = "warm-recovery:"; // not a `warm:` match
+
+/// Serializes concurrent ensure passes: the top-up decision (count,
+/// then schedule the shortfall) must be one pool-wide critical
+/// section or two racing passes both schedule against the same
+/// missing slots and overshoot the target. A plain atomic spinlock
+/// (std.Thread.Mutex is gone in the Zig versions built here, same
+/// constraint as the store's StoreLock); held across runtime calls,
+/// but it is the pool lock, never the store mutex.
+var ensure_lock: std.atomic.Mutex = .unlocked;
+
+fn lockEnsure() void {
+    while (!ensure_lock.tryLock()) {
+        std.Thread.yield() catch {};
+    }
+}
+
+fn unlockEnsure() void {
+    ensure_lock.unlock();
+}
 
 pub const Config = struct {
     /// The pool tops up to this many warm Actors.
@@ -41,15 +71,27 @@ pub const Config = struct {
     image: []const u8 = "",
 };
 
-/// Is this Actor record a warm-pool member? (Empty tenant + marker name.)
-pub fn isWarm(actor_status: state.Store.ActorStatus, name: []const u8) bool {
-    _ = actor_status;
-    return std.mem.startsWith(u8, name, warm_prefix);
+/// Is this Actor a published warm-pool member? (Empty tenant + the
+/// ready marker.) Tenant-ful records never match, so an ordinary
+/// session that happens to carry the prefix is not pool-owned here;
+/// the create route additionally reserves the prefix namespaces (see
+/// isReservedName) so ordinary tenant-less Actors cannot collide.
+pub fn isWarm(tenant_id: []const u8, name: []const u8) bool {
+    return tenant_id.len == 0 and std.mem.startsWith(u8, name, warm_prefix);
+}
+
+/// Are these pool-owned name namespaces reserved against ordinary
+/// Actor creation (ready, warming, and recovery markers)?
+pub fn isReservedName(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, warm_prefix) or
+        std.mem.startsWith(u8, name, warming_prefix) or
+        std.mem.startsWith(u8, name, recovery_prefix);
 }
 
 /// Warms `config.size - current_warm` new Actors through the runtime:
-/// schedule → bundle → start, then strip the tenant so the Actor is
-/// pool-owned. Scheduling failures are per-Actor: the pool tops up as
+/// schedule (under the warming marker) → bundle → start → publish
+/// under the ready marker, all under the Actor's lifecycle gate.
+/// Scheduling failures are per-Actor: the pool tops up as
 /// far as capacity allows and reports the shortfall, never fails the
 /// whole pass (a full Worker is a normal condition, not an error).
 pub fn ensure(
@@ -59,16 +101,24 @@ pub fn ensure(
     config: Config,
     now_secs: i64,
 ) Error!usize {
-    const current = try countForTest(store);
+    // One top-up decision at a time (see ensure_lock): count and
+    // schedule-the-shortfall must not interleave with a racing pass.
+    lockEnsure();
+    defer unlockEnsure();
+    const current = countForTest(store) catch return error.OutOfMemory;
     if (current >= config.size) return 0;
     const wanted = config.size - current;
 
     var started: usize = 0;
     var i: usize = 0;
     while (i < wanted) : (i += 1) {
-        const warm_name = try std.fmt.allocPrint(allocator, "{s}{d}", .{ warm_prefix, now_secs });
-        defer allocator.free(warm_name);
-        const scheduled = store.scheduleActor("", warm_name, now_secs) catch |err| switch (err) {
+        // Schedule under the warming marker: the record occupies
+        // capacity immediately (scheduleActor registers it running)
+        // but no scan can claim or reclaim it until startup succeeds
+        // and it is renamed to the ready marker below.
+        const warming_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ warming_prefix, now_secs }) catch return error.OutOfMemory;
+        defer allocator.free(warming_name);
+        const scheduled = store.scheduleActor("", warming_name, now_secs) catch |err| switch (err) {
             error.NoCapacity => break,
             else => return error.OutOfMemory,
         };
@@ -76,25 +126,53 @@ pub fn ensure(
             allocator.free(scheduled.id);
             allocator.free(scheduled.worker_id);
         }
+        // Same lifecycle coordination as the cold-create route: take
+        // the Actor's gate right after scheduling, re-validate under
+        // it, and hold it through startup and any cleanup.
+        store.lockActor(scheduled.id);
+        defer store.unlockActor(scheduled.id);
+        if (store.actorState(scheduled.id) != .running) {
+            // Concurrently deleted before the gate was acquired: the
+            // sandbox must not start without its record.
+            _ = store.deleteActor(scheduled.id) catch {};
+            continue;
+        }
         const rootfs = if (config.image.len > 0) config.image else rootfs_config.default_rootfs;
-        rt.createBundle(scheduled.id, rootfs) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                // The sandbox could not be created: the Actor never
-                // becomes warm — remove the scheduling and keep topping
-                // up with the next one (a bad image fails every Actor
-                // the same way; the shortfall reports it).
-                _ = store.deleteActor(scheduled.id) catch {};
-                continue;
-            },
+        rt.createBundle(scheduled.id, rootfs) catch |err| {
+            // No container was created: remove partial bundle files
+            // and the warming reservation (it must not linger as a
+            // claimable-looking running record, and must not count
+            // toward the pool target), then keep topping up — a bad
+            // image fails every Actor the same way and the shortfall
+            // reports it. OOM still cleans up before propagating.
+            rt.removeSandboxFiles(scheduled.id);
+            _ = store.deleteActor(scheduled.id) catch {};
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            continue;
         };
-        rt.start(scheduled.id) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
+        rt.start(scheduled.id) catch |err| {
+            // The container may exist: only release the scheduling
+            // slot once its absence is confirmed gone. If it cannot
+            // be confirmed, keep the record tracked for Worker
+            // reconciliation under the recovery marker — never
+            // claimable, never pool-reclaimed.
+            const gone = (rt.stop(scheduled.id) catch null) == .gone;
+            if (gone) {
+                rt.removeSandboxFiles(scheduled.id);
                 _ = store.deleteActor(scheduled.id) catch {};
-                continue;
-            },
+            } else if (std.fmt.allocPrint(allocator, "{s}{d}", .{ recovery_prefix, now_secs })) |rec_name| {
+                defer allocator.free(rec_name);
+                _ = store.bindActor(scheduled.id, "", rec_name, now_secs) catch {};
+            } else |_| {}
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            continue;
         };
+        // Startup succeeded: publish as ready warm membership under
+        // the gate. On allocation failure the record stays warming
+        // (tracked, non-claimable) and the caller sees OOM.
+        const ready_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ warm_prefix, now_secs }) catch return error.OutOfMemory;
+        defer allocator.free(ready_name);
+        if (!(store.bindActor(scheduled.id, "", ready_name, now_secs) catch return error.OutOfMemory)) continue;
         started += 1;
     }
     return started;
@@ -105,34 +183,53 @@ pub fn ensure(
 /// already running — the caller skips the cold-start path entirely.
 /// Returns null when the pool is empty (the caller cold-starts).
 pub fn claim(store: *state.Store, tenant_id: []const u8, name: []const u8, now_secs: i64) !?[]const u8 {
-    // The oldest warm Actor: the one with the smallest created_at among
-    // the warm-marked records (FIFO — the warmest, most settled one).
-    const rows = try store.actorStatuses(store.allocator);
-    defer state.Store.freeActorStatuses(store.allocator, rows);
-    var best: ?[]const u8 = null;
-    var best_created: i64 = std.math.maxInt(i64);
-    for (rows) |row| {
-        if (!std.mem.eql(u8, row.status, state.actor_running)) continue;
-        // The warm marker lives in the Actor's name; the inventory does
-        // not carry it, so look the record up by id.
-        const rec = (store.getActorCopy(row.id) catch null) orelse continue;
-        defer state.freeActorFields(store.allocator, rec);
-        if (rec.tenant_id.len != 0) continue;
-        if (!std.mem.startsWith(u8, rec.name, warm_prefix)) continue;
-        if (rec.created_at < best_created) {
-            best_created = rec.created_at;
-            best = try store.allocator.dupe(u8, row.id);
+    // Scan for the oldest warm Actor (FIFO — smallest created_at),
+    // re-validate it under its lifecycle gate, and only then bind.
+    // The re-validation is what makes the claim atomic: a candidate
+    // claimed, slept, or deleted between scan and gate is dropped
+    // and the scan restarts instead of rebinding another tenant's
+    // (or a dead) Actor. Each restart follows a state change that
+    // excludes the dropped candidate, so the loop terminates.
+    while (true) {
+        const rows = try store.actorStatuses(store.allocator);
+        defer state.Store.freeActorStatuses(store.allocator, rows);
+        var best: ?[]const u8 = null;
+        var best_created: i64 = std.math.maxInt(i64);
+        for (rows) |row| {
+            if (!std.mem.eql(u8, row.status, state.actor_running)) continue;
+            // The warm marker lives in the Actor's name; the inventory
+            // does not carry it, so look the record up by id. Missing
+            // records (deleted mid-scan) are skipped; allocation
+            // failure propagates instead of silently dropping a
+            // candidate.
+            const rec = (try store.getActorCopy(row.id)) orelse continue;
+            defer state.freeActorFields(store.allocator, rec);
+            if (!isWarm(rec.tenant_id, rec.name)) continue;
+            if (rec.created_at < best_created) {
+                if (best) |prev| store.allocator.free(prev);
+                best_created = rec.created_at;
+                best = try store.allocator.dupe(u8, row.id);
+            }
         }
-    }
-    const id = best orelse return null;
-    defer store.allocator.free(id);
+        const id = best orelse return null;
+        defer store.allocator.free(id);
 
-    // Bind the tenant and name under the Actor's lifecycle gate: the
-    // claim is atomic with respect to a racing delete/reconcile.
-    store.lockActor(id);
-    defer store.unlockActor(id);
-    if (!try store.bindActor(id, tenant_id, name, now_secs)) return null;
-    return try store.allocator.dupe(u8, id);
+        store.lockActor(id);
+        defer store.unlockActor(id);
+        const rec = (try store.getActorCopy(id)) orelse continue;
+        defer state.freeActorFields(store.allocator, rec);
+        if (!std.mem.eql(u8, rec.status, state.actor_running) or !isWarm(rec.tenant_id, rec.name)) continue;
+        // Allocate the returned id BEFORE the bind commits, so no
+        // allocation failure can strand a bound Actor behind an
+        // error the caller cannot attribute or persist.
+        const result = try store.allocator.dupe(u8, id);
+        errdefer store.allocator.free(result);
+        if (!try store.bindActor(id, tenant_id, name, now_secs)) {
+            store.allocator.free(result);
+            continue;
+        }
+        return result;
+    }
 }
 
 /// Reclaims warm Actors idle past the TTL: stop the sandbox, remove the
@@ -152,14 +249,20 @@ pub fn reclaim(
     var reclaimed: usize = 0;
     for (rows) |row| {
         if (!std.mem.eql(u8, row.status, state.actor_running)) continue;
-        const rec = (store.getActorCopy(row.id) catch null) orelse continue;
+        const rec = (store.getActorCopy(row.id) catch return error.OutOfMemory) orelse continue;
         defer state.freeActorFields(store.allocator, rec);
-        if (rec.tenant_id.len != 0) continue;
-        if (!std.mem.startsWith(u8, rec.name, warm_prefix)) continue;
+        if (!isWarm(rec.tenant_id, rec.name)) continue;
         if (now_secs - rec.last_transition_at < config.idle_ttl_secs) continue;
 
         store.lockActor(row.id);
         defer store.unlockActor(row.id);
+        // Re-validate under the gate (same rule as claim): an Actor
+        // claimed or transitioned since the scan must not be stopped
+        // and deleted from under its tenant.
+        const cur = (store.getActorCopy(row.id) catch return error.OutOfMemory) orelse continue;
+        defer state.freeActorFields(store.allocator, cur);
+        if (!std.mem.eql(u8, cur.status, state.actor_running) or !isWarm(cur.tenant_id, cur.name)) continue;
+        if (now_secs - cur.last_transition_at < config.idle_ttl_secs) continue;
         const outcome = rt.stop(row.id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue, // unverified: keep the Actor for the next pass
@@ -178,9 +281,9 @@ pub fn countForTest(store: *state.Store) !usize {
     var n: usize = 0;
     for (rows) |row| {
         if (!std.mem.eql(u8, row.status, state.actor_running)) continue;
-        const rec = (store.getActorCopy(row.id) catch null) orelse continue;
+        const rec = (try store.getActorCopy(row.id)) orelse continue;
         defer state.freeActorFields(store.allocator, rec);
-        if (rec.tenant_id.len == 0 and std.mem.startsWith(u8, rec.name, warm_prefix)) n += 1;
+        if (isWarm(rec.tenant_id, rec.name)) n += 1;
     }
     return n;
 }

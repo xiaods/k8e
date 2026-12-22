@@ -172,3 +172,41 @@ test "a claimed Actor is never reclaimed" {
     try std.testing.expectEqual(@as(usize, 1), reclaimed);
     try std.testing.expectEqual(state.ActorState.running, store.actorState(claimed));
 }
+
+test "a warming Actor is invisible to claim, count, and reclaim" {
+    var store = try seededStore();
+    defer store.deinit();
+    // A scheduled-but-not-started reservation (warming marker): it
+    // occupies capacity but is not pool membership yet.
+    const scheduled = try store.scheduleActor("", "warming:100", 100);
+    defer allocator.free(scheduled.id);
+    defer allocator.free(scheduled.worker_id);
+
+    try std.testing.expectEqual(@as(usize, 0), try warm_pool.countForTest(&store));
+    try std.testing.expect((try warm_pool.claim(&store, "t", "n", 200)) == null);
+}
+
+test "failed warm start rolls back without leaving a claimable record" {
+    const base = try fixtures.testBase(allocator, "pool-start-fail");
+    defer allocator.free(base);
+    var fake = try fixtures.Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+    var store = try seededStore();
+    defer store.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Every start fails; the stop-verification in the rollback sees
+    // no container, so each reservation is removed entirely: nothing
+    // started, nothing claimable, no record left behind.
+    try fake.failOn("start");
+    const started = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    try std.testing.expectEqual(@as(usize, 0), started);
+    try std.testing.expectEqual(@as(usize, 0), try warm_pool.countForTest(&store));
+    try std.testing.expect((try warm_pool.claim(&store, "t", "n", 200)) == null);
+    const rows = try store.actorStatuses(allocator);
+    defer state.Store.freeActorStatuses(allocator, rows);
+    try std.testing.expectEqual(@as(usize, 0), rows.len);
+}

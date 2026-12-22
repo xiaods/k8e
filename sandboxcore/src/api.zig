@@ -108,15 +108,23 @@ fn claimWarmActor(
         return errorResponse(allocator, "409 Conflict", "warm pool is empty; cold-start or retry after the next ensure pass");
     }
     defer allocator.free(claimed.?);
-    const rec = (store.getActorJSON(allocator, claimed.?) catch null) orelse return oom();
+    // The claim already bound the Actor in the store: a rendering
+    // failure after that point must still report the mutation so
+    // main.zig persists the binding instead of resurrecting the
+    // tenant-less warm record on restart.
+    const rec = (store.getActorJSON(allocator, claimed.?) catch null) orelse {
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
     var resp = json("200 OK", rec);
     resp.mutated = true;
     return resp;
 }
 
-/// Warm pool pass (standalone mode): top the pool up to its target and
-/// reclaim warm Actors idle past the TTL. Intended for the daemon's
-/// periodic tick, not per-request.
+/// Warm pool pass (standalone mode): reclaim warm Actors idle past
+/// the TTL, then top the pool up to its target. Intended for the
+/// daemon's periodic tick, not per-request.
 fn warmPoolReconcile(
     allocator: std.mem.Allocator,
     store: *state.Store,
@@ -125,15 +133,41 @@ fn warmPoolReconcile(
 ) Response {
     const r = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
     const cfg = warm_pool.Config{};
-    const started = warm_pool.ensure(allocator, store, r, cfg, now_secs) catch |err| switch (err) {
-        error.OutOfMemory => return oom(),
-        error.RunscFailed => return errorResponse(allocator, "502 Bad Gateway", "runsc failed during warm-up"),
-    };
+    // Error responses after the pass may have partially mutated the
+    // store (started some Actors, reclaimed others, rolled some
+    // back): report mutated=true so main.zig persists whatever
+    // partial progress stands, same as the create rollback paths.
+    // Reclaim runs first so expired Actors free their scheduling
+    // capacity before the top-up counts and schedules against it.
     const reclaimed = warm_pool.reclaim(allocator, store, r, cfg, now_secs) catch |err| switch (err) {
-        error.OutOfMemory => return oom(),
-        error.RunscFailed => return errorResponse(allocator, "502 Bad Gateway", "runsc failed during reclaim"),
+        error.OutOfMemory => {
+            var resp = oom();
+            resp.mutated = true;
+            return resp;
+        },
+        error.RunscFailed => {
+            var resp = errorResponse(allocator, "502 Bad Gateway", "runsc failed during reclaim");
+            resp.mutated = true;
+            return resp;
+        },
     };
-    const body = std.fmt.allocPrint(allocator, "{{\"started\":{d},\"reclaimed\":{d},\"size\":{d}}}", .{ started, reclaimed, cfg.size }) catch return oom();
+    const started = warm_pool.ensure(allocator, store, r, cfg, now_secs) catch |err| switch (err) {
+        error.OutOfMemory => {
+            var resp = oom();
+            resp.mutated = true;
+            return resp;
+        },
+        error.RunscFailed => {
+            var resp = errorResponse(allocator, "502 Bad Gateway", "runsc failed during warm-up");
+            resp.mutated = true;
+            return resp;
+        },
+    };
+    const body = std.fmt.allocPrint(allocator, "{{\"started\":{d},\"reclaimed\":{d},\"size\":{d}}}", .{ started, reclaimed, cfg.size }) catch {
+        var resp = oom();
+        resp.mutated = true;
+        return resp;
+    };
     var resp = json("200 OK", body);
     // The pool pass starts/stops sandboxes and mutates Actor records.
     resp.mutated = true;
@@ -661,6 +695,12 @@ fn createActor(
     }
     if (req.name.len == 0) {
         return errorResponse(allocator, "400 Bad Request", "name is required");
+    }
+    // The warm-pool name namespaces are reserved: an ordinary
+    // tenant-less Actor carrying one would be indistinguishable from
+    // pool membership and could be claimed or TTL-reclaimed.
+    if (warm_pool.isReservedName(req.name)) {
+        return errorResponse(allocator, "400 Bad Request", "name is reserved for warm pool actors");
     }
 
     const scheduled = store.scheduleActor(req.tenantId, req.name, now_secs) catch |err| switch (err) {
