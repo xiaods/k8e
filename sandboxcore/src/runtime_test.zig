@@ -423,7 +423,7 @@ test "workbenchRequest splits curl's status suffix from the body" {
         for (calls) |line| allocator.free(line);
         allocator.free(calls);
     }
-    try std.testing.expect(std.mem.indexOf(u8, calls[0], "exec ac-000001 /usr/local/bin/curl") != null);
+    try std.testing.expect(std.mem.indexOf(u8, calls[0], "exec ac-000001 /usr/bin/curl") != null);
     // The write-out arg carries a real newline, so the fake's log line
     // for this call is split: the URL lands on a later fragment.
     var saw_url = false;

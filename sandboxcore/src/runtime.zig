@@ -355,7 +355,7 @@ pub const Runtime = struct {
         defer argv.deinit(self.allocator);
         argv.appendAssumeCapacity("exec");
         argv.appendAssumeCapacity(id);
-        argv.appendAssumeCapacity("/usr/local/bin/curl");
+        argv.appendAssumeCapacity("/usr/bin/curl");
         argv.appendAssumeCapacity("-s");
         argv.appendAssumeCapacity("-o");
         argv.appendAssumeCapacity("-");

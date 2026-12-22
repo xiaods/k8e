@@ -607,6 +607,10 @@ pub fn routeWithQuery(
         // be inherited by the claiming tenant.
         store.lockActor(id);
         defer store.unlockActor(id);
+        // Re-check existence under the gate: the Actor may have been
+        // deleted between the pre-gate check and this lock, and 404 must
+        // beat the assignment refusal for a record that is already gone.
+        if (store.actorState(id) == .missing) return notFound(allocator);
         if (!store.actorAssigned(id)) {
             return errorResponse(allocator, "403 Forbidden", "actor is not assigned to a tenant");
         }
