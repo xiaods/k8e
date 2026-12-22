@@ -537,13 +537,13 @@ test "POST /v1/images rejects a browser Origin but not non-browser callers" {
 
     // Any present Origin means a browser drove this write: refused
     // before the stager is consulted (503/400 would otherwise apply).
-    var resp = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, "https://evil.example", 0);
+    var resp = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, true, 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("403 Forbidden", resp.status);
 
     // No Origin (curl/control plane): preserved — here it reaches the
     // stager and answers 400 for the missing tarball.
-    var no_origin = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, "", 0);
+    var no_origin = api.routeWithOrigin(testing.allocator, store_holder.get(), null, &st, "POST", "/v1/images", body, false, 0);
     defer freeResp(&no_origin);
     try testing.expectEqualStrings("400 Bad Request", no_origin.status);
 }

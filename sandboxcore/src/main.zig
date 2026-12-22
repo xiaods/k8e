@@ -214,7 +214,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.routeWithOrigin(allocator, store, rt, st, req.method, req.path, req.body, req.origin, nowSecs());
+    var resp = api.routeWithOrigin(allocator, store, rt, st, req.method, req.path, req.body, req.origin_present, nowSecs());
     defer if (resp.owned) allocator.free(resp.body);
 
     if (!resp.mutated) {

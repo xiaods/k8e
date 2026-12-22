@@ -100,14 +100,22 @@ fn stageImage(
     if (parsed.value.name.len == 0 or parsed.value.tarball.len == 0) {
         return errorResponse(allocator, "400 Bad Request", "name and tarball are required");
     }
-    s.stage(parsed.value.name, parsed.value.tarball) catch |err| switch (err) {
-        error.InvalidImageName => return errorResponse(allocator, "400 Bad Request", "invalid image name"),
-        error.TarballUnreadable => return errorResponse(allocator, "400 Bad Request", "tarball unreadable"),
-        error.UnpackFailed, error.UnpackTimedOut => return errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
-        error.StagingWriteFailed => return errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
-        error.OutOfMemory => return oom(),
-    };
+    // Build the success body BEFORE staging: allocating it after a
+    // successful publish could fail and report 500 for an image that
+    // is already live (the name charset is validated, so embedding it
+    // here is safe). It is freed on every staging-failure return below
+    // and owned by the 201 Response on success.
     const body_ok = std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\"}}", .{parsed.value.name}) catch return oom();
+    s.stage(parsed.value.name, parsed.value.tarball) catch |err| {
+        allocator.free(body_ok);
+        return switch (err) {
+            error.InvalidImageName => errorResponse(allocator, "400 Bad Request", "invalid image name"),
+            error.TarballUnreadable => errorResponse(allocator, "400 Bad Request", "tarball unreadable"),
+            error.UnpackFailed, error.UnpackTimedOut => errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
+            error.StagingWriteFailed => errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
+            error.OutOfMemory => oom(),
+        };
+    };
     return json("201 Created", body_ok);
 }
 
@@ -240,12 +248,14 @@ pub fn route(
     body: []const u8,
     now_secs: i64,
 ) Response {
-    return routeWithOrigin(allocator, store, rt, st, method, path, body, "", now_secs);
+    return routeWithOrigin(allocator, store, rt, st, method, path, body, false, now_secs);
 }
 
-/// route() with the request's Origin header value ("" when absent, as
-/// non-browser clients send). main.zig passes the parsed header so the
-/// router itself can refuse browser-mediated writes: see /v1/images.
+/// route() with whether the request carried an Origin header at all
+/// (presence, not value: even an empty Origin header counts, as
+/// browsers send one on POSTs; headerless non-browser clients pass).
+/// main.zig passes the parsed presence so the router itself can
+/// refuse browser-mediated writes: see /v1/images.
 pub fn routeWithOrigin(
     allocator: std.mem.Allocator,
     store: *state.Store,
@@ -254,7 +264,7 @@ pub fn routeWithOrigin(
     method: []const u8,
     path: []const u8,
     body: []const u8,
-    origin: []const u8,
+    origin_present: bool,
     now_secs: i64,
 ) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
@@ -435,7 +445,7 @@ pub fn routeWithOrigin(
             // send Origin on POSTs and no browser client of this route
             // exists, so any present Origin is refused; requests
             // without one (curl, the control plane) are unaffected.
-            if (origin.len != 0) {
+            if (origin_present) {
                 return errorResponse(allocator, "403 Forbidden", "cross-origin browser requests are not accepted");
             }
             return stageImage(allocator, st, body);

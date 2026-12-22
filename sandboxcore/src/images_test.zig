@@ -267,9 +267,19 @@ test "concurrent staging of one name serializes" {
     defer allocator.free(base);
     var threaded = try fixtures.ioForTests(allocator);
     defer threaded.deinit();
-    const v1 = try makeTarball(&threaded, base, &.{.{ "version", "1\n" }});
+    // Separate fixture bases per archive: makeTarball packs
+    // `{base}/tree` into `{base}/img.tar`, so sharing one base would
+    // let v2 overwrite v1 before the threads even start and the
+    // "competing archives" test would stage the same tarball twice.
+    const base1 = try std.fmt.allocPrint(allocator, "{s}/v1base", .{base});
+    defer allocator.free(base1);
+    try images.mkdirp(base1);
+    const v1 = try makeTarball(&threaded, base1, &.{ .{ "version", "1\n" }, .{ "release", "one\n" } });
     defer allocator.free(v1);
-    const v2 = try makeTarball(&threaded, base, &.{.{ "version", "2\n" }});
+    const base2 = try std.fmt.allocPrint(allocator, "{s}/v2base", .{base});
+    defer allocator.free(base2);
+    try images.mkdirp(base2);
+    const v2 = try makeTarball(&threaded, base2, &.{ .{ "version", "2\n" }, .{ "release", "two\n" } });
     defer allocator.free(v2);
 
     var st = try stagerFor(base, &threaded);
@@ -294,16 +304,65 @@ test "concurrent staging of one name serializes" {
     try std.testing.expect(c1.err == null);
     try std.testing.expect(c2.err == null);
 
-    // Exactly one complete image won; the content is one of the two
-    // tarballs, never a mixture.
+    // Exactly one complete image won: both versioned files must come
+    // from the same tarball, never a mixture of the two.
     const image = try st.imagePath("default");
     defer allocator.free(image);
     const version = try std.fmt.allocPrint(allocator, "{s}/version", .{image});
     defer allocator.free(version);
-    const content = try fixtures.readFile(allocator, version, 64);
-    defer allocator.free(content);
-    try std.testing.expect(std.mem.eql(u8, content, "1\n") or std.mem.eql(u8, content, "2\n"));
+    const v_content = try fixtures.readFile(allocator, version, 64);
+    defer allocator.free(v_content);
+    const release = try std.fmt.allocPrint(allocator, "{s}/release", .{image});
+    defer allocator.free(release);
+    const r_content = try fixtures.readFile(allocator, release, 64);
+    defer allocator.free(r_content);
+    const pair_v1 = std.mem.eql(u8, v_content, "1\n") and std.mem.eql(u8, r_content, "one\n");
+    const pair_v2 = std.mem.eql(u8, v_content, "2\n") and std.mem.eql(u8, r_content, "two\n");
+    try std.testing.expect(pair_v1 or pair_v2);
     try std.testing.expectEqual(@as(usize, 1), st.staged.items.len);
+}
+
+test "init restores a backup image whose published path is missing" {
+    const base = try fixtures.testBase(allocator, "stage-restore");
+    defer allocator.free(base);
+    const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
+    defer allocator.free(images_dir);
+    try images.mkdirp(images_dir);
+
+    // An interrupted fallback publish: the last good tree sits in the
+    // backup namespace and the published path is gone.
+    const backup = try std.fmt.allocPrint(allocator, "{s}/default+backup+7", .{images_dir});
+    defer allocator.free(backup);
+    try images.mkdirp(backup);
+    const marker = try std.fmt.allocPrint(allocator, "{s}/marker", .{backup});
+    defer allocator.free(marker);
+    try fixtures.writeFile(marker, "good\n");
+
+    // A stale backup beside a live published image is deleted instead
+    // (the publish landed; the crash came before cleanup).
+    const live = try std.fmt.allocPrint(allocator, "{s}/other", .{images_dir});
+    defer allocator.free(live);
+    try images.mkdirp(live);
+    const stale = try std.fmt.allocPrint(allocator, "{s}/other+backup+3", .{images_dir});
+    defer allocator.free(stale);
+    try images.mkdirp(stale);
+
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+
+    const restored = try std.fmt.allocPrint(allocator, "{s}/default/marker", .{images_dir});
+    defer allocator.free(restored);
+    const content = try fixtures.readFile(allocator, restored, 64);
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("good\n", content);
+
+    var buf: [512]u8 = undefined;
+    const stale_c = images.cstr(&buf, stale) orelse return error.StagingWriteFailed;
+    try std.testing.expect(std.c.access(stale_c, 0) != 0);
+    const live_c = images.cstr(&buf, live) orelse return error.StagingWriteFailed;
+    try std.testing.expect(std.c.access(live_c, 0) == 0);
 }
 
 test "an unreadable tarball answers TarballUnreadable" {

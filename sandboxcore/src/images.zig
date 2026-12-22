@@ -69,7 +69,7 @@ pub const Stager = struct {
         unpack_bin: ?[]const u8,
         timeout_ns: u64,
     ) !Stager {
-        return .{
+        var stager: Stager = .{
             .allocator = allocator,
             .io = io,
             .images_dir = try allocator.dupe(u8, images_dir),
@@ -80,6 +80,61 @@ pub const Stager = struct {
             .timeout_ns = timeout_ns,
             .staged = try std.ArrayList([]u8).initCapacity(allocator, 0),
         };
+        // Recover a previous image left in the backup namespace by an
+        // interrupted fallback publish (see restoreBackups).
+        stager.restoreBackups();
+        return stager;
+    }
+
+    /// Best-effort startup recovery for interrupted publishes: a
+    /// `<name>+backup+N` tree whose published path is missing is an
+    /// image that was renamed aside but never replaced — put it back.
+    /// One whose published path exists is stale (the publish landed,
+    /// crash came before backup cleanup) — delete it. Anything else
+    /// is left alone. Runs once from init, before serving.
+    fn restoreBackups(self: *Stager) void {
+        const dir_c = dupeZ(self.allocator, self.images_dir) catch return;
+        defer self.allocator.free(dir_c);
+        const dir = std.c.opendir(dir_c) orelse return;
+        var names = std.ArrayList([]u8).initCapacity(self.allocator, 0) catch {
+            _ = std.c.closedir(dir);
+            return;
+        };
+        defer {
+            for (names.items) |n| self.allocator.free(n);
+            names.deinit(self.allocator);
+        }
+        while (std.c.readdir(dir)) |entry| {
+            const entry_name: [*:0]const u8 = @ptrCast(&entry.name);
+            const entry_slice = std.mem.span(entry_name);
+            const duped = self.allocator.dupe(u8, entry_slice) catch continue;
+            names.append(self.allocator, duped) catch {
+                self.allocator.free(duped);
+                continue;
+            };
+        }
+        _ = std.c.closedir(dir);
+
+        for (names.items) |name| {
+            const plus = std.mem.indexOfScalar(u8, name, '+') orelse continue;
+            if (!std.mem.startsWith(u8, name[plus + 1 ..], "backup+")) continue;
+            const base = name[0..plus];
+            validateName(base) catch continue;
+            const backup_path = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.images_dir, name }) catch continue;
+            defer self.allocator.free(backup_path);
+            const published = self.imagePath(base) catch continue;
+            defer self.allocator.free(published);
+            const exists = pathExists(self.allocator, published) catch false;
+            if (!exists) {
+                if (!renamePath(self.allocator, backup_path, published)) {
+                    std.log.warn("could not restore backup image {s} to {s}", .{ backup_path, published });
+                }
+            } else {
+                removeTree(self.allocator, backup_path) catch {
+                    std.log.warn("stale backup image left at {s}; remove manually", .{backup_path});
+                };
+            }
+        }
     }
 
     pub fn deinit(self: *Stager) void {
@@ -137,6 +192,27 @@ pub const Stager = struct {
         // this counter after a restart; failure here aborts before the
         // live image is touched.
         removeTree(self.allocator, tmp) catch return error.StagingWriteFailed;
+
+        // Everything fallible that does not clean up tmp itself happens
+        // BEFORE the scratch tree is created: whether a previous image
+        // exists (the publish step needs it) and the diagnostic-name
+        // bookkeeping are both prepared here, so neither an existence
+        // check nor a post-publish allocation can strand tmp or report
+        // failure after the new image is already live.
+        const have_old = try pathExists(self.allocator, dir);
+        var pending_name: ?[]u8 = null;
+        errdefer if (pending_name) |rec| self.allocator.free(rec);
+        var already_staged = false;
+        for (self.staged.items) |existing| {
+            if (std.mem.eql(u8, existing, name)) {
+                already_staged = true;
+                break;
+            }
+        }
+        if (!already_staged) {
+            pending_name = try self.allocator.dupe(u8, name);
+            try self.staged.ensureTotalCapacity(self.allocator, self.staged.items.len + 1);
+        }
         try mkdirp(tmp);
 
         // tar -xf <tarball> -C <tmp>: the same unpack Spike C used for
@@ -169,48 +245,57 @@ pub const Stager = struct {
         }
 
         // Publish, preserving the previous image until the new tree is
-        // in place: rename(tmp -> dir) onto a non-empty directory fails,
-        // so the old tree is first renamed aside to `backup` (same
-        // filesystem, atomic), tmp renamed into the path, and only then
-        // the backup deleted. A failed publish rename rolls the backup
-        // back; if the rollback also fails the backup is left in place
-        // (it is not a valid image name, so nothing boots from it by
-        // accident) for operator recovery instead of being deleted.
-        const have_old = try pathExists(self.allocator, dir);
-        if (have_old) {
-            removeTree(self.allocator, backup) catch {
-                removeTree(self.allocator, tmp) catch {};
-                return error.StagingWriteFailed;
+        // in place. Preferred path (Linux): renameat2(RENAME_EXCHANGE)
+        // swaps tmp and dir atomically — the published path never goes
+        // missing, and an interruption lands on either the complete old
+        // or the complete new tree. The swap puts the old tree at tmp,
+        // which is then deleted. Fallback (exchange unsupported):
+        // rename(tmp -> dir) onto a non-empty directory fails, so the
+        // old tree is first renamed aside to `backup` (same filesystem,
+        // atomic), tmp renamed into the path, and only then the backup
+        // deleted; a failed publish rename rolls the backup back (left
+        // in place for restoreBackups/operator recovery if rollback
+        // also fails — `+backup` is not a bootable name).
+        if (have_old and tryExchange(self.allocator, tmp, dir)) {
+            removeTree(self.allocator, tmp) catch {
+                std.log.warn("stale previous image left at {s}; remove manually", .{tmp});
             };
-            if (!renamePath(self.allocator, dir, backup)) {
+        } else {
+            if (have_old) {
+                removeTree(self.allocator, backup) catch {
+                    removeTree(self.allocator, tmp) catch {};
+                    return error.StagingWriteFailed;
+                };
+                if (!renamePath(self.allocator, dir, backup)) {
+                    removeTree(self.allocator, tmp) catch {};
+                    return error.StagingWriteFailed;
+                }
+            }
+            if (!renamePath(self.allocator, tmp, dir)) {
+                if (have_old) _ = renamePath(self.allocator, backup, dir);
                 removeTree(self.allocator, tmp) catch {};
                 return error.StagingWriteFailed;
             }
-        }
-        if (!renamePath(self.allocator, tmp, dir)) {
-            if (have_old) _ = renamePath(self.allocator, backup, dir);
-            removeTree(self.allocator, tmp) catch {};
-            return error.StagingWriteFailed;
-        }
-        if (have_old) {
-            // The new image is already live; a failed backup cleanup
-            // only wastes disk in the scratch namespace, so warn rather
-            // than fail an accomplished publish.
-            removeTree(self.allocator, backup) catch {
-                std.log.warn("stale backup image left at {s}; remove manually", .{backup});
-            };
+            if (have_old) {
+                // The new image is already live; a failed backup cleanup
+                // only wastes disk in the scratch namespace, so warn
+                // rather than fail an accomplished publish.
+                removeTree(self.allocator, backup) catch {
+                    std.log.warn("stale backup image left at {s}; remove manually", .{backup});
+                };
+            }
         }
 
-        // Record the name once (restaging must not grow the list with
-        // duplicates on every publish).
-        for (self.staged.items) |existing| {
-            if (std.mem.eql(u8, existing, name)) return;
+        // Record the name (prepared before unpacking, capacity
+        // reserved): publishing already succeeded, so an append
+        // failure here must not turn the stage into a reported error.
+        if (pending_name) |rec| {
+            pending_name = null;
+            self.staged.append(self.allocator, rec) catch {
+                self.allocator.free(rec);
+                std.log.warn("could not record staged image name {s}", .{name});
+            };
         }
-        const recorded = self.allocator.dupe(u8, name) catch return error.OutOfMemory;
-        self.staged.append(self.allocator, recorded) catch |err| {
-            self.allocator.free(recorded);
-            return err;
-        };
     }
 
     fn validateName(name: []const u8) !void {
@@ -289,6 +374,20 @@ fn renamePath(allocator: std.mem.Allocator, from: []const u8, to: []const u8) bo
     const to_c = dupeZ(allocator, to) catch return false;
     defer allocator.free(to_c);
     return std.c.rename(from_c, to_c) == 0;
+}
+
+/// Atomically exchanges two existing paths (renameat2 RENAME_EXCHANGE,
+/// Linux only — the production target). False everywhere else and on
+/// any filesystem that rejects the exchange, so callers fall back to
+/// the backup-swap sequence; a failed exchange changes nothing.
+fn tryExchange(allocator: std.mem.Allocator, a: []const u8, b: []const u8) bool {
+    if (builtin.os.tag != .linux) return false;
+    const a_c = dupeZ(allocator, a) catch return false;
+    defer allocator.free(a_c);
+    const b_c = dupeZ(allocator, b) catch return false;
+    defer allocator.free(b_c);
+    const rc = std.os.linux.renameat2(std.c.AT.FDCWD, a_c, std.c.AT.FDCWD, b_c, .{ .EXCHANGE = true });
+    return @as(isize, @bitCast(rc)) >= 0;
 }
 
 /// Recursively removes the tree at `path` (file, symlink, or directory)
