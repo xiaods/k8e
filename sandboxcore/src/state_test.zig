@@ -214,21 +214,28 @@ test "snapshot sequence is monotonic and stale snapshots are detected" {
 test "listHTML renders the fleet index with workbench links" {
     var store = state.Store.init(testing.allocator);
     defer store.deinit();
-    const id = try store.create("web", "t", 3);
-    defer testing.allocator.free(id);
+    const wid = try store.createWorker(1, 0);
+    defer testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "web", 3);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
 
     const html = try store.listHTML(testing.allocator);
     defer testing.allocator.free(html);
     try testing.expect(std.mem.indexOf(u8, html, "<h1>k8e-sandbox core</h1>") != null);
     try testing.expect(std.mem.indexOf(u8, html, "<td>web</td>") != null);
-    try testing.expect(std.mem.indexOf(u8, html, "<a href=\"/w/sb-000001/\">workbench</a>") != null);
+    // The link uses the Actor id space the /w/{id} route resolves.
+    try testing.expect(std.mem.indexOf(u8, html, "<a href=\"/w/ac-000001/\">workbench</a>") != null);
 }
 
 test "listHTML escapes html-sensitive characters" {
     var store = state.Store.init(testing.allocator);
     defer store.deinit();
-    const id = try store.create("<b>&amp;", "", 1);
-    defer testing.allocator.free(id);
+    const wid = try store.createWorker(1, 0);
+    defer testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("", "<b>&amp;", 1);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
 
     const html = try store.listHTML(testing.allocator);
     defer testing.allocator.free(html);

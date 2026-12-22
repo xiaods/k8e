@@ -25,7 +25,8 @@
 //!   POST   /v1/actors/{id}/sleep  running -> sleeping (checkpoint recorded)
 //!   POST   /v1/actors/{id}/wake   sleeping -> running (any Worker with room)
 //!   DELETE /v1/actors/{id}      remove an Actor
-//!   ANY    /w/{id}/...          workbench proxy seam — 501 until Spike B
+//!   ANY    /w/{id}/...          workbench proxy (HTTP, unauthenticated —
+//!                               per-Actor authorization is remaining work)
 //!
 //! Actor/Worker mutations set rollback = .none: on a persist failure the
 //! client still gets a 500, and the in-memory state converges with the
@@ -66,6 +67,12 @@ pub const Response = struct {
     rollback: Rollback = .none,
     /// Whether `body` is an allocation the caller must free.
     owned: bool = true,
+    /// Caller-owned allocations backing `status`/`content_type` when
+    /// they are not static strings (the workbench proxy's unmapped
+    /// status code and the upstream Content-Type); the caller frees
+    /// them alongside an owned body.
+    owned_status: ?[]u8 = null,
+    owned_content_type: ?[]u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -360,6 +367,24 @@ pub fn routeWithOrigin(
     origin_present: bool,
     now_secs: i64,
 ) Response {
+    return routeWithQuery(allocator, store, rt, st, method, path, body, origin_present, "", now_secs);
+}
+
+/// routeWithOrigin plus the parsed query string ("" when the request
+/// target carried none): the workbench proxy forwards it, every other
+/// route matches on the path alone as before.
+pub fn routeWithQuery(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin_present: bool,
+    query: []const u8,
+    now_secs: i64,
+) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
         const health = std.fmt.allocPrint(
             allocator,
@@ -575,13 +600,28 @@ pub fn routeWithOrigin(
         // An Actor state check before the exec: a missing Actor answers
         // 404 without invoking runsc.
         if (store.actorState(id) == .missing) return notFound(allocator);
-        const wb = rt_v.workbenchRequest(id, method, wb_path, body) catch |err| switch (err) {
+        // The workbench receives the full request target: the path
+        // after /w/{id} plus "?query" only when a query was present
+        // (a path-only target stays path-only).
+        var target_buf: ?[]u8 = null;
+        defer if (target_buf) |t| allocator.free(t);
+        const wb_target: []const u8 = blk: {
+            if (query.len == 0) break :blk wb_path;
+            target_buf = std.fmt.allocPrint(allocator, "{s}?{s}", .{ wb_path, query }) catch return oom();
+            break :blk target_buf.?;
+        };
+        const wb = rt_v.workbenchRequest(id, method, wb_target, body) catch |err| switch (err) {
             error.OutOfMemory => return oom(),
             else => return errorResponse(allocator, "502 Bad Gateway", "workbench request failed"),
         };
-        defer allocator.free(wb.body);
+        // Ownership of wb.body (and any status/content-type allocations)
+        // transfers to the Response; main.handleRequest is the sole
+        // owner that releases them after writing.
         var resp = json(wb.status, wb.body);
         resp.owned = true;
+        resp.owned_status = wb.status_alloc;
+        resp.owned_content_type = wb.content_type_alloc;
+        if (wb.content_type.len > 0) resp.content_type = wb.content_type;
         return resp;
     }
 

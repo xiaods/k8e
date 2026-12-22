@@ -22,6 +22,7 @@ pub const Fake = struct {
     fail_on: []u8,
     containers: []u8,
     gone: []u8,
+    exec_stdout: []u8,
 
     pub fn create(alloc: std.mem.Allocator, base: []const u8) !Fake {
         const dir = try std.fmt.allocPrint(alloc, "{s}/fake", .{base});
@@ -43,6 +44,8 @@ pub const Fake = struct {
         errdefer alloc.free(containers);
         const gone = try std.fmt.allocPrint(alloc, "{s}/gone", .{dir});
         errdefer alloc.free(gone);
+        const exec_stdout = try std.fmt.allocPrint(alloc, "{s}/exec-stdout", .{dir});
+        errdefer alloc.free(exec_stdout);
 
         // The script resolves its own directory: no environment or fixed
         // paths, so the fixture works from any cwd.
@@ -72,7 +75,9 @@ pub const Fake = struct {
             \\  fi
             \\  exit 0
             \\fi
-            \\if [ "$1" = "exec" ]; then printf 'fake-stdout\n'; fi
+            \\if [ "$1" = "exec" ]; then
+            \\  if [ -f "$D/exec-stdout" ]; then cat "$D/exec-stdout"; else printf 'fake-stdout\n'; fi
+            \\fi
             \\exit 0
             \\
         ;
@@ -88,6 +93,7 @@ pub const Fake = struct {
             .fail_on = fail_on,
             .containers = containers,
             .gone = gone,
+            .exec_stdout = exec_stdout,
         };
     }
 
@@ -99,6 +105,7 @@ pub const Fake = struct {
         self.alloc.free(self.fail_on);
         self.alloc.free(self.containers);
         self.alloc.free(self.gone);
+        self.alloc.free(self.exec_stdout);
     }
 
     /// Every recorded argv line, one per invocation.
@@ -138,6 +145,12 @@ pub const Fake = struct {
     /// the status with awk '{print $3}').
     pub fn setContainers(self: Fake, text: []const u8) !void {
         try writeFile(self.containers, text);
+    }
+
+    /// Script the stdout of every `exec` invocation (the workbench
+    /// proxy's curl capture: body + "\n<code> <content_type>" suffix).
+    pub fn setExecStdout(self: Fake, text: []const u8) !void {
+        try writeFile(self.exec_stdout, text);
     }
 };
 

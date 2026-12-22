@@ -411,7 +411,7 @@ test "workbenchRequest splits curl's status suffix from the body" {
     // body, newline, 3-digit status (curl -w '\n%{http_code}').
     try fake.setContainers("ac-000001 4321 running\n");
     const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
-    defer allocator.free(wb.body);
+    defer wb.deinit(allocator);
     // The fake's stdout is "fake-stdout\n" — no 3-digit suffix, so the
     // status stays the transport default and the body passes through.
     try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
@@ -424,5 +424,51 @@ test "workbenchRequest splits curl's status suffix from the body" {
         allocator.free(calls);
     }
     try std.testing.expect(std.mem.indexOf(u8, calls[0], "exec ac-000001 /usr/local/bin/curl") != null);
-    try std.testing.expect(std.mem.indexOf(u8, calls[0], "http://127.0.0.1:8796/") != null);
+    // The write-out arg carries a real newline, so the fake's log line
+    // for this call is split: the URL lands on a later fragment.
+    var saw_url = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "http://127.0.0.1:8796/") != null) saw_url = true;
+    }
+    try std.testing.expect(saw_url);
+    // The recorded call history redacts the request target.
+    try std.testing.expect(rt.calls.items.len >= 1);
+    for (rt.calls.items[0].argv) |arg| {
+        try std.testing.expect(std.mem.indexOf(u8, arg, "8796") == null);
+    }
+}
+
+test "workbenchRequest preserves upstream status, content type, and body newline" {
+    const base = try testBase(allocator, "workbench-status");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Empty 204 body: only the separator newline precedes the suffix.
+    try fake.setExecStdout("\n204 text/plain");
+    const empty = try rt.workbenchRequest("ac-000001", "GET", "/", "");
+    defer empty.deinit(allocator);
+    try std.testing.expectEqualStrings("204 No Content", empty.status);
+    try std.testing.expectEqualStrings("", empty.body);
+    try std.testing.expectEqualStrings("text/plain", empty.content_type);
+
+    // A body ending in its own newline keeps it; 401 is preserved.
+    try fake.setExecStdout("denied\n\n401 text/html; charset=utf-8");
+    const denied = try rt.workbenchRequest("ac-000001", "POST", "/x?a=1", "secret-body");
+    defer denied.deinit(allocator);
+    try std.testing.expectEqualStrings("401 Unauthorized", denied.status);
+    try std.testing.expectEqualStrings("denied\n", denied.body);
+    try std.testing.expectEqualStrings("text/html; charset=utf-8", denied.content_type);
+
+    // Neither the query nor the body reaches the recorded history.
+    for (rt.calls.items) |call| {
+        for (call.argv) |arg| {
+            try std.testing.expect(std.mem.indexOf(u8, arg, "secret-body") == null);
+            try std.testing.expect(std.mem.indexOf(u8, arg, "?a=1") == null);
+        }
+    }
 }
