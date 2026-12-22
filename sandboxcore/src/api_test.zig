@@ -3,6 +3,8 @@ const testing = std.testing;
 const api = @import("api.zig");
 const fixtures = @import("test_fixtures.zig");
 const images = @import("images.zig");
+const warm_pool = @import("warm_pool.zig");
+const runtime = @import("runtime.zig");
 const state = @import("state.zig");
 
 const Harness = struct {
@@ -569,4 +571,65 @@ var store_holder = struct {
 }{};
 test {
     defer store_holder.deinit();
+}
+
+test "POST /v1/warm-pool/claim binds a warm Actor" {
+    const base = try fixtures.testBase(testing.allocator, "route-claim");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+
+    // Warm the pool through the runtime (two running Actors).
+    const cfg = warm_pool.Config{ .size = 2 };
+    _ = try warm_pool.ensure(testing.allocator, &store, &rt, cfg, 100);
+
+    const resp = api.route(testing.allocator, &store, null, null, "POST", "/v1/warm-pool/claim", "{\"tenantId\":\"tenant-a\",\"name\":\"agent-a\",\"image\":\"\"}", 200);
+    defer if (resp.owned) testing.allocator.free(resp.body);
+    try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "tenant-a") != null);
+    // The claim mutated the store (the Actor's tenant/name changed).
+    try std.testing.expect(resp.mutated);
+}
+
+test "POST /v1/warm-pool/claim on an empty pool answers 409" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const resp = api.route(testing.allocator, &store, null, null, "POST", "/v1/warm-pool/claim", "{\"tenantId\":\"t\",\"name\":\"n\",\"image\":\"\"}", 0);
+    defer if (resp.owned) testing.allocator.free(resp.body);
+    try std.testing.expect(std.mem.eql(u8, resp.status, "409 Conflict"));
+}
+
+test "POST /v1/warm-pool/reconcile tops up and reports" {
+    const base = try fixtures.testBase(testing.allocator, "route-poolreconcile");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+
+    // Default size is 1: the pass starts one warm Actor.
+    const resp = api.route(testing.allocator, &store, &rt, null, "POST", "/v1/warm-pool/reconcile", "", 100);
+    defer if (resp.owned) testing.allocator.free(resp.body);
+    try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
+    try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"started\":1") != null);
+    try std.testing.expect(resp.mutated);
+
+    // A second pass is a no-op (the pool is at size).
+    const resp2 = api.route(testing.allocator, &store, &rt, null, "POST", "/v1/warm-pool/reconcile", "", 200);
+    defer if (resp2.owned) testing.allocator.free(resp2.body);
+    try std.testing.expect(std.mem.indexOf(u8, resp2.body, "\"started\":0") != null);
 }

@@ -875,6 +875,44 @@ pub const Store = struct {
         return out.toOwnedSlice();
     }
 
+    /// getActorCopy returns an owned copy of one Actor record (the warm
+    /// pool's inventory scan reads fields the JSON rendering would
+    /// re-encode). Caller frees with freeActorFields.
+    pub fn getActorCopy(self: *Store, id: []const u8) !?Actor {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                return try dupeActor(self.allocator, rec.id, rec.worker_id, rec.status, rec.tenant_id, rec.name, rec.checkpoint_ref, rec.created_at, rec.last_transition_at);
+            }
+        }
+        return null;
+    }
+
+    /// bindActor rebinds an Actor's tenant and name (the warm pool's
+    /// claim: a pool-owned, tenant-less warm Actor becomes a tenant's
+    /// session). Fails (false) when the id is unknown. The caller holds
+    /// the Actor's lifecycle gate.
+    pub fn bindActor(self: *Store, id: []const u8, tenant_id: []const u8, name: []const u8, now_secs: i64) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            const tenant_dup = try self.allocator.dupe(u8, tenant_id);
+            errdefer self.allocator.free(tenant_dup);
+            const name_dup = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(name_dup);
+            self.allocator.free(rec.tenant_id);
+            self.allocator.free(rec.name);
+            rec.tenant_id = tenant_dup;
+            rec.name = name_dup;
+            rec.last_transition_at = now_secs;
+            self.mutations += 1;
+            return true;
+        }
+        return false;
+    }
+
     /// getActorJSON renders one Actor, or null when the id is unknown.
     pub fn getActorJSON(self: *Store, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
         self.mutex.lock();
