@@ -20,6 +20,8 @@ const Harness = struct {
 
 fn freeResp(resp: *api.Response) void {
     if (resp.owned) testing.allocator.free(resp.body);
+    if (resp.owned_status) |s| testing.allocator.free(s);
+    if (resp.owned_content_type) |c| testing.allocator.free(c);
     resp.releaseRollback(testing.allocator);
 }
 
@@ -124,17 +126,98 @@ test "fleet index renders html" {
     defer freeResp(&index);
     try testing.expectEqualStrings("200 OK", index.status);
     try testing.expectEqualStrings("text/html; charset=utf-8", index.content_type);
-    try testing.expect(std.mem.indexOf(u8, index.body, "sb-000001") != null);
+    // The fleet page lists Actors (ac-*); a bare sandbox registration
+    // (sb-*) has no workbench and is not linked.
+    try testing.expect(std.mem.indexOf(u8, index.body, "sb-000001") == null);
 }
 
-test "workbench proxy seam returns 501" {
+test "workbench proxy without a runtime answers 503" {
     var h = Harness.init();
     defer h.deinit();
 
     var resp = api.route(testing.allocator, &h.store, null, null, "GET", "/w/sb-000001/", "", 0);
     defer freeResp(&resp);
-    try testing.expectEqualStrings("501 Not Implemented", resp.status);
-    try testing.expect(std.mem.indexOf(u8, resp.body, "Spike B") != null);
+    try testing.expectEqualStrings("503 Service Unavailable", resp.status);
+}
+
+test "workbench proxy 404s an unknown Actor before invoking runsc" {
+    var h = Harness.init();
+    defer h.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), "/tmp/k8e-wb-404", "runsc", 10_000_000_000);
+    defer rt.deinit();
+
+    var resp = api.route(testing.allocator, &h.store, &rt, null, "GET", "/w/ac-999999/", "", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("404 Not Found", resp.status);
+}
+
+test "workbench proxy refuses a tenantless warm Actor before invoking runsc" {
+    const base = try fixtures.testBase(testing.allocator, "wb-warm");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    // Tenantless, as warm-pool.ensure schedules its Actors.
+    const scheduled = try store.scheduleActor("", "warm", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.route(testing.allocator, &store, &rt, null, "GET", "/w/ac-000001/", "", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("403 Forbidden", resp.status);
+}
+
+test "workbench proxy passes through status, content type, query, and body" {
+    const base = try fixtures.testBase(testing.allocator, "wb-proxy");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("queued\n202 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "web", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.routeWithQuery(testing.allocator, &store, &rt, null, "POST", "/w/ac-000001/chat", "hello-body", false, "next=/a?b=1", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("202 Accepted", resp.status);
+    try testing.expectEqualStrings("text/plain", resp.content_type);
+    try testing.expectEqualStrings("queued", resp.body);
+
+    // The workbench saw the full request target and the body.
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    // The write-out arg's embedded newline splits the fake log line.
+    var saw_url = false;
+    var saw_body = false;
+    var saw_raw = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "http://127.0.0.1:8796/chat?next=/a?b=1") != null) saw_url = true;
+        if (std.mem.indexOf(u8, line, "--data-raw") != null) saw_raw = true;
+        if (std.mem.indexOf(u8, line, "hello-body") != null) saw_body = true;
+    }
+    try std.testing.expect(saw_url);
+    try std.testing.expect(saw_body);
+    try std.testing.expect(saw_raw);
 }
 
 test "routing rejects unknown paths and wrong methods" {

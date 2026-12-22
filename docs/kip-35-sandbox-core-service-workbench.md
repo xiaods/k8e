@@ -298,6 +298,18 @@ apiserver/etcd/kubelet.
   containerd/runsc Workers is the Worker implementation's job
   (Spike-A-follow-up); the prototype proves scheduling, capacity
   accounting, persistence, and the API surface.
+- Workbench proxy — **delivered 2026-12-21** (`/w/{id}/...` in the core
+  service; `runtime.workbenchRequest`): the fleet-level HTTP proxy
+  into the sandbox's embedded LoopX Workbench (:8796, supervised by
+  sandboxd's agent.zig) through the Worker runtime's exec path (runsc
+  exec + an in-sandbox curl to localhost:8796, transparent
+  status/body/content-type passthrough). A missing Actor 404s before
+  runsc is invoked; transport failures answer 502. Caller
+  authentication and per-Actor authorization remain open work — the
+  listener's loopback binding does not authenticate callers. The
+  conversation transport itself (browser WebSocket → workbench) remains
+  open question 4 — this proxy is the HTTP plane the workbench UI and
+  its API ride on.
 - Warm pool — **delivered 2026-12-21** (`sandboxcore/src/warm_pool.zig`,
   `POST /v1/warm-pool/claim|reconcile`): KIP-25's warm-pool semantics on
   the Actor store — pre-started running Actors (tenant-less, warm-marked)

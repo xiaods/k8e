@@ -148,9 +148,11 @@ pub fn readRequest(allocator: std.mem.Allocator, fd: i32) !?Request {
     const method = parts.next() orelse return error.Malformed;
     const path_full = parts.next() orelse return error.Malformed;
 
-    var path_parts = std.mem.splitScalar(u8, path_full, '?');
-    const path = path_parts.next() orelse path_full;
-    const query = path_parts.next() orelse "";
+    // Split at only the first '?': later '?' bytes belong to the query
+    // value itself (e.g. ?next=/a?b=1) and must survive intact.
+    const path_end = std.mem.indexOfScalar(u8, path_full, '?') orelse path_full.len;
+    const path = path_full[0..path_end];
+    const query = if (path_end < path_full.len) path_full[path_end + 1 ..] else "";
 
     // One request per connection: bytes the peer pipelined past the
     // declared body stay in the allocation but are not part of the body.

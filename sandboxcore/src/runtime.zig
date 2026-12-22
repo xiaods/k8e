@@ -313,6 +313,169 @@ pub const Runtime = struct {
         return self.invokeCapture(full.items);
     }
 
+    /// Proxies one HTTP request to the sandbox's embedded LoopX
+    /// Workbench (KIP-35 D2): runsc exec + an in-sandbox curl to
+    /// localhost:8796, the port the workbench supervises (sandboxd's
+    /// agent.zig). `method`/`path`/`body` come from the core service's
+    /// /w/{id}/... route; the workbench sees the path after /w/{id}.
+    /// The response is the workbench's body; the caller owns it. A
+    /// non-2xx from curl still returns the body (the proxy is
+    /// transparent); only transport failures are errors.
+    pub const WorkbenchResponse = struct {
+        status: []const u8,
+        body: []u8,
+        /// Upstream Content-Type copied out of the capture; "" when the
+        /// workbench sent none (or on a transport failure).
+        content_type: []const u8 = "",
+        /// Allocations backing `status`/`content_type` when they are not
+        /// static strings; freed by deinit (or transferred to the HTTP
+        /// Response, whose owner frees them).
+        status_alloc: ?[]u8 = null,
+        content_type_alloc: ?[]u8 = null,
+
+        pub fn deinit(self: WorkbenchResponse, allocator: std.mem.Allocator) void {
+            allocator.free(self.body);
+            if (self.status_alloc) |s| allocator.free(s);
+            if (self.content_type_alloc) |c| allocator.free(c);
+        }
+    };
+
+    pub fn workbenchRequest(
+        self: *Runtime,
+        id: []const u8,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
+    ) !WorkbenchResponse {
+        // curl writes the response body plus a "\n<code> <type>" suffix
+        // to stdout (see --write-out below). A GET has no body (-X with
+        // a body on GET is what the workbench rejects).
+        // 11 fixed entries + the optional --data-raw pair = 13 max.
+        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 13) catch return error.OutOfMemory;
+        defer argv.deinit(self.allocator);
+        argv.appendAssumeCapacity("exec");
+        argv.appendAssumeCapacity(id);
+        argv.appendAssumeCapacity("/usr/bin/curl");
+        argv.appendAssumeCapacity("-s");
+        argv.appendAssumeCapacity("-o");
+        argv.appendAssumeCapacity("-");
+        // A newline separator precedes the suffix so the parser removes
+        // only that separator and preserves any trailing newline that
+        // belongs to the body itself (and handles an empty 204 body).
+        const write_out = try std.fmt.allocPrint(self.allocator, "\n%{{http_code}} %{{content_type}}", .{});
+        defer self.allocator.free(write_out);
+        argv.appendAssumeCapacity("--write-out");
+        argv.appendAssumeCapacity(write_out);
+        argv.appendAssumeCapacity("-X");
+        argv.appendAssumeCapacity(method);
+        if (body.len > 0) {
+            // --data-raw, not --data-binary: the latter interprets a
+            // leading '@' as a file reference inside the sandbox, which
+            // would turn literal body bytes into a file read by curl.
+            argv.appendAssumeCapacity("--data-raw");
+            argv.appendAssumeCapacity(body);
+        }
+        const url = try std.fmt.allocPrint(self.allocator, "http://127.0.0.1:8796{s}", .{path});
+        defer self.allocator.free(url);
+        argv.appendAssumeCapacity(url);
+        // Record a redacted argv: the shared call history must not retain
+        // the request URL/query or body outside the sandbox.
+        const recorded = [_][]const u8{ self.runsc, "exec", id, "curl", "<redacted>" };
+        const result = try self.invokeCaptureRecorded(argv.items, &recorded);
+        // stderr is this function's scratch on every path; only the
+        // stdout-derived body (copied below) transfers to the caller.
+        defer self.allocator.free(result.stderr);
+        defer self.allocator.free(result.stdout);
+
+        // curl's -w suffix follows a separator newline: the last line is
+        // "<code> <content_type>". Only a valid numeric upstream status
+        // (100-599) is preserved; anything else is a transport failure
+        // and answers 502 with the full capture as the body.
+        var body_slice: []const u8 = result.stdout;
+        var status: []const u8 = "502 Bad Gateway";
+        var status_alloc: ?[]u8 = null;
+        var content_type: []const u8 = "";
+        var content_type_alloc: ?[]u8 = null;
+        // Function-scope cleanup: inner-block errdefers would be popped
+        // at block exit and miss a later failure (e.g. the body dupe
+        // below). On success these never fire — ownership of both
+        // allocations transfers to the caller with the response.
+        errdefer if (status_alloc) |s| self.allocator.free(s);
+        errdefer if (content_type_alloc) |c| self.allocator.free(c);
+        // A nonzero curl exit is a transport failure: never accept a
+        // (possibly partial) body's suffix as a successful status.
+        // Completed HTTP error responses exit 0 under curl (no --fail),
+        // so their status codes still pass through below.
+        if (result.exit_code == 0) {
+            if (std.mem.lastIndexOfScalar(u8, result.stdout, '\n')) |split| {
+                const suffix = std.mem.trim(u8, result.stdout[split + 1 ..], " \r\n");
+                const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
+                const code = suffix[0..space];
+                if (validHttpCode(code)) {
+                    body_slice = result.stdout[0..split];
+                    status = try self.statusFromCode(code, &status_alloc);
+                    const ct = std.mem.trim(u8, suffix[space..], " \r\n");
+                    if (ct.len > 0) {
+                        content_type_alloc = try self.allocator.dupe(u8, ct);
+                        content_type = content_type_alloc.?;
+                    }
+                }
+            }
+        }
+        // Independently owned body: callers free exactly this allocation,
+        // never a shortened slice of the stdout capture.
+        const body_out = try self.allocator.dupe(u8, body_slice);
+        return .{
+            .status = status,
+            .body = body_out,
+            .content_type = content_type,
+            .status_alloc = status_alloc,
+            .content_type_alloc = content_type_alloc,
+        };
+    }
+
+    fn validHttpCode(code: []const u8) bool {
+        if (code.len != 3) return false;
+        for (code) |ch| {
+            if (ch < '0' or ch > '9') return false;
+        }
+        const n = std.fmt.parseInt(u16, code, 10) catch return false;
+        return n >= 100 and n <= 599;
+    }
+
+    fn statusFromCode(self: *Runtime, code: []const u8, alloc_out: *?[]u8) ![]const u8 {
+        // Common codes map to their reason phrases as static strings;
+        // any other valid code keeps its numeric value (a bare code is
+        // a legal HTTP status line) in a caller-owned allocation.
+        const known = [_]struct { code: []const u8, status: []const u8 }{
+            .{ .code = "100", .status = "100 Continue" },
+            .{ .code = "101", .status = "101 Switching Protocols" },
+            .{ .code = "200", .status = "200 OK" },
+            .{ .code = "201", .status = "201 Created" },
+            .{ .code = "202", .status = "202 Accepted" },
+            .{ .code = "204", .status = "204 No Content" },
+            .{ .code = "301", .status = "301 Moved Permanently" },
+            .{ .code = "302", .status = "302 Found" },
+            .{ .code = "400", .status = "400 Bad Request" },
+            .{ .code = "401", .status = "401 Unauthorized" },
+            .{ .code = "403", .status = "403 Forbidden" },
+            .{ .code = "404", .status = "404 Not Found" },
+            .{ .code = "405", .status = "405 Method Not Allowed" },
+            .{ .code = "409", .status = "409 Conflict" },
+            .{ .code = "422", .status = "422 Unprocessable Content" },
+            .{ .code = "429", .status = "429 Too Many Requests" },
+            .{ .code = "500", .status = "500 Internal Server Error" },
+            .{ .code = "502", .status = "502 Bad Gateway" },
+            .{ .code = "503", .status = "503 Service Unavailable" },
+        };
+        for (known) |entry| {
+            if (std.mem.eql(u8, code, entry.code)) return entry.status;
+        }
+        const owned = try std.fmt.allocPrint(self.allocator, "{s}", .{code});
+        alloc_out.* = owned;
+        return owned;
+    }
+
     /// runsc list — the Worker's sandbox inventory (used for
     /// reconciliation: store Actors vs live containers).
     pub fn list(self: *Runtime) !ExecResult {
@@ -324,7 +487,7 @@ pub const Runtime = struct {
         defer full.deinit(self.allocator);
         full.appendAssumeCapacity(self.runsc);
         for (args) |arg| full.appendAssumeCapacity(arg);
-        const result = try self.runManaged(full.items, null);
+        const result = try self.runManaged(full.items, null, null);
         defer {
             self.allocator.free(result.stdout);
             self.allocator.free(result.stderr);
@@ -340,7 +503,7 @@ pub const Runtime = struct {
         defer full.deinit(self.allocator);
         full.appendAssumeCapacity(self.runsc);
         for (args) |arg| full.appendAssumeCapacity(arg);
-        const result = try self.runManaged(full.items, cwd);
+        const result = try self.runManaged(full.items, cwd, null);
         defer {
             self.allocator.free(result.stdout);
             self.allocator.free(result.stderr);
@@ -352,11 +515,18 @@ pub const Runtime = struct {
     }
 
     fn invokeCapture(self: *Runtime, args: []const []const u8) Error!ExecResult {
+        return self.invokeCaptureRecorded(args, null);
+    }
+
+    /// invokeCapture with the argv recorded in the call history replaced
+    /// by `recorded` (null records the real argv): the workbench proxy
+    /// passes a redacted shape so request data stays out of the history.
+    fn invokeCaptureRecorded(self: *Runtime, args: []const []const u8, recorded: ?[]const []const u8) Error!ExecResult {
         var full = std.ArrayList([]const u8).initCapacity(self.allocator, args.len + 1) catch return error.OutOfMemory;
         defer full.deinit(self.allocator);
         full.appendAssumeCapacity(self.runsc);
         for (args) |arg| full.appendAssumeCapacity(arg);
-        const result = try self.runManaged(full.items, null);
+        const result = try self.runManaged(full.items, null, recorded);
         const exit_code: u8 = switch (result.term) {
             .exited => |code| code,
             else => 1,
@@ -445,7 +615,8 @@ pub const Runtime = struct {
 
     const ManagedResult = struct { term: std.process.Child.Term, stdout: []u8, stderr: []u8 };
 
-    fn runManaged(self: *Runtime, argv: []const []const u8, cwd: ?[]const u8) Error!ManagedResult {
+    fn runManaged(self: *Runtime, argv: []const []const u8, cwd: ?[]const u8, recorded: ?[]const []const u8) Error!ManagedResult {
+        const record_argv = recorded orelse argv;
         const result = std.process.run(self.allocator, self.io, .{
             .argv = argv,
             .cwd = if (cwd) |c| .{ .path = c } else .inherit,
@@ -455,17 +626,17 @@ pub const Runtime = struct {
             error.Timeout => {
                 // Record the attempt: KIP-35 promises every invocation is
                 // logged, including the ones that never exited.
-                self.recordCallFailure(argv, .timed_out) catch {};
+                self.recordCallFailure(record_argv, .timed_out) catch {};
                 return error.RunscTimedOut;
             },
             else => {
-                self.recordCallFailure(argv, .spawn_failed) catch {};
+                self.recordCallFailure(record_argv, .spawn_failed) catch {};
                 return error.RunscMissing;
             },
         };
         // The invocation log is diagnostics: a memory failure there must
         // not fail the operation it records.
-        self.recordCall(argv, result.term) catch {};
+        self.recordCall(record_argv, result.term) catch {};
         return .{ .term = result.term, .stdout = result.stdout, .stderr = result.stderr };
     }
 
@@ -508,10 +679,19 @@ pub const Runtime = struct {
         self.allocator.free(dup_argv);
     }
 
+    /// Retained call-history bound: diagnostics stay available without
+    /// unbounded growth when ordinary traffic (e.g. workbench proxy
+    /// requests) appends entries for the daemon's whole lifetime.
+    const max_retained_calls: usize = 1024;
+
     fn appendCall(self: *Runtime, call: Call) !void {
         self.calls_mutex.lock();
         defer self.calls_mutex.unlock();
         try self.calls.append(self.allocator, call);
+        while (self.calls.items.len > max_retained_calls) {
+            const evicted = self.calls.orderedRemove(0);
+            self.freeDupArgv(evicted.argv);
+        }
     }
 
     fn validateId(id: []const u8) !void {

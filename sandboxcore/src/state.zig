@@ -361,6 +361,19 @@ pub const Store = struct {
         allocator.free(rows);
     }
 
+    /// Whether the Actor exists and is bound to a tenant. Tenantless
+    /// records are warm-pool Actors awaiting claim: no tenant owns
+    /// their sandbox yet, so tenant-facing traffic (the workbench
+    /// proxy) must not be admitted to them before the claim binds.
+    pub fn actorAssigned(self: *Store, id: []const u8) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) return rec.tenant_id.len > 0;
+        }
+        return false;
+    }
+
     pub fn actorState(self: *Store, id: []const u8) ActorState {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -959,8 +972,9 @@ pub const Store = struct {
     }
 
     /// listHTML renders the fleet index page (KIP-35 D2: a thin index —
-    /// sandbox list + links into each sandbox's workbench, which the core
-    /// service will proxy once Spike B lands).
+    /// Actor list + links into each Actor's workbench). The rows are
+    /// Actors (ac-*), the same id space the /w/{id} route resolves;
+    /// sandbox registrations (sb-*) have no Actor and no workbench.
     pub fn listHTML(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -968,12 +982,12 @@ pub const Store = struct {
         errdefer out.deinit();
         try out.appendSlice("<!doctype html><html><head><title>k8e-sandbox</title></head><body>" ++
             "<h1>k8e-sandbox core</h1>" ++
-            "<p>Fleet index (KIP-35 Phase 0 skeleton). Create and manage sandboxes " ++
-            "through the SandboxService API; this page lists what the core service " ++
-            "has registered.</p>" ++
+            "<p>Fleet index (KIP-35 Phase 0 skeleton). Schedule Actors " ++
+            "through the API; this page lists the Actors the core service " ++
+            "has scheduled, with links into their workbenches.</p>" ++
             "<table border=\"1\"><tr><th>id</th><th>name</th><th>tenant</th><th>status</th>" ++
-            "<th>runtime</th><th>created (unix)</th><th>workbench</th></tr>");
-        for (self.sandboxes.items) |rec| {
+            "<th>worker</th><th>created (unix)</th><th>workbench</th></tr>");
+        for (self.actors.items) |rec| {
             var num_buf: [32]u8 = undefined;
             const created = std.fmt.bufPrint(&num_buf, "{d}", .{rec.created_at}) catch unreachable;
             try out.appendSlice("<tr><td>");
@@ -985,7 +999,7 @@ pub const Store = struct {
             try out.appendSlice("</td><td>");
             try appendHtmlEscaped(&out, rec.status);
             try out.appendSlice("</td><td>");
-            try appendHtmlEscaped(&out, rec.runtime);
+            try appendHtmlEscaped(&out, rec.worker_id);
             try out.appendSlice("</td><td>");
             try out.appendSlice(created);
             try out.appendSlice("</td><td><a href=\"/w/");

@@ -25,7 +25,8 @@
 //!   POST   /v1/actors/{id}/sleep  running -> sleeping (checkpoint recorded)
 //!   POST   /v1/actors/{id}/wake   sleeping -> running (any Worker with room)
 //!   DELETE /v1/actors/{id}      remove an Actor
-//!   ANY    /w/{id}/...          workbench proxy seam — 501 until Spike B
+//!   ANY    /w/{id}/...          workbench proxy (HTTP, unauthenticated —
+//!                               per-Actor authorization is remaining work)
 //!
 //! Actor/Worker mutations set rollback = .none: on a persist failure the
 //! client still gets a 500, and the in-memory state converges with the
@@ -66,6 +67,12 @@ pub const Response = struct {
     rollback: Rollback = .none,
     /// Whether `body` is an allocation the caller must free.
     owned: bool = true,
+    /// Caller-owned allocations backing `status`/`content_type` when
+    /// they are not static strings (the workbench proxy's unmapped
+    /// status code and the upstream Content-Type); the caller frees
+    /// them alongside an owned body.
+    owned_status: ?[]u8 = null,
+    owned_content_type: ?[]u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -360,6 +367,24 @@ pub fn routeWithOrigin(
     origin_present: bool,
     now_secs: i64,
 ) Response {
+    return routeWithQuery(allocator, store, rt, st, method, path, body, origin_present, "", now_secs);
+}
+
+/// routeWithOrigin plus the parsed query string ("" when the request
+/// target carried none): the workbench proxy forwards it, every other
+/// route matches on the path alone as before.
+pub fn routeWithQuery(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    rt: ?*runtime.Runtime,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin_present: bool,
+    query: []const u8,
+    now_secs: i64,
+) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
         const health = std.fmt.allocPrint(
             allocator,
@@ -561,15 +586,57 @@ pub fn routeWithOrigin(
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
-    // Workbench proxy seam (KIP-35 D2): each sandbox's embedded LoopX
-    // Workbench becomes reachable at /w/{id}/ once Spike B wires the
-    // authenticated proxy through the core service.
+    // Workbench proxy (KIP-35 D2): /w/{id}/... proxies into the
+    // sandbox's embedded LoopX Workbench (:8796, supervised by sandboxd)
+    // through the Worker runtime's exec path. The proxy is transparent
+    // — the workbench's status and body pass through; transport failures
+    // (unknown Actor, dead sandbox) answer 502.
     if (std.mem.startsWith(u8, path, "/w/")) {
-        return errorResponse(
-            allocator,
-            "501 Not Implemented",
-            "workbench proxy not wired yet; lands with KIP-35 Spike B",
-        );
+        const rest = path["/w/".len..];
+        const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return notFound(allocator);
+        const id = rest[0..slash];
+        const wb_path = rest[slash..];
+        const rt_v = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+        // An Actor state check before the exec: a missing Actor answers
+        // 404 without invoking runsc.
+        if (store.actorState(id) == .missing) return notFound(allocator);
+        // Hold the Actor's lifecycle gate across the proxy call so a
+        // claim/sleep/wake/delete cannot interleave with an admitted
+        // request, and refuse tenantless warm-pool Actors: no tenant
+        // owns them yet, and work admitted before a claim binds would
+        // be inherited by the claiming tenant.
+        store.lockActor(id);
+        defer store.unlockActor(id);
+        // Re-check existence under the gate: the Actor may have been
+        // deleted between the pre-gate check and this lock, and 404 must
+        // beat the assignment refusal for a record that is already gone.
+        if (store.actorState(id) == .missing) return notFound(allocator);
+        if (!store.actorAssigned(id)) {
+            return errorResponse(allocator, "403 Forbidden", "actor is not assigned to a tenant");
+        }
+        // The workbench receives the full request target: the path
+        // after /w/{id} plus "?query" only when a query was present
+        // (a path-only target stays path-only).
+        var target_buf: ?[]u8 = null;
+        defer if (target_buf) |t| allocator.free(t);
+        const wb_target: []const u8 = blk: {
+            if (query.len == 0) break :blk wb_path;
+            target_buf = std.fmt.allocPrint(allocator, "{s}?{s}", .{ wb_path, query }) catch return oom();
+            break :blk target_buf.?;
+        };
+        const wb = rt_v.workbenchRequest(id, method, wb_target, body) catch |err| switch (err) {
+            error.OutOfMemory => return oom(),
+            else => return errorResponse(allocator, "502 Bad Gateway", "workbench request failed"),
+        };
+        // Ownership of wb.body (and any status/content-type allocations)
+        // transfers to the Response; main.handleRequest is the sole
+        // owner that releases them after writing.
+        var resp = json(wb.status, wb.body);
+        resp.owned = true;
+        resp.owned_status = wb.status_alloc;
+        resp.owned_content_type = wb.content_type_alloc;
+        if (wb.content_type.len > 0) resp.content_type = wb.content_type;
+        return resp;
     }
 
     return notFound(allocator);

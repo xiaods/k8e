@@ -214,8 +214,12 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.routeWithOrigin(allocator, store, rt, st, req.method, req.path, req.body, req.origin_present, nowSecs());
-    defer if (resp.owned) allocator.free(resp.body);
+    var resp = api.routeWithQuery(allocator, store, rt, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs());
+    defer {
+        if (resp.owned) allocator.free(resp.body);
+        if (resp.owned_status) |s| allocator.free(s);
+        if (resp.owned_content_type) |c| allocator.free(c);
+    }
 
     if (!resp.mutated) {
         try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
