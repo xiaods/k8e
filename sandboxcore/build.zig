@@ -68,6 +68,11 @@ pub fn build(b: *std.Build) void {
     const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
+    // Kubernetes API client for cluster mode (KIP-35 D4)
+    const kube_mod = b.createModule(.{ .root_source_file = b.path("src/kube_test.zig"), .target = native, .link_libc = true });
+    const kube_tests = b.addTest(.{ .root_module = kube_mod });
+    test_step.dependOn(&b.addRunArtifact(kube_tests).step);
+
     // Control-plane stress benchmark (roadmap pillar 3, Phase 0): run with
     // `zig build stress`. ReleaseFast — the numbers are the JSON-state
     // baseline the dedicated control plane is measured against.
