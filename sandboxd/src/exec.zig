@@ -108,10 +108,10 @@ pub fn buildEnvp(
 /// runCommand spawns /bin/sh -c <command> in workdir and returns stdout/stderr.
 /// Uses raw fork/exec with pipe-based I/O. user_env is a JSON value (object or null).
 pub fn runCommand(allocator: std.mem.Allocator, command: []const u8, workdir: []const u8) !ExecResult {
-    return runCommandWithEnv(allocator, command, workdir, .{ .null = {} });
+    return runCommandWithEnv(allocator, command, workdir, .{ .null = {} }, 0);
 }
 
-pub fn runCommandWithEnv(allocator: std.mem.Allocator, command: []const u8, workdir: []const u8, user_env: std.json.Value) !ExecResult {
+pub fn runCommandWithEnv(allocator: std.mem.Allocator, command: []const u8, workdir: []const u8, user_env: std.json.Value, timeout_secs: u32) !ExecResult {
     // Null-terminate command for execve (child has no allocator)
     var cmd_buf: [65536]u8 = undefined;
     if (command.len >= cmd_buf.len) return error.CommandTooLong;
@@ -168,10 +168,26 @@ pub fn runCommandWithEnv(allocator: std.mem.Allocator, command: []const u8, work
     _ = std.os.linux.close(stdout_pipe[1]); // close write end
     _ = std.os.linux.close(stderr_pipe[1]); // close write end
 
+    // Arm the timeout killer when a deadline was requested: the
+    // non-streaming /exec path passes the request's timeout here so a
+    // long-running command cannot hold the sandbox past its deadline —
+    // ending the caller's HTTP wait alone would leave the command
+    // running. timeout_secs == 0 (the default) keeps the uncapped
+    // behavior for callers that did not ask for a deadline.
+    if (timeout_secs > 0) {
+        const pid_i32: std.os.linux.pid_t = @intCast(pid);
+        if (std.Thread.spawn(.{}, spawnTimeoutKiller, .{ pid_i32, timeout_secs })) |watcher| {
+            watcher.detach();
+        } else |_| {
+            // A missing killer degrades to the old uncapped behavior.
+        }
+    }
+
     // Drain stdout and stderr CONCURRENTLY: a child that fills its stderr
     // pipe (>64KiB) while the parent blocks reading stdout to EOF would
-    // deadlock forever (no timeout killer on this path). Read stderr on a
-    // helper thread so both pipes drain together.
+    // deadlock forever. Read stderr on a helper thread so both pipes
+    // drain together. (A requested timeout kills the child above; an
+    // uncapped command with full pipes still needs the concurrent drain.)
     const StdErrResult = struct { data: []u8, truncated: bool };
     var stderr_res: StdErrResult = undefined;
     var stderr_trunc = false;
@@ -479,7 +495,10 @@ pub fn handleExec(allocator: std.mem.Allocator, client_fd: i32, body: []const u8
         return;
     }
 
-    const result = runCommandWithEnv(allocator, req.command, req.workdir, req.env) catch |err| {
+    // The request's timeout now rides into the runner: the killer thread
+    // SIGKILLs the command when the deadline passes, so the sandbox's
+    // resources are released instead of held by a long-running command.
+    const result = runCommandWithEnv(allocator, req.command, req.workdir, req.env, req.timeout) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "{{\"error\":\"{s}\"}}", .{@errorName(err)});
         defer allocator.free(msg);
         try main.writeResponse(client_fd, "500 Internal Server Error", "application/json", msg);

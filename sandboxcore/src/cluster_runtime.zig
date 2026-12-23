@@ -16,9 +16,34 @@
 //!   - Pod readiness is a getPod poll until phase Running (or the wait
 //!     budget expires); the poll interval is injected so tests run
 //!     instantly.
+//!
+//! Alpha boundaries the installer/controller must close before this
+//! path accepts traffic:
+//!   - Isolation is NOT enforced here. These Pods expose sandboxd on
+//!     TCP 2024 to whoever can reach the Pod IP; the cluster installer
+//!     must apply the same per-session network policy the orchestrator
+//!     applies (selecting these Pods) before they start serving.
+//!   - The Actor→Pod binding is by name only (no UID pinning yet): a
+//!     409 is reclaimed only while the existing Pod is live and not
+//!     terminating, but a deleted-then-recreated Pod with the same name
+//!     is indistinguishable from the original until the controller
+//!     pins instance identities (follow-up).
 
 const std = @import("std");
 const kube = @import("kube.zig");
+
+/// How many 409-driven create retries schedule() makes while a
+/// terminating Pod's name frees up.
+const max_reclaim_attempts: usize = 3;
+
+/// Monotonic nanoseconds: the wait budget must measure elapsed time —
+/// counting polls lets a slow getPod spend the budget without the
+/// clock noticing.
+fn monotonicNow() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
 
 pub const ClusterRuntime = struct {
     allocator: std.mem.Allocator,
@@ -28,6 +53,14 @@ pub const ClusterRuntime = struct {
     /// Poll interval between getPod calls (injected: tests use 0).
     poll_ns: u64 = 1_000_000_000,
     /// Transport for sandboxd HTTP calls (exec), addressed per-Pod.
+    ///
+    /// ExecTransport contract: roundtripFn receives the FULL sandboxd
+    /// URL ("http://<pod-ip>:2024/exec") as its `path` argument, so the
+    /// transport's own base URL must be empty and it must carry no
+    /// bearer token — the sandboxd surface is plain HTTP on the Pod
+    /// network, and an HttpTransport built from the API client's Config
+    /// (server set, token set) would reject or misroute it. Production
+    /// wiring must construct a dedicated transport for this field.
     exec_transport: kube.Transport,
 
     pub fn init(
@@ -54,22 +87,82 @@ pub const ClusterRuntime = struct {
     /// Returns the Pod IP (sandboxd's address). A Pod that stays
     /// non-Running past the budget is an error — the Pod is NOT deleted
     /// (the caller decides: retry or reconcile).
+    ///
+    /// A 409 (name taken) is a reclaim only while the existing Pod is
+    /// live and NOT terminating: a Pod whose deletionTimestamp is set
+    /// is tearing down, and adopting its name would hand back an
+    /// address that is about to be recycled. schedule waits for the
+    /// name to free (bounded by the wait budget) and retries the create.
     pub fn schedule(self: *ClusterRuntime, id: []const u8) ![]u8 {
-        const res = try self.client.createPod(.{
-            .name = id,
-            .image = self.client.image,
-        });
-        defer self.allocator.free(res.body);
-        switch (res.status) {
-            201, 409 => {}, // created or already exists (reclaim path)
-            else => return error.PodCreateFailed,
+        var reclaim_attempts: usize = 0;
+        while (true) {
+            const res = try self.client.createPod(.{
+                .name = id,
+                .image = self.client.image,
+            });
+            defer self.allocator.free(res.body);
+            switch (res.status) {
+                201 => break,
+                409 => {
+                    reclaim_attempts += 1;
+                    if (reclaim_attempts > max_reclaim_attempts) return error.PodCreateFailed;
+                    if (try self.isDeleting(id)) {
+                        try self.waitForRemoval(id);
+                        continue; // the name is free again: retry the create
+                    }
+                    break; // live Pod: the reclaim path
+                },
+                else => return error.PodCreateFailed,
+            }
         }
         return self.waitForRunning(id);
     }
 
+    /// True when the Pod exists and has started terminating
+    /// (deletionTimestamp set). A gone Pod (404) is not deleting.
+    fn isDeleting(self: *ClusterRuntime, id: []const u8) !bool {
+        const res = try self.client.getPod(id);
+        defer self.allocator.free(res.body);
+        if (res.status != 200) return false;
+        const st = try kube.parsePodStatus(self.allocator, res.body);
+        defer self.allocator.free(st.phase);
+        defer self.allocator.free(st.pod_ip);
+        defer self.allocator.free(st.deletion_timestamp);
+        return st.deletion_timestamp.len > 0;
+    }
+
+    /// Polls until the Pod is gone (404). The wait budget bounds the
+    /// poll; a Pod that outlives it fails the schedule instead of
+    /// letting the caller adopt a recycled address.
+    fn waitForRemoval(self: *ClusterRuntime, id: []const u8) !void {
+        // Test mode (poll_ns == 0): never sleep; one retry, then the
+        // budget is exhausted — the fake transport drives removal.
+        const test_mode = self.poll_ns == 0;
+        var retries: usize = 0;
+        const deadline = monotonicNow() +| self.wait_timeout_ns;
+        while (true) {
+            const res = try self.client.getPod(id);
+            defer self.allocator.free(res.body);
+            if (res.status == 404) return;
+            if (test_mode) {
+                retries += 1;
+                if (retries > 1) return error.PodNotGone;
+                continue;
+            }
+            const now = monotonicNow();
+            if (now >= deadline) return error.PodNotGone;
+            sleepNs(@min(self.poll_ns, deadline - now));
+        }
+    }
+
     /// Polls getPod until phase Running; returns the Pod IP.
     fn waitForRunning(self: *ClusterRuntime, id: []const u8) ![]u8 {
-        var waited: u64 = 0;
+        // Test mode (poll_ns == 0): never sleep; one retry, then the
+        // budget is exhausted — the fake transport drives phase
+        // transitions directly and no real clock runs.
+        const test_mode = self.poll_ns == 0;
+        var retries: usize = 0;
+        const deadline = monotonicNow() +| self.wait_timeout_ns;
         while (true) {
             const res = try self.client.getPod(id);
             defer self.allocator.free(res.body);
@@ -77,17 +170,27 @@ pub const ClusterRuntime = struct {
                 const st = try kube.parsePodStatus(self.allocator, res.body);
                 defer self.allocator.free(st.phase);
                 defer self.allocator.free(st.pod_ip);
+                defer self.allocator.free(st.deletion_timestamp);
                 if (std.mem.eql(u8, st.phase, "Running") and st.pod_ip.len > 0) {
+                    // A success that arrives after the budget expired
+                    // does not extend the operation.
+                    if (monotonicNow() >= deadline) return error.PodNotRunning;
                     return try self.allocator.dupe(u8, st.pod_ip);
                 }
                 if (std.mem.eql(u8, st.phase, "Failed") or std.mem.eql(u8, st.phase, "Succeeded")) {
                     return error.PodTerminalPhase;
                 }
             }
-            if (waited >= self.wait_timeout_ns) return error.PodNotRunning;
-            sleepNs(self.poll_ns);
-            waited += if (self.poll_ns == 0) self.wait_timeout_ns else self.poll_ns;
-            if (self.poll_ns == 0) waited = self.wait_timeout_ns; // test mode: one retry
+            if (test_mode) {
+                retries += 1;
+                if (retries > 1) return error.PodNotRunning;
+                continue;
+            }
+            const now = monotonicNow();
+            if (now >= deadline) return error.PodNotRunning;
+            // Each sleep is capped to the remaining budget so the poll
+            // loop cannot oversleep past the deadline.
+            sleepNs(@min(self.poll_ns, deadline - now));
         }
     }
 
@@ -101,20 +204,31 @@ pub const ClusterRuntime = struct {
     };
 
     pub fn exec(self: *ClusterRuntime, pod_ip: []const u8, command: []const u8, timeout_secs: u32) !ExecResult {
+        // The command rides a JSON string: escape it so quotes,
+        // backslashes and control characters in the command cannot break
+        // the request body or inject extra JSON fields.
+        const command_json = try kube.jsonEscape(self.allocator, command);
+        defer self.allocator.free(command_json);
         const body = try std.fmt.allocPrint(
             self.allocator,
             "{{\"command\":\"{s}\",\"timeout\":{d},\"workdir\":\"/workspace\"}}",
-            .{ command, timeout_secs },
+            .{ command_json, timeout_secs },
         );
         defer self.allocator.free(body);
-        const path = try std.fmt.allocPrint(self.allocator, "http://{s}:2024/exec", .{pod_ip});
+        // An IPv6 Pod IP must be bracketed in the URL (RFC 3986); IPv4
+        // addresses and hostnames must not be.
+        const path = if (std.mem.indexOfScalar(u8, pod_ip, ':') != null)
+            try std.fmt.allocPrint(self.allocator, "http://[{s}]:2024/exec", .{pod_ip})
+        else
+            try std.fmt.allocPrint(self.allocator, "http://{s}:2024/exec", .{pod_ip});
         defer self.allocator.free(path);
 
         // exec_transport.roundtrip's path is appended to the server URL;
         // for the plain-HTTP sandboxd call the "server" IS the pod URL,
         // so the path here is just the query-less suffix the transport
         // expects — the full URL rides as the path when the transport's
-        // server is empty (the ExecTransport contract).
+        // server is empty (the ExecTransport contract, see the field
+        // doc on exec_transport).
         const res = try self.exec_transport.roundtrip(self.allocator, "POST", path, body);
         defer self.allocator.free(res.body);
         if (res.status != 200) return error.ExecFailed;
@@ -122,12 +236,14 @@ pub const ClusterRuntime = struct {
     }
 
     /// Deletes the sandbox Pod (graceful; the API server's default
-    /// grace period applies).
+    /// grace period applies). 202 means the deletion was accepted and
+    /// the object is finalizing asynchronously — the Pod is going away
+    /// either way.
     pub fn delete(self: *ClusterRuntime, id: []const u8) !void {
         const res = try self.client.deletePod(id);
         defer self.allocator.free(res.body);
         switch (res.status) {
-            200, 404 => {}, // deleted or already gone
+            200, 202, 404 => {}, // deleted, accepted, or already gone
             else => return error.PodDeleteFailed,
         }
     }
@@ -141,6 +257,7 @@ pub const ClusterRuntime = struct {
         if (res.status != 200) return error.PodStatusFailed;
         const st = try kube.parsePodStatus(self.allocator, res.body);
         self.allocator.free(st.pod_ip);
+        self.allocator.free(st.deletion_timestamp);
         return st.phase;
     }
 
@@ -162,9 +279,15 @@ pub fn parseExecResult(allocator: std.mem.Allocator, body: []const u8) !ClusterR
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch
         return error.ExecResponseUnparseable;
     defer parsed.deinit();
+    // Staged dupes: a failed stderr allocation must release the copied
+    // stdout instead of leaking it.
+    const stdout = try allocator.dupe(u8, parsed.value.stdout orelse "");
+    errdefer allocator.free(stdout);
+    const stderr = try allocator.dupe(u8, parsed.value.stderr orelse "");
+    errdefer allocator.free(stderr);
     return .{
-        .stdout = try allocator.dupe(u8, parsed.value.stdout orelse ""),
-        .stderr = try allocator.dupe(u8, parsed.value.stderr orelse ""),
+        .stdout = stdout,
+        .stderr = stderr,
         .exit_code = parsed.value.exit_code orelse -1,
     };
 }
@@ -253,7 +376,13 @@ const FakeTransport = struct {
         const idx = self.sequence_idx.get(key) orelse 0;
         const r = list.items[@min(idx, list.items.len - 1)];
         if (idx + 1 < list.items.len) {
-            try self.sequence_idx.put(try self.allocator.dupe(u8, key), idx + 1);
+            // getOrPut: re-putting an advancing sequence must not dupe a
+            // second key (the map keeps the first; the second would leak).
+            const gop = try self.sequence_idx.getOrPut(key);
+            if (!gop.found_existing) {
+                gop.key_ptr.* = try self.allocator.dupe(u8, key);
+            }
+            gop.value_ptr.* = idx + 1;
         }
         return .{ .status = r.status, .body = try allocator.dupe(u8, r.body) };
     }
@@ -265,6 +394,7 @@ const FakeTransport = struct {
 
 const PENDING_BODY = "{\"status\":{\"phase\":\"Pending\"}}";
 const RUNNING_BODY = "{\"status\":{\"phase\":\"Running\",\"podIP\":\"10.42.0.5\"}}";
+const DELETING_BODY = "{\"metadata\":{\"deletionTimestamp\":\"2026-12-23T05:46:00Z\"},\"status\":{\"phase\":\"Running\",\"podIP\":\"10.42.0.5\"}}";
 
 test "schedule creates the Pod and waits for Running, returning the IP" {
     var fake = FakeTransport.init(testing.allocator);
@@ -339,6 +469,48 @@ test "schedule reclaims an already-existing Pod (409)" {
     try testing.expectEqualStrings("10.42.0.5", ip);
 }
 
+test "schedule waits out a terminating Pod and recreates (409 with deletionTimestamp)" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // The name is taken by a Pod that is already terminating: reclaiming
+    // it would adopt an address that is about to be recycled.
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 409, "{\"kind\":\"Status\",\"reason\":\"AlreadyExists\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, DELETING_BODY);
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 404, "{\"kind\":\"Status\"}");
+    // The name is free: the create succeeds and the Pod goes Ready.
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, PENDING_BODY);
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    const ip = try rt.schedule("sb-1");
+    defer testing.allocator.free(ip);
+    try testing.expectEqualStrings("10.42.0.5", ip);
+}
+
+test "schedule refuses to reclaim a Pod that never leaves deletion" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 409, "{\"kind\":\"Status\",\"reason\":\"AlreadyExists\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, DELETING_BODY);
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, DELETING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    try testing.expectError(error.PodNotGone, rt.schedule("sb-1"));
+}
+
 test "delete tolerates 200 and 404" {
     var fake = FakeTransport.init(testing.allocator);
     defer fake.deinit();
@@ -353,6 +525,20 @@ test "delete tolerates 200 and 404" {
 
     try rt.delete("sb-1");
     try rt.delete("sb-2");
+}
+
+test "delete treats 202 as an accepted deletion" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-202", 202, "{\"kind\":\"Status\"}");
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+
+    try rt.delete("sb-202");
 }
 
 test "phase answers empty for a gone Pod and Running for a live one" {
@@ -399,6 +585,40 @@ test "exec posts to sandboxd's /exec on the pod IP and parses the result" {
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "http://10.42.0.5:2024/exec") != null);
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "\"command\":\"echo hello\"") != null);
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "\"timeout\":30") != null);
+}
+
+test "exec JSON-escapes the command" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+
+    try fake.push("POST", "http://10.42.0.5:2024/exec", 200, "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}");
+
+    // Quotes in the command must arrive JSON-escaped, not break the body.
+    const result = try rt.exec("10.42.0.5", "echo \"hi\"", 5);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "\"command\":\"echo \\\"hi\\\"\"") != null);
+}
+
+test "exec brackets an IPv6 Pod IP in the sandboxd URL" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+
+    try fake.push("POST", "http://[fd00::5]:2024/exec", 200, "{\"stdout\":\"ok\",\"stderr\":\"\",\"exit_code\":0}");
+
+    const result = try rt.exec("fd00::5", "echo hi", 5);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "http://[fd00::5]:2024/exec") != null);
+    // IPv4 stays unbracketed (covered by the round-trip test above).
 }
 
 test "parseExecResult defaults a missing exit code to -1" {

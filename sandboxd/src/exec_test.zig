@@ -162,10 +162,21 @@ test "runCommandWithEnv: injects FOO" {
     var obj: std.json.ObjectMap = .empty;
     defer obj.deinit(allocator);
     try obj.put(allocator, "FOO", .{ .string = "bar" });
-    const result = try exec.runCommandWithEnv(allocator, "echo -n \"$FOO\"", "/tmp", .{ .object = obj });
+    const result = try exec.runCommandWithEnv(allocator, "echo -n \"$FOO\"", "/tmp", .{ .object = obj }, 0);
     defer result.deinit(allocator);
     try std.testing.expectEqualStrings("bar", result.stdout);
     try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+}
+
+test "runCommandWithEnv: timeout kills a long-running command" {
+    // The non-streaming /exec path passes the request's timeout here:
+    // the killer SIGKILLs the shell when the deadline passes, and the
+    // reaped exit code reports the signal the shell way (128+9).
+    const allocator = std.testing.allocator;
+    const result = try exec.runCommandWithEnv(allocator, "echo started && sleep 30", "/tmp", .{ .null = {} }, 1);
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("started\n", result.stdout);
+    try std.testing.expectEqual(@as(i32, 137), result.exit_code);
 }
 
 test "runCommand: exit code non-zero" {
