@@ -509,7 +509,7 @@ pub const HttpTransport = struct {
             if (n == 0) break;
             try out.appendSlice(allocator, chunk[0..n]);
         }
-        return .{ .status = @backingInt(resp.head.status), .body = try out.toOwnedSlice(allocator) };
+        return .{ .status = @intFromEnum(resp.head.status), .body = try out.toOwnedSlice(allocator) };
     }
 
     pub fn transport(self: *HttpTransport) Transport {
