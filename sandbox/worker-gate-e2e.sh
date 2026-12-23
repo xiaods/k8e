@@ -30,6 +30,9 @@
 #   CORE_PORT is fixed at 7024: the core binds the compile-time constant
 #   (sandboxcore/src/config.zig), so other values are rejected, not
 #   silently ignored.
+#   GATE_ALLOW_STATE_RESET=1 declares the host disposable and lets the
+#   gate retire the registered containers and reset /var/lib/k8e-sandbox
+#   (a Worker's real state — the gate refuses to touch it otherwise).
 #
 # Findings are recorded in docs/kip-35-sandbox-core-service-workbench.md.
 
@@ -53,6 +56,10 @@ case "$ARCH" in
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
+# Absolute before use: the gate cds into WORKDIR below, and a relative
+# WORKDIR must keep resolving from the caller's directory.
+case "$WORKDIR" in /*) ;; *) WORKDIR="$PWD/$WORKDIR" ;; esac
+
 # The gVisor runtime is a Linux facility: the gate refuses to run on a
 # non-Linux host rather than producing a false pass (the binaries cross-
 # compile everywhere; runsc only executes on Linux).
@@ -64,8 +71,6 @@ fi
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CORE_BIN="${1:-$REPO_ROOT/zig-out/bin/k8e-sandbox-$CORE_ARCH}"
 [ -x "$CORE_BIN" ] || { echo "core binary missing: $CORE_BIN (zig build sandboxcore)" >&2; exit 1; }
-# Absolute paths: the gate cds into WORKDIR below, and the relative
-# default must keep resolving from there.
 CORE_BIN="$(readlink -f "$CORE_BIN")"
 SANDBOXD_BIN="$REPO_ROOT/zig-out/bin/sandboxd-$CORE_ARCH"
 
@@ -78,6 +83,25 @@ echo "== Worker gate E2E: arch=$ARCH core=$CORE_BIN runsc=$RUNSC_BIN"
 GV_TMP=""
 CORE_PID=""
 CORE_UP=""
+# Set once the gate has taken ownership of the state dir (after the
+# reset): only then may the exit path retire containers from the
+# registry — a gate that never started must not touch a real Worker's
+# state.
+GATE_OWNS_STATE=""
+# Retire every container the persisted registry knows about. The core's
+# own delete path is preferred (it confirms the container is gone before
+# removing the record); this is the recovery path for a core that died
+# first, and it must run BEFORE any file reset can orphan the containers.
+retire_from_state() {
+  [ -n "$GATE_OWNS_STATE" ] || return 0
+  local state="/var/lib/k8e-sandbox/state.json"
+  [ -f "$state" ] || return 0
+  local ids id
+  ids="$(grep -o '"id":"[^"]*"' "$state" | cut -d'"' -f4 || true)"
+  for id in $ids; do
+    "$RUNSC_BIN" delete -f "$id" >/dev/null 2>&1 || true
+  done
+}
 cleanup() {
   if [ -n "$CORE_UP" ] && [ -n "$CORE_PID" ] && kill -0 "$CORE_PID" 2>/dev/null; then
     local ids id
@@ -87,6 +111,7 @@ cleanup() {
       curl -fsS -m 5 -X DELETE "http://127.0.0.1:${CORE_PORT}/v1/actors/$id" >/dev/null 2>&1 || true
     done
   fi
+  retire_from_state
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null || true
   [ -n "$GV_TMP" ] && rm -rf "$GV_TMP" 2>/dev/null || true
 }
@@ -104,8 +129,16 @@ command -v "$RUNSC_BIN" >/dev/null 2>&1 || {
   curl -fsSL "https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}/${TARBALL}" -o "${GV_TMP}/${TARBALL}"
   zstd -d -f "${GV_TMP}/${TARBALL}"
   tar -xf "${GV_TMP}/gvisor-${GV_ARCH}.tar" -C "$GV_TMP" runsc containerd-shim-runsc-v1 gvisor-bin
-  mv "${GV_TMP}/runsc" "${GV_TMP}/containerd-shim-runsc-v1" /usr/local/bin/
-  [ -d "${GV_TMP}/gvisor-bin" ] && mv "${GV_TMP}/gvisor-bin" /usr/local/bin/ || true
+  # Install at the path RUNSC_BIN actually names, so the subsequent
+  # invocations target the binary that was just installed.
+  case "$RUNSC_BIN" in
+    */*) INSTALL_DIR="$(dirname "$RUNSC_BIN")" ;;
+    *) INSTALL_DIR="/usr/local/bin" ;;
+  esac
+  [ -d "$INSTALL_DIR" ] || { echo "runsc install dir missing: $INSTALL_DIR" >&2; exit 1; }
+  [ -w "$INSTALL_DIR" ] || { echo "runsc install dir not writable: $INSTALL_DIR" >&2; exit 1; }
+  mv "${GV_TMP}/runsc" "${GV_TMP}/containerd-shim-runsc-v1" "$INSTALL_DIR/"
+  [ -d "${GV_TMP}/gvisor-bin" ] && mv "${GV_TMP}/gvisor-bin" "$INSTALL_DIR/" || true
   "$RUNSC_BIN" --version | head -1
 }
 
@@ -126,9 +159,31 @@ mkdir -p "$WORKDIR"
 cd "$WORKDIR"
 
 # The core service uses the production paths (fixed constants): clean
-# previous runs so the gate starts from an empty registry.
-rm -rf /var/lib/k8e-sandbox/state.json /var/lib/k8e-sandbox/sandboxes /var/lib/k8e-sandbox/images
-mkdir -p /var/lib/k8e-sandbox
+# previous runs so the gate starts from an empty registry. Those paths
+# are a Worker's real state, not the gate's: a registry deleted out from
+# under a stopped Worker is treated as first boot on restart, and a
+# deleted checkpoint can never be restored. So the gate refuses to reset
+# a non-empty state dir unless the caller explicitly declares the host
+# disposable — and even then it retires the containers from the registry
+# BEFORE deleting the files, so no runsc container is left orphaned.
+STATE_DIR="/var/lib/k8e-sandbox"
+if [ -f "$STATE_DIR/state.json" ]; then
+  if [ "${GATE_ALLOW_STATE_RESET:-0}" != "1" ]; then
+    echo "refusing to reset: $STATE_DIR/state.json exists (a Worker's state;" >&2
+    echo "a missing registry reads as first boot on restart, and deleted checkpoints cannot be restored)" >&2
+    echo "run the gate on a disposable host, or set GATE_ALLOW_STATE_RESET=1 to retire its" >&2
+    echo "containers and discard the state" >&2
+    exit 1
+  fi
+  # The caller declared this state disposable: the gate owns it from
+  # here on, including the exit path.
+  GATE_OWNS_STATE=1
+  echo "GATE_ALLOW_STATE_RESET=1: retiring the registered containers, then discarding the state"
+  retire_from_state
+fi
+rm -rf "$STATE_DIR/state.json" "$STATE_DIR/sandboxes" "$STATE_DIR/images"
+mkdir -p "$STATE_DIR"
+GATE_OWNS_STATE=1
 
 # A staged sandbox image. The bundle contract (sandboxcore/src/runtime.zig
 # createBundle) launches /usr/local/bin/sandboxd as the sandbox init, and
@@ -208,6 +263,7 @@ EOF
   printf 'worker-gate-workbench\n' > "$ROOTFS/www/index.html"
   printf 'worker-gate\n' > "$ROOTFS/etc/hostname"
   tar -cf "$WORKDIR/image.tar" -C "$ROOTFS" .
+  WB_EXPECT="worker-gate-workbench"
 fi
 
 # ── 1. start the core service ────────────────────────────────────────────
@@ -304,15 +360,26 @@ echo "restored from the checkpoint into a running sandbox"
 # ── 6. workbench proxy ───────────────────────────────────────────────────
 
 # The workbench inside the sandbox answers on :8796; the proxy rides the
-# runsc exec path. A 2xx with a body is positive evidence the proxy
-# reached the in-sandbox workbench: 502 means the exec or the in-sandbox
-# request failed, 404/403 mean the Actor was missing or unassigned.
+# runsc exec path. Attribution: a 2xx can only come from the core's
+# workbenchRequest succeeding — its code path returns 404 for a missing
+# Actor without invoking runsc, 403 for an unassigned one, 503 without a
+# runtime, and 502 on any transport failure. So a 2xx is a response from
+# the known service inside the CLAIMED sandbox (the workbench sandboxd
+# supervises on :8796), not merely from any HTTP server. The fallback
+# rootfs additionally asserts its known marker content; the docker image
+# serves the real loopx workbench, whose body the gate does not model.
 WB_CODE=$(curl -s -o "$WORKDIR/wb-body" -w '%{http_code}' -m 30 \
   "http://127.0.0.1:$CORE_PORT/w/$ACTOR_ID/" || true)
 echo "workbench proxy status: $WB_CODE (body: $(head -c 80 "$WORKDIR/wb-body" 2>/dev/null))"
 case "$WB_CODE" in
   2??)
     [ -s "$WORKDIR/wb-body" ] || { echo "workbench proxy returned an empty body"; exit 1; }
+    if [ -n "${WB_EXPECT:-}" ]; then
+      grep -q "$WB_EXPECT" "$WORKDIR/wb-body" || {
+        echo "workbench proxy body does not carry the expected marker ($WB_EXPECT)";
+        exit 1;
+      }
+    fi
     ;;
   *) echo "workbench proxy expected a 2xx from the in-sandbox workbench, got $WB_CODE"; exit 1 ;;
 esac
