@@ -131,7 +131,10 @@ command -v "$RUNSC_BIN" >/dev/null 2>&1 || {
   # /tmp path lets another local user pre-plant an archive (or a symlink)
   # that this root-run script would then execute.
   GV_TMP="$(mktemp -d)"
-  curl -fsSL "https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}/${TARBALL}" -o "${GV_TMP}/${TARBALL}"
+  # --proto '=https' pins every redirect to https: the archive is
+  # extracted and its binaries run as root, so a downgraded hop is not
+  # acceptable (SonarCloud shell:S6506).
+  curl -fsSL --proto '=https' "https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}/${TARBALL}" -o "${GV_TMP}/${TARBALL}"
   zstd -d -f "${GV_TMP}/${TARBALL}"
   tar -xf "${GV_TMP}/gvisor-${GV_ARCH}.tar" -C "$GV_TMP" runsc containerd-shim-runsc-v1 gvisor-bin
   # Install the runtime at the exact path RUNSC_BIN names — a custom name
@@ -155,18 +158,19 @@ command -v "$RUNSC_BIN" >/dev/null 2>&1 || {
 # A slash-containing RUNSC_BIN must keep resolving to the same binary
 # after the gate cds into WORKDIR; a bare name resolves through PATH and
 # needs no rewrite.
-case "$RUNSC_BIN" in */*) RUNSC_BIN="$(readlink -f "$RUNSC_BIN")" ;; esac
+case "$RUNSC_BIN" in
+  */*) RUNSC_BIN="$(readlink -f "$RUNSC_BIN")" ;;
+  *)   : ;;
+esac
 
 # cgroup v2 without internal processes (Spike A): the current cgroup must
 # be empty of processes for runsc to enable subtree controllers. On a
 # systemd host this is automatic; move this shell to a child cgroup
 # otherwise.
-if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
-  if [ -n "$(cat /sys/fs/cgroup/cgroup.procs 2>/dev/null || true)" ]; then
-    mkdir -p /sys/fs/cgroup/init 2>/dev/null || true
-    echo $$ > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
-    echo "moved the shell to /init cgroup (root cgroup procs now: $(cat /sys/fs/cgroup/cgroup.procs 2>/dev/null | wc -l))"
-  fi
+if [ -f /sys/fs/cgroup/cgroup.controllers ] && [ -n "$(cat /sys/fs/cgroup/cgroup.procs 2>/dev/null || true)" ]; then
+  mkdir -p /sys/fs/cgroup/init 2>/dev/null || true
+  echo $$ > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true
+  echo "moved the shell to /init cgroup (root cgroup procs now: $(cat /sys/fs/cgroup/cgroup.procs 2>/dev/null | wc -l))"
 fi
 
 if [ "$WORKDIR_WAS_SET" != "1" ]; then
@@ -259,9 +263,9 @@ else
   # Copy a host binary plus, when dynamic, its interpreter and shared
   # libraries at their absolute paths so it runs inside the rootfs.
   copy_with_libs() {
-    cp "$1" "$2"
-    local lib
-    for lib in $(ldd "$1" 2>/dev/null); do
+    local src="$1" dst="$2" lib
+    cp "$src" "$dst"
+    for lib in $(ldd "$src" 2>/dev/null); do
       case "$lib" in /*) ;; *) continue ;; esac
       [ -f "$lib" ] || continue
       mkdir -p "$ROOTFS$(dirname "$lib")"
