@@ -569,12 +569,36 @@ pub const RoundtripResult = struct {
     body: []u8, // owned by the transport's caller
 };
 
+/// Monotonic nanoseconds — the clock Transport deadlines are expressed
+/// in. Both the cluster runtime's wait budget and HttpTransport's
+/// between-phase checks read this one clock, so a deadline computed by
+/// the caller means the same instant inside the transport.
+pub fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn checkDeadline(deadline_ns: ?u64) !void {
+    if (deadline_ns) |d| {
+        if (monotonicNowNs() >= d) return error.DeadlineExceeded;
+    }
+}
+
 pub const Transport = struct {
     ctx: *anyopaque,
-    roundtripFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult,
+    /// `deadline_ns` is a monotonicNowNs() deadline (or null for no
+    /// deadline): the caller propagates its remaining budget here so a
+    /// request started near the deadline cannot have its success
+    /// accepted after the budget expired. Implementations check it
+    /// between phases; std 0.17.1's http.Client has no per-call
+    /// deadline for a single blocking send/receiveHead, so one phase
+    /// can still overrun — but its result is then rejected with
+    /// error.DeadlineExceeded instead of being consumed.
+    roundtripFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult,
 
-    pub fn roundtrip(self: Transport, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
-        return self.roundtripFn(self.ctx, allocator, method, path, body);
+    pub fn roundtrip(self: Transport, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
+        return self.roundtripFn(self.ctx, allocator, method, path, body, deadline_ns);
     }
 };
 
@@ -582,11 +606,13 @@ pub const Transport = struct {
 /// Bearer token. Client certificates are not supported by std's TLS
 /// stack — alpha uses tokens (see the module comment).
 ///
-/// Known alpha limitation: receiveHead has no deadline parameter in the
-/// pinned std, so a server that never answers the response head blocks
-/// the roundtrip; the exec path bounds the work itself via the command
-/// timeout, and the API path relies on the API server's own timeouts
-/// until the transport grows a deadline (follow-up).
+/// Deadline handling: the caller's monotonic deadline is checked
+/// before sending, after the response head arrives, and before each
+/// body chunk, so an overrun phase's result is rejected rather than
+/// consumed. A single blocking send/receiveHead still has no deadline
+/// parameter in the pinned std (0.17.1), so one phase that never
+/// completes can block past the deadline; the exec path additionally
+/// bounds the work itself via the command timeout.
 pub const HttpTransport = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -596,8 +622,9 @@ pub const HttpTransport = struct {
         return .{ .allocator = allocator, .io = io, .cfg = cfg };
     }
 
-    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
+    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
         const self: *HttpTransport = @ptrCast(@alignCast(ctx));
+        try checkDeadline(deadline_ns);
 
         const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.cfg.server, path });
         defer allocator.free(url);
@@ -651,6 +678,7 @@ pub const HttpTransport = struct {
         });
         defer req.deinit();
 
+        try checkDeadline(deadline_ns);
         if (body) |b| {
             try req.sendBodyComplete(@constCast(b));
         } else {
@@ -659,12 +687,16 @@ pub const HttpTransport = struct {
 
         var redirect_buf: [2048]u8 = undefined;
         var resp = try req.receiveHead(&redirect_buf);
+        // A head that arrives after the caller's budget expired is not
+        // a success the caller may consume.
+        try checkDeadline(deadline_ns);
         var transfer_buf: [16384]u8 = undefined;
         const reader = resp.reader(&transfer_buf);
         var out = try std.ArrayList(u8).initCapacity(allocator, 256);
         errdefer out.deinit(allocator);
         var chunk: [4096]u8 = undefined;
         while (true) {
+            try checkDeadline(deadline_ns);
             // Read errors propagate: a short read is not the end of the
             // body; 0 bytes is the normal EOF path.
             const n = try reader.readSliceShort(&chunk);
@@ -827,34 +859,34 @@ pub const Client = struct {
     /// One Client is bound to one namespace: create, get, list and
     /// delete all address the same one, so a Pod this client created
     /// is always findable and cleanable by it.
-    pub fn createPod(self: *Client, spec: PodSpec) !RoundtripResult {
+    pub fn createPod(self: *Client, spec: PodSpec, deadline_ns: ?u64) !RoundtripResult {
         if (!validPodName(spec.name)) return error.InvalidPodName;
         const body = try podCreateJSON(self.allocator, spec);
         defer self.allocator.free(body);
         const path = try std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods", .{self.namespace});
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "POST", path, body);
+        return self.transport.roundtrip(self.allocator, "POST", path, body, deadline_ns);
     }
 
-    pub fn getPod(self: *Client, name: []const u8) !RoundtripResult {
+    pub fn getPod(self: *Client, name: []const u8, deadline_ns: ?u64) !RoundtripResult {
         const path = try self.podPath(name);
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "GET", path, null);
+        return self.transport.roundtrip(self.allocator, "GET", path, null, deadline_ns);
     }
 
-    pub fn deletePod(self: *Client, name: []const u8) !RoundtripResult {
+    pub fn deletePod(self: *Client, name: []const u8, deadline_ns: ?u64) !RoundtripResult {
         const path = try self.podPath(name);
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "DELETE", path, null);
+        return self.transport.roundtrip(self.allocator, "DELETE", path, null, deadline_ns);
     }
 
     /// Lists the controller's Pods (the reconciliation inventory).
     /// Both labels podCreateJSON writes are required: app alone would
     /// also match foreign Pods carrying the app label.
-    pub fn listPods(self: *Client) !RoundtripResult {
+    pub fn listPods(self: *Client, deadline_ns: ?u64) !RoundtripResult {
         const path = try std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", .{self.namespace});
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "GET", path, null);
+        return self.transport.roundtrip(self.allocator, "GET", path, null, deadline_ns);
     }
 };
 
@@ -983,8 +1015,11 @@ test "configFromEnv returns null without K8E_SANDBOX_KUBE_API" {
     // The developer's environment must not decide this test's outcome:
     // save, unset and restore the variable around the check.
     var api = EnvVar{ .name = "K8E_SANDBOX_KUBE_API" };
+    var ca = EnvVar{ .name = "K8E_SANDBOX_KUBE_CA" };
     api.save();
+    ca.save();
     defer api.restore();
+    defer ca.restore();
     const cfg = try configFromEnv(testing.allocator);
     try testing.expect(cfg == null);
 }
@@ -993,12 +1028,15 @@ test "configFromEnv reads the operator's environment and frees the config" {
     var api = EnvVar{ .name = "K8E_SANDBOX_KUBE_API" };
     var ns = EnvVar{ .name = "K8E_SANDBOX_KUBE_NAMESPACE" };
     var tok = EnvVar{ .name = "K8E_SANDBOX_KUBE_TOKEN" };
+    var ca = EnvVar{ .name = "K8E_SANDBOX_KUBE_CA" };
     api.save();
     ns.save();
     tok.save();
+    ca.save();
     defer api.restore();
     defer ns.restore();
     defer tok.restore();
+    defer ca.restore();
     _ = setenv("K8E_SANDBOX_KUBE_API", "https://127.0.0.1:6443", 1);
     _ = setenv("K8E_SANDBOX_KUBE_NAMESPACE", "env-ns", 1);
     _ = setenv("K8E_SANDBOX_KUBE_TOKEN", "env-token", 1);
@@ -1043,7 +1081,8 @@ const FakeTransport = struct {
         });
     }
 
-    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
+    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
+        _ = deadline_ns; // the fake answers instantly; deadline behaviour is HttpTransport's
         const self: *FakeTransport = @ptrCast(@alignCast(ctx));
         const call = if (body) |b|
             try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ method, path, b })
@@ -1086,7 +1125,7 @@ test "Client.createPod posts to the namespace path with the JSON body" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.createPod(.{ .name = "sb-1", .image = "img" });
+    const res = try client.createPod(.{ .name = "sb-1", .image = "img" }, null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 201), res.status);
     // The recorded call carries the create body.
@@ -1104,7 +1143,7 @@ test "Client.getPod parses phase and podIP; delete uses the pod path" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.getPod("sb-1");
+    const res = try client.getPod("sb-1", null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 200), res.status);
     const st = try parsePodStatus(testing.allocator, res.body);
@@ -1116,7 +1155,7 @@ test "Client.getPod parses phase and podIP; delete uses the pod path" {
     try testing.expectEqualStrings("Running", st.phase);
     try testing.expectEqualStrings("10.42.0.5", st.pod_ip);
 
-    const del = try client.deletePod("sb-1");
+    const del = try client.deletePod("sb-1", null);
     defer testing.allocator.free(del.body);
     try testing.expectEqual(@as(u16, 200), del.status);
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[1], "DELETE /api/v1/namespaces/sandbox-matrix/pods/sb-1") != null);
@@ -1169,9 +1208,9 @@ test "Client rejects a Pod name that is not a DNS-1123 subdomain" {
     defer fake.deinit();
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    try testing.expectError(error.InvalidPodName, client.getPod("../secrets"));
-    try testing.expectError(error.InvalidPodName, client.deletePod("sb?x"));
-    try testing.expectError(error.InvalidPodName, client.createPod(.{ .name = "sb/1", .image = "img" }));
+    try testing.expectError(error.InvalidPodName, client.getPod("../secrets", null));
+    try testing.expectError(error.InvalidPodName, client.deletePod("sb?x", null));
+    try testing.expectError(error.InvalidPodName, client.createPod(.{ .name = "sb/1", .image = "img" }, null));
     // No request may reach the transport with an unvalidated name.
     try testing.expectEqual(@as(usize, 0), fake.calls.items.len);
 }
@@ -1183,7 +1222,7 @@ test "listPods uses the managed label selector" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.listPods();
+    const res = try client.listPods(null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 200), res.status);
     const call = fake.calls.items[0];
@@ -1423,8 +1462,19 @@ test "HttpTransport refuses to carry a bearer token over plaintext" {
         .namespace = "sandbox-matrix",
         .token = "sekrit",
     });
-    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null);
+    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null, null);
     try testing.expectError(error.TokenRequiresHttps, res);
+}
+
+test "HttpTransport rejects a request whose deadline already passed" {
+    var t = HttpTransport.init(testing.allocator, undefined, .{
+        .server = "https://127.0.0.1:6443",
+        .namespace = "sandbox-matrix",
+    });
+    // A deadline of 0 is always in the past for a monotonic clock:
+    // the propagated budget must stop the roundtrip before it starts.
+    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null, 0);
+    try testing.expectError(error.DeadlineExceeded, res);
 }
 
 test "HttpTransport builds a CA bundle from PEM memory" {

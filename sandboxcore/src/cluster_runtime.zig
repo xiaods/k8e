@@ -36,13 +36,12 @@ const kube = @import("kube.zig");
 /// terminating Pod's name frees up.
 const max_reclaim_attempts: usize = 3;
 
-/// Monotonic nanoseconds: the wait budget must measure elapsed time —
-/// counting polls lets a slow getPod spend the budget without the
-/// clock noticing.
+/// Monotonic nanoseconds (kube.monotonicNowNs — the same clock the
+/// transport checks deadlines against): the wait budget must measure
+/// elapsed time — counting polls lets a slow getPod spend the budget
+/// without the clock noticing.
 fn monotonicNow() u64 {
-    var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+    return kube.monotonicNowNs();
 }
 
 pub const ClusterRuntime = struct {
@@ -99,7 +98,7 @@ pub const ClusterRuntime = struct {
             const res = try self.client.createPod(.{
                 .name = id,
                 .image = self.client.image,
-            });
+            }, null);
             defer self.allocator.free(res.body);
             switch (res.status) {
                 201 => break,
@@ -121,7 +120,7 @@ pub const ClusterRuntime = struct {
     /// True when the Pod exists and has started terminating
     /// (deletionTimestamp set). A gone Pod (404) is not deleting.
     fn isDeleting(self: *ClusterRuntime, id: []const u8) !bool {
-        const res = try self.client.getPod(id);
+        const res = try self.client.getPod(id, null);
         defer self.allocator.free(res.body);
         if (res.status != 200) return false;
         const st = try kube.parsePodStatus(self.allocator, res.body);
@@ -141,7 +140,13 @@ pub const ClusterRuntime = struct {
         var retries: usize = 0;
         const deadline = monotonicNow() +| self.wait_timeout_ns;
         while (true) {
-            const res = try self.client.getPod(id);
+            // The remaining budget rides into the request: a poll that
+            // starts near the deadline cannot have a late 404 accepted
+            // as removal once the transport reports DeadlineExceeded.
+            const res = self.client.getPod(id, deadline) catch |err| {
+                if (err == error.DeadlineExceeded) return error.PodNotGone;
+                return err;
+            };
             defer self.allocator.free(res.body);
             if (res.status == 404) return;
             if (test_mode) {
@@ -164,7 +169,15 @@ pub const ClusterRuntime = struct {
         var retries: usize = 0;
         const deadline = monotonicNow() +| self.wait_timeout_ns;
         while (true) {
-            const res = try self.client.getPod(id);
+            // The remaining budget rides into the request: a poll that
+            // starts near the deadline cannot have a late Running
+            // response accepted once the transport reports
+            // DeadlineExceeded (the post-response check below is the
+            // second line of defence for transports that ignore it).
+            const res = self.client.getPod(id, deadline) catch |err| {
+                if (err == error.DeadlineExceeded) return error.PodNotRunning;
+                return err;
+            };
             defer self.allocator.free(res.body);
             if (res.status == 200) {
                 const st = try kube.parsePodStatus(self.allocator, res.body);
@@ -229,7 +242,11 @@ pub const ClusterRuntime = struct {
         // expects — the full URL rides as the path when the transport's
         // server is empty (the ExecTransport contract, see the field
         // doc on exec_transport).
-        const res = try self.exec_transport.roundtrip(self.allocator, "POST", path, body);
+        // No transport deadline here: sandboxd enforces timeout_secs
+        // itself (its runner kills the command at the deadline), so
+        // the response is the result of that enforcement, not a race
+        // against a client-side clock.
+        const res = try self.exec_transport.roundtrip(self.allocator, "POST", path, body, null);
         defer self.allocator.free(res.body);
         if (res.status != 200) return error.ExecFailed;
         return parseExecResult(self.allocator, res.body);
@@ -240,7 +257,7 @@ pub const ClusterRuntime = struct {
     /// the object is finalizing asynchronously — the Pod is going away
     /// either way.
     pub fn delete(self: *ClusterRuntime, id: []const u8) !void {
-        const res = try self.client.deletePod(id);
+        const res = try self.client.deletePod(id, null);
         defer self.allocator.free(res.body);
         switch (res.status) {
             200, 202, 404 => {}, // deleted, accepted, or already gone
@@ -251,7 +268,7 @@ pub const ClusterRuntime = struct {
     /// The Pod's phase, or an empty string when the Pod is gone (404).
     /// Caller frees.
     pub fn phase(self: *ClusterRuntime, id: []const u8) ![]const u8 {
-        const res = try self.client.getPod(id);
+        const res = try self.client.getPod(id, null);
         defer self.allocator.free(res.body);
         if (res.status == 404) return try self.allocator.dupe(u8, "");
         if (res.status != 200) return error.PodStatusFailed;
@@ -361,7 +378,8 @@ const FakeTransport = struct {
         try gop.value_ptr.*.append(self.allocator, .{ .status = status, .body = body });
     }
 
-    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!kube.RoundtripResult {
+    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!kube.RoundtripResult {
+        _ = deadline_ns; // the fake answers instantly; deadline behaviour is HttpTransport's
         const self: *FakeTransport = @ptrCast(@alignCast(ctx));
         const call = if (body) |b|
             try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ method, path, b })
