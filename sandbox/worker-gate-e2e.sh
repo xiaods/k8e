@@ -40,6 +40,8 @@ set -euo pipefail
 
 GV_VERSION="${GV_VERSION:-release-20261214.0}"
 RUNSC_BIN="${RUNSC_BIN:-/usr/local/bin/runsc}"
+WORKDIR_WAS_SET=0
+[ -n "${WORKDIR:-}" ] && WORKDIR_WAS_SET=1
 WORKDIR="${WORKDIR:-/tmp/k8e-worker-gate}"
 CORE_PORT="${CORE_PORT:-7024}"
 
@@ -83,6 +85,7 @@ echo "== Worker gate E2E: arch=$ARCH core=$CORE_BIN runsc=$RUNSC_BIN"
 GV_TMP=""
 CORE_PID=""
 CORE_UP=""
+WORKDIR_IS_TEMP=""
 # Set once the gate has taken ownership of the state dir (after the
 # reset): only then may the exit path retire containers from the
 # registry — a gate that never started must not touch a real Worker's
@@ -99,7 +102,8 @@ retire_from_state() {
   local ids id
   ids="$(grep -o '"id":"[^"]*"' "$state" | cut -d'"' -f4 || true)"
   for id in $ids; do
-    "$RUNSC_BIN" delete -f "$id" >/dev/null 2>&1 || true
+    # runsc's delete FlagSet defines only --force (no -f short form).
+    "$RUNSC_BIN" delete --force "$id" >/dev/null 2>&1 || true
   done
 }
 cleanup() {
@@ -114,6 +118,7 @@ cleanup() {
   retire_from_state
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null || true
   [ -n "$GV_TMP" ] && rm -rf "$GV_TMP" 2>/dev/null || true
+  [ -n "$WORKDIR_IS_TEMP" ] && rm -rf "$WORKDIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -129,18 +134,28 @@ command -v "$RUNSC_BIN" >/dev/null 2>&1 || {
   curl -fsSL "https://github.com/gvisor/gvisor/releases/download/${GV_VERSION}/${TARBALL}" -o "${GV_TMP}/${TARBALL}"
   zstd -d -f "${GV_TMP}/${TARBALL}"
   tar -xf "${GV_TMP}/gvisor-${GV_ARCH}.tar" -C "$GV_TMP" runsc containerd-shim-runsc-v1 gvisor-bin
-  # Install at the path RUNSC_BIN actually names, so the subsequent
-  # invocations target the binary that was just installed.
+  # Install the runtime at the exact path RUNSC_BIN names — a custom name
+  # like runsc-gate must not receive a differently-named binary — and the
+  # shim alongside it. A bare name resolves through PATH from the
+  # conventional location.
   case "$RUNSC_BIN" in
     */*) INSTALL_DIR="$(dirname "$RUNSC_BIN")" ;;
     *) INSTALL_DIR="/usr/local/bin" ;;
   esac
   [ -d "$INSTALL_DIR" ] || { echo "runsc install dir missing: $INSTALL_DIR" >&2; exit 1; }
   [ -w "$INSTALL_DIR" ] || { echo "runsc install dir not writable: $INSTALL_DIR" >&2; exit 1; }
-  mv "${GV_TMP}/runsc" "${GV_TMP}/containerd-shim-runsc-v1" "$INSTALL_DIR/"
+  case "$RUNSC_BIN" in
+    */*) mv "${GV_TMP}/runsc" "$RUNSC_BIN" ;;
+    *)   mv "${GV_TMP}/runsc" "$INSTALL_DIR/runsc" ;;
+  esac
+  mv "${GV_TMP}/containerd-shim-runsc-v1" "$INSTALL_DIR/"
   [ -d "${GV_TMP}/gvisor-bin" ] && mv "${GV_TMP}/gvisor-bin" "$INSTALL_DIR/" || true
   "$RUNSC_BIN" --version | head -1
 }
+# A slash-containing RUNSC_BIN must keep resolving to the same binary
+# after the gate cds into WORKDIR; a bare name resolves through PATH and
+# needs no rewrite.
+case "$RUNSC_BIN" in */*) RUNSC_BIN="$(readlink -f "$RUNSC_BIN")" ;; esac
 
 # cgroup v2 without internal processes (Spike A): the current cgroup must
 # be empty of processes for runsc to enable subtree controllers. On a
@@ -154,8 +169,16 @@ if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
   fi
 fi
 
-rm -rf "$WORKDIR"
-mkdir -p "$WORKDIR"
+if [ "$WORKDIR_WAS_SET" != "1" ]; then
+  # A unique private directory: a predictable /tmp path would let another
+  # local account win the recreate race after the rm and own the gate's
+  # files (core.log redirection included).
+  WORKDIR="$(mktemp -d "$WORKDIR.XXXXXX")"
+  WORKDIR_IS_TEMP=1
+else
+  rm -rf "$WORKDIR"
+  mkdir -p "$WORKDIR"
+fi
 cd "$WORKDIR"
 
 # The core service uses the production paths (fixed constants): clean
@@ -167,10 +190,11 @@ cd "$WORKDIR"
 # disposable — and even then it retires the containers from the registry
 # BEFORE deleting the files, so no runsc container is left orphaned.
 STATE_DIR="/var/lib/k8e-sandbox"
-if [ -f "$STATE_DIR/state.json" ]; then
+if [ -d "$STATE_DIR" ] && [ -n "$(ls -A "$STATE_DIR" 2>/dev/null)" ]; then
   if [ "${GATE_ALLOW_STATE_RESET:-0}" != "1" ]; then
-    echo "refusing to reset: $STATE_DIR/state.json exists (a Worker's state;" >&2
-    echo "a missing registry reads as first boot on restart, and deleted checkpoints cannot be restored)" >&2
+    echo "refusing to reset: $STATE_DIR is not empty (a Worker's state — staged" >&2
+    echo "images, sandbox bundles, checkpoints, or the registry; a missing registry reads" >&2
+    echo "as first boot on restart, and deleted checkpoints cannot be restored)" >&2
     echo "run the gate on a disposable host, or set GATE_ALLOW_STATE_RESET=1 to retire its" >&2
     echo "containers and discard the state" >&2
     exit 1
@@ -180,6 +204,17 @@ if [ -f "$STATE_DIR/state.json" ]; then
   GATE_OWNS_STATE=1
   echo "GATE_ALLOW_STATE_RESET=1: retiring the registered containers, then discarding the state"
   retire_from_state
+  # The reset may not discard state while a registered container is
+  # still live: verify the retirement actually landed before the files go.
+  if [ -f "$STATE_DIR/state.json" ]; then
+    LIST_OUT="$("$RUNSC_BIN" list)" || { echo "runsc list failed; refusing to reset" >&2; exit 1; }
+    for id in $(grep -o '"id":"[^"]*"' "$STATE_DIR/state.json" | cut -d'"' -f4); do
+      if printf '%s\n' "$LIST_OUT" | grep -q "^$id "; then
+        echo "container $id is still registered after retirement; refusing to discard the state" >&2
+        exit 1
+      fi
+    done
+  fi
 fi
 rm -rf "$STATE_DIR/state.json" "$STATE_DIR/sandboxes" "$STATE_DIR/images"
 mkdir -p "$STATE_DIR"
@@ -195,10 +230,14 @@ GATE_OWNS_STATE=1
 echo "== staging the sandbox image"
 if command -v docker >/dev/null 2>&1; then
   echo "docker present: building the gate image from sandbox/Dockerfile"
-  [ -f "$SANDBOXD_BIN" ] || { echo "sandboxd binary missing: $SANDBOXD_BIN (zig build sandboxd)" >&2; exit 1; }
   CTX="$WORKDIR/docker-context"
   mkdir -p "$CTX/bin"
-  cp "$SANDBOXD_BIN" "$CTX/bin/sandboxd-$CORE_ARCH"
+  # The Dockerfile's picker stage unconditionally COPYs BOTH architecture
+  # binaries; the context must carry the full set, not just this host's.
+  for t in x86_64-linux-musl aarch64-linux-musl; do
+    [ -f "$REPO_ROOT/zig-out/bin/sandboxd-$t" ] || { echo "sandboxd binary missing: $REPO_ROOT/zig-out/bin/sandboxd-$t (zig build sandboxd)" >&2; exit 1; }
+    cp "$REPO_ROOT/zig-out/bin/sandboxd-$t" "$CTX/bin/sandboxd-$t"
+  done
   # First build pulls node:24-bookworm-slim and installs the agent stack;
   # later runs are cache hits.
   DOCKER_BUILDKIT=1 docker build --platform "linux/$GV_ARCH" \
