@@ -302,10 +302,16 @@ pub const Flat = struct {
                 const key_lead = content.len - std.mem.trimStart(u8, content, " \t").len;
                 item_key_col = lead + 2 + key_lead;
             } else if (std.mem.eql(u8, content, "-")) {
-                is_list = true;
-                content = "";
-                // A bare "-" defers the key column to the first key line
-                // that follows.
+                // A bare "-" still closes the previous entry: flush
+                // and reset it here, before the colon lookup below
+                // would skip this line entirely and carry the previous
+                // entry's fields into this one. The key column defers
+                // to the first key line that follows.
+                try F.flush(a, &map, section, entry_name, server, ca, ca_file, token, ctx_cluster, ctx_user, ctx_namespace);
+                F.resetEntry(&entry_name, &server, &ca, &ca_file, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
+                sub = .none;
+                item_key_indent = null;
+                continue;
             }
             const colon = std.mem.indexOfScalar(u8, content, ':') orelse continue;
             const key = std.mem.trim(u8, content[0..colon], " \t");
@@ -823,7 +829,9 @@ pub fn validPodName(name: []const u8) bool {
     for (name, 0..) |c, i| {
         switch (c) {
             'a'...'z', '0'...'9' => {},
-            '-' => if (i == 0 or i == name.len - 1) return false,
+            // A label must not start or end with '-': a hyphen next to
+            // a dot (or the name boundary) puts one at a label edge.
+            '-' => if (i == 0 or i == name.len - 1 or name[i - 1] == '.' or name[i + 1] == '.') return false,
             '.' => {
                 if (i == 0 or i == name.len - 1) return false;
                 if (name[i + 1] == '.') return false;
@@ -890,8 +898,42 @@ pub const Client = struct {
     }
 };
 
+/// Length of the valid UTF-8 sequence starting at s[i] (i at a
+/// multi-byte lead), or null when the bytes there are not valid
+/// UTF-8: truncated, overlong, surrogate, or past U+10FFFF. JSON
+/// parsers (std.json included) reject invalid bytes inside strings,
+/// so producers must not copy them through raw.
+pub fn utf8SeqLen(s: []const u8, i: usize) ?usize {
+    const b0 = s[i];
+    var len: usize = undefined;
+    var cp: u32 = undefined;
+    var min: u32 = undefined;
+    if (b0 >= 0xC2 and b0 <= 0xDF) {
+        len = 2;
+        cp = b0 & 0x1F;
+        min = 0x80;
+    } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+        len = 3;
+        cp = b0 & 0x0F;
+        min = 0x800;
+    } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+        len = 4;
+        cp = b0 & 0x07;
+        min = 0x10000;
+    } else return null;
+    if (i + len > s.len) return null;
+    for (s[i + 1 .. i + len]) |b| {
+        if (b < 0x80 or b > 0xBF) return null;
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (cp < min or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return null;
+    return len;
+}
+
 fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         switch (c) {
             '"' => try out.appendSlice(allocator, "\\\""),
             '\\' => try out.appendSlice(allocator, "\\\\"),
@@ -903,11 +945,28 @@ fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []con
                     var buf: [8]u8 = undefined;
                     const t = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c});
                     try out.appendSlice(allocator, t);
-                } else {
-                    try out.append(allocator, c);
+                    i += 1;
+                    continue;
                 }
+                if (c < 0x80) {
+                    try out.append(allocator, c);
+                    i += 1;
+                    continue;
+                }
+                // Multi-byte: copy valid UTF-8 through; replace each
+                // invalid byte with U+FFFD so the output stays valid
+                // JSON for strict parsers.
+                if (utf8SeqLen(s, i)) |len| {
+                    try out.appendSlice(allocator, s[i .. i + len]);
+                    i += len;
+                } else {
+                    try out.appendSlice(allocator, "\\ufffd");
+                    i += 1;
+                }
+                continue;
             },
         }
+        i += 1;
     }
 }
 
@@ -1197,6 +1256,8 @@ test "validPodName accepts DNS-1123 subdomains and rejects path metacharacters" 
     try testing.expect(!validPodName(".sb")); // leading '.'
     try testing.expect(!validPodName("sb.")); // trailing '.'
     try testing.expect(!validPodName("sb..1")); // empty label
+    try testing.expect(!validPodName("a.-b")); // label starts with '-'
+    try testing.expect(!validPodName("a-.b")); // label ends with '-'
     try testing.expect(!validPodName("sb/1")); // path separator
     try testing.expect(!validPodName("sb?x")); // query
     try testing.expect(!validPodName("sb#x")); // fragment
@@ -1377,6 +1438,41 @@ test "kubeconfig parser handles a bare-dash sequence entry" {
     defer flat.deinit();
     try testing.expectEqualStrings("https://127.0.0.4:6443", flat.clusterServer("gate4").?);
     try testing.expectEqualStrings("gate4", flat.contextCluster("gate4-ctx").?);
+}
+
+test "kubeconfig parser: a bare dash closes the previous entry" {
+    // Regression: the bare "-" line has no colon, and the parser used
+    // to skip it before flushing — user a's token carried into user b.
+    const two_users =
+        \\users:
+        \\-
+        \\  name: a
+        \\  user:
+        \\    token: t-a
+        \\-
+        \\  name: b
+        \\  user:
+        \\    token: t-b
+        \\-
+        \\  name: c
+        \\  user: {}
+    ;
+    var flat = Flat.parse(testing.allocator, two_users) catch return error.TestUnexpectedResult;
+    defer flat.deinit();
+    try testing.expectEqualStrings("t-a", flat.userToken("a").?);
+    try testing.expectEqualStrings("t-b", flat.userToken("b").?);
+    // c has no token field: nothing may leak in from b.
+    try testing.expect(flat.userToken("c") == null);
+}
+
+test "jsonEscape replaces invalid UTF-8 bytes with U+FFFD" {
+    const out = try jsonEscape(testing.allocator, "a\xffb");
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("a\\ufffdb", out);
+    // Valid multi-byte UTF-8 passes through unchanged.
+    const ok = try jsonEscape(testing.allocator, "héllo");
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("héllo", ok);
 }
 
 test "configFromKubeconfig loads the certificate-authority file, data wins" {

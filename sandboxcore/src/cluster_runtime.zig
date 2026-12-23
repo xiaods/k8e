@@ -93,52 +93,71 @@ pub const ClusterRuntime = struct {
     /// address that is about to be recycled. schedule waits for the
     /// name to free (bounded by the wait budget) and retries the create.
     pub fn schedule(self: *ClusterRuntime, id: []const u8) ![]u8 {
+        // One deadline for the whole call: create, any 409 reclaim
+        // cycles, removal waits and the Running poll all spend the
+        // same budget instead of each starting a fresh one.
+        const deadline = monotonicNow() +| self.wait_timeout_ns;
         var reclaim_attempts: usize = 0;
         while (true) {
-            const res = try self.client.createPod(.{
+            const res = self.client.createPod(.{
                 .name = id,
                 .image = self.client.image,
-            }, null);
+            }, deadline) catch |err| {
+                if (err == error.DeadlineExceeded) return error.PodCreateFailed;
+                return err;
+            };
             defer self.allocator.free(res.body);
             switch (res.status) {
                 201 => break,
                 409 => {
                     reclaim_attempts += 1;
                     if (reclaim_attempts > max_reclaim_attempts) return error.PodCreateFailed;
-                    if (try self.isDeleting(id)) {
-                        try self.waitForRemoval(id);
-                        continue; // the name is free again: retry the create
+                    switch (try self.existingPodState(id, deadline)) {
+                        .gone => continue, // vanished after the 409: retry the create
+                        .deleting => {
+                            try self.waitForRemoval(id, deadline);
+                            continue; // the name is free again: retry the create
+                        },
+                        .live => break, // live Pod: the reclaim path
                     }
-                    break; // live Pod: the reclaim path
                 },
                 else => return error.PodCreateFailed,
             }
         }
-        return self.waitForRunning(id);
+        return self.waitForRunning(id, deadline);
     }
 
-    /// True when the Pod exists and has started terminating
-    /// (deletionTimestamp set). A gone Pod (404) is not deleting.
-    fn isDeleting(self: *ClusterRuntime, id: []const u8) !bool {
-        const res = try self.client.getPod(id, null);
+    const ExistingPodState = enum { live, deleting, gone };
+
+    /// Classifies the Pod holding `id`'s name after a 409. The three
+    /// answers drive different schedule paths: a gone Pod (404 —
+    /// removed between the 409 and this GET) retries the create, a
+    /// deleting Pod waits for removal, and only a live Pod is
+    /// reclaimed. Any other status is an error, never silently
+    /// treated as live.
+    fn existingPodState(self: *ClusterRuntime, id: []const u8, deadline: u64) !ExistingPodState {
+        const res = self.client.getPod(id, deadline) catch |err| {
+            if (err == error.DeadlineExceeded) return error.PodNotRunning;
+            return err;
+        };
         defer self.allocator.free(res.body);
-        if (res.status != 200) return false;
+        if (res.status == 404) return .gone;
+        if (res.status != 200) return error.PodStatusFailed;
         const st = try kube.parsePodStatus(self.allocator, res.body);
         defer self.allocator.free(st.phase);
         defer self.allocator.free(st.pod_ip);
         defer self.allocator.free(st.deletion_timestamp);
-        return st.deletion_timestamp.len > 0;
+        return if (st.deletion_timestamp.len > 0) .deleting else .live;
     }
 
     /// Polls until the Pod is gone (404). The wait budget bounds the
     /// poll; a Pod that outlives it fails the schedule instead of
     /// letting the caller adopt a recycled address.
-    fn waitForRemoval(self: *ClusterRuntime, id: []const u8) !void {
+    fn waitForRemoval(self: *ClusterRuntime, id: []const u8, deadline: u64) !void {
         // Test mode (poll_ns == 0): never sleep; one retry, then the
         // budget is exhausted — the fake transport drives removal.
         const test_mode = self.poll_ns == 0;
         var retries: usize = 0;
-        const deadline = monotonicNow() +| self.wait_timeout_ns;
         while (true) {
             // The remaining budget rides into the request: a poll that
             // starts near the deadline cannot have a late 404 accepted
@@ -161,13 +180,12 @@ pub const ClusterRuntime = struct {
     }
 
     /// Polls getPod until phase Running; returns the Pod IP.
-    fn waitForRunning(self: *ClusterRuntime, id: []const u8) ![]u8 {
+    fn waitForRunning(self: *ClusterRuntime, id: []const u8, deadline: u64) ![]u8 {
         // Test mode (poll_ns == 0): never sleep; one retry, then the
         // budget is exhausted — the fake transport drives phase
         // transitions directly and no real clock runs.
         const test_mode = self.poll_ns == 0;
         var retries: usize = 0;
-        const deadline = monotonicNow() +| self.wait_timeout_ns;
         while (true) {
             // The remaining budget rides into the request: a poll that
             // starts near the deadline cannot have a late Running
@@ -184,7 +202,12 @@ pub const ClusterRuntime = struct {
                 defer self.allocator.free(st.phase);
                 defer self.allocator.free(st.pod_ip);
                 defer self.allocator.free(st.deletion_timestamp);
-                if (std.mem.eql(u8, st.phase, "Running") and st.pod_ip.len > 0) {
+                // A terminating Pod can still report Running + IP
+                // during its grace period; its address is about to be
+                // recycled, so it is never adopted as a live sandbox.
+                // Polling continues: the Pod either disappears (404) or
+                // the shared budget expires.
+                if (std.mem.eql(u8, st.phase, "Running") and st.pod_ip.len > 0 and st.deletion_timestamp.len == 0) {
                     // A success that arrives after the budget expired
                     // does not extend the operation.
                     if (monotonicNow() >= deadline) return error.PodNotRunning;
@@ -214,6 +237,9 @@ pub const ClusterRuntime = struct {
         stdout: []u8,
         stderr: []u8,
         exit_code: i32,
+        /// sandboxd cut the captured output at its limit: stdout/stderr
+        /// are partial, and a caller must not treat them as complete.
+        truncated: bool,
     };
 
     pub fn exec(self: *ClusterRuntime, pod_ip: []const u8, command: []const u8, timeout_secs: u32) !ExecResult {
@@ -279,9 +305,17 @@ pub const ClusterRuntime = struct {
     }
 
     pub fn isRunning(self: *ClusterRuntime, id: []const u8) !bool {
-        const p = try self.phase(id);
-        defer self.allocator.free(p);
-        return std.mem.eql(u8, p, "Running");
+        // Not via phase(): a terminating Pod still reports Running
+        // during its grace period, but it is not a live sandbox.
+        const res = try self.client.getPod(id, null);
+        defer self.allocator.free(res.body);
+        if (res.status == 404) return false;
+        if (res.status != 200) return error.PodStatusFailed;
+        const st = try kube.parsePodStatus(self.allocator, res.body);
+        defer self.allocator.free(st.phase);
+        defer self.allocator.free(st.pod_ip);
+        defer self.allocator.free(st.deletion_timestamp);
+        return std.mem.eql(u8, st.phase, "Running") and st.deletion_timestamp.len == 0;
     }
 };
 
@@ -292,6 +326,7 @@ pub fn parseExecResult(allocator: std.mem.Allocator, body: []const u8) !ClusterR
         stdout: ?[]const u8 = null,
         stderr: ?[]const u8 = null,
         exit_code: ?i32 = null,
+        truncated: ?bool = null,
     };
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch
         return error.ExecResponseUnparseable;
@@ -306,6 +341,7 @@ pub fn parseExecResult(allocator: std.mem.Allocator, body: []const u8) !ClusterR
         .stdout = stdout,
         .stderr = stderr,
         .exit_code = parsed.value.exit_code orelse -1,
+        .truncated = parsed.value.truncated orelse false,
     };
 }
 
@@ -645,4 +681,66 @@ test "parseExecResult defaults a missing exit code to -1" {
     defer testing.allocator.free(result.stderr);
     try testing.expectEqual(@as(i32, -1), result.exit_code);
     try testing.expectEqualStrings("x", result.stdout);
+    try testing.expect(!result.truncated);
+}
+
+test "parseExecResult preserves the truncated flag" {
+    const result = try parseExecResult(testing.allocator, "{\"stdout\":\"x\",\"truncated\":true}");
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expect(result.truncated);
+}
+
+test "schedule does not adopt a terminating Pod that still reports Running" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-term", 200, DELETING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    try testing.expectError(error.PodNotRunning, rt.schedule("sb-term"));
+    // isRunning agrees: terminating is not running.
+    try testing.expect(!try rt.isRunning("sb-term"));
+}
+
+test "schedule retries the create when the conflicting Pod is already gone" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // 409, then the old Pod vanishes before the classification GET
+    // (404): schedule must retry the create, not poll a ghost.
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 409, "{\"kind\":\"Status\",\"reason\":\"AlreadyExists\"}");
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-gone-race", 404, "{\"kind\":\"Status\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-gone-race", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    const ip = try rt.schedule("sb-gone-race");
+    defer testing.allocator.free(ip);
+    try testing.expectEqualStrings("10.42.0.5", ip);
+}
+
+test "parseExecResult accepts sandboxd output sanitized by the producer" {
+    // A command emitting raw 0xff: kube.jsonEscape (the producer
+    // encoding) replaces the invalid byte with U+FFFD, so the body
+    // handed to the parser is valid JSON and the result survives.
+    const escaped = try kube.jsonEscape(testing.allocator, "\xff");
+    defer testing.allocator.free(escaped);
+    const body = try std.fmt.allocPrint(testing.allocator, "{{\"stdout\":\"{s}\",\"stderr\":\"\",\"exit_code\":0}}", .{escaped});
+    defer testing.allocator.free(body);
+    const result = try parseExecResult(testing.allocator, body);
+    defer testing.allocator.free(result.stdout);
+    defer testing.allocator.free(result.stderr);
+    try testing.expectEqualStrings("\u{fffd}", result.stdout);
 }
