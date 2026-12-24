@@ -162,10 +162,37 @@ test "runCommandWithEnv: injects FOO" {
     var obj: std.json.ObjectMap = .empty;
     defer obj.deinit(allocator);
     try obj.put(allocator, "FOO", .{ .string = "bar" });
-    const result = try exec.runCommandWithEnv(allocator, "echo -n \"$FOO\"", "/tmp", .{ .object = obj });
+    const result = try exec.runCommandWithEnv(allocator, "echo -n \"$FOO\"", "/tmp", .{ .object = obj }, 0);
     defer result.deinit(allocator);
     try std.testing.expectEqualStrings("bar", result.stdout);
     try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+}
+
+test "runCommandWithEnv: timeout kills a long-running command" {
+    // The non-streaming /exec path passes the request's timeout here:
+    // the killer SIGKILLs the shell's process group when the deadline
+    // passes, and the reaped exit code reports the signal the shell
+    // way (128+9). The trailing `; echo done` keeps the shell alive
+    // as sleep's parent (no exec optimization on the sleep), and the
+    // duration bound makes the test fail if the deadline is not
+    // enforced — an unenforced sleep 30 would still print "started"
+    // and eventually report 137 after ~30s.
+    const allocator = std.testing.allocator;
+    const result = try exec.runCommandWithEnv(allocator, "echo started; sleep 30; echo done", "/tmp", .{ .null = {} }, 1);
+    defer result.deinit(allocator);
+    try std.testing.expectEqualStrings("started\n", result.stdout);
+    try std.testing.expectEqual(@as(i32, 137), result.exit_code);
+    try std.testing.expect(result.duration_ms < 5000);
+}
+
+test "jsonEscape: invalid UTF-8 bytes become U+FFFD" {
+    const allocator = std.testing.allocator;
+    const out = try exec.jsonEscape(allocator, "a\xffb");
+    defer allocator.free(out);
+    try std.testing.expectEqualStrings("a\\ufffdb", out);
+    const ok = try exec.jsonEscape(allocator, "héllo");
+    defer allocator.free(ok);
+    try std.testing.expectEqualStrings("héllo", ok);
 }
 
 test "runCommand: exit code non-zero" {

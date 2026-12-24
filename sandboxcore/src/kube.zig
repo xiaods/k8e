@@ -49,11 +49,13 @@ pub fn configFromEnv(allocator: std.mem.Allocator) !?Config {
     const api_raw = std.c.getenv("K8E_SANDBOX_KUBE_API") orelse return null;
     const api = std.mem.sliceTo(api_raw, 0);
     if (api.len == 0) return null;
-    var cfg: Config = .{
-        .server = try allocator.dupe(u8, std.mem.sliceTo(api, 0)),
-        .namespace = try allocator.dupe(u8, "sandbox-matrix"),
-    };
+    // Stage the first two allocations before cfg exists: a struct literal
+    // evaluates its fields in order, so a failed namespace dupe would
+    // leak the server dupe if the errdefer came after the literal.
+    var cfg: Config = .{ .server = "", .namespace = "" };
     errdefer cfg.deinit(allocator);
+    cfg.server = try allocator.dupe(u8, std.mem.sliceTo(api, 0));
+    cfg.namespace = try allocator.dupe(u8, "sandbox-matrix");
     if (std.c.getenv("K8E_SANDBOX_KUBE_NAMESPACE")) |ns_raw| {
         const ns = std.mem.sliceTo(ns_raw, 0);
         if (ns.len > 0) {
@@ -96,11 +98,12 @@ pub fn configFromKubeconfig(allocator: std.mem.Allocator, path: []const u8) !Con
 
     const server = flat.clusterServer(ctx_cluster) orelse return error.KubeconfigNoServer;
 
-    var cfg: Config = .{
-        .server = try allocator.dupe(u8, server),
-        .namespace = try allocator.dupe(u8, "sandbox-matrix"),
-    };
+    // Stage the first two allocations before cfg exists (see configFromEnv):
+    // a failed namespace dupe must not leak the server dupe.
+    var cfg: Config = .{ .server = "", .namespace = "" };
     errdefer cfg.deinit(allocator);
+    cfg.server = try allocator.dupe(u8, server);
+    cfg.namespace = try allocator.dupe(u8, "sandbox-matrix");
 
     // The selected context may pin a namespace; the repo-wide convention
     // is only the fallback when it omits one.
@@ -112,7 +115,10 @@ pub fn configFromKubeconfig(allocator: std.mem.Allocator, path: []const u8) !Con
         }
     }
 
-    // CA: base64 certificate-authority-data, decoded.
+    // CA: embedded certificate-authority-data wins; otherwise the
+    // certificate-authority file, resolved relative to the kubeconfig's
+    // directory (the kubeconfig convention for relative paths), so the
+    // transport receives the configured CA either way.
     if (flat.clusterCA(ctx_cluster)) |b64| {
         const decoder = std.base64.standard.Decoder;
         const max_len = decoder.calcSizeForSlice(b64) catch return error.KubeconfigBadCA;
@@ -122,6 +128,8 @@ pub fn configFromKubeconfig(allocator: std.mem.Allocator, path: []const u8) !Con
             return error.KubeconfigBadCA;
         };
         cfg.ca_pem = out;
+    } else if (flat.clusterCAFile(ctx_cluster)) |ca_path| {
+        cfg.ca_pem = try readCAFile(allocator, path, ca_path);
     }
 
     if (ctx_user) |user| {
@@ -141,6 +149,9 @@ fn cstr(buf: anytype, source: []const u8) ?[*:0]const u8 {
     return buf[0..source.len :0].ptr;
 }
 
+// std.c does not declare ferror in 0.17; libc provides it.
+extern "c" fn ferror(stream: *std.c.FILE) c_int;
+
 fn readFilePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     // std.fs surface is not stable across the two supported Zig versions;
     // use libc (the repo convention — see state.zig).
@@ -151,16 +162,36 @@ fn readFilePath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     var size: usize = 0;
     var cap: usize = 4096;
     var buf = try allocator.alloc(u8, cap);
+    // Staged cleanup: a failed realloc or a failed shrink-to-size must
+    // release the buffer that was allocated so far.
+    errdefer allocator.free(buf);
     while (true) {
         if (size == cap) {
             cap *= 2;
             buf = try allocator.realloc(buf, cap);
         }
         const n = std.c.fread(buf.ptr + size, 1, cap - size, f);
-        if (n == 0) break;
+        if (n == 0) {
+            // fread answers 0 on EOF *and* on a read error; ferror
+            // distinguishes them so a short read is never mistaken for
+            // the end of the file.
+            if (ferror(f) != 0) return error.FileReadFailed;
+            break;
+        }
         size += n;
     }
     return try allocator.realloc(buf, size);
+}
+
+/// Reads a kubeconfig `certificate-authority` entry: absolute paths stand;
+/// relative paths resolve against the kubeconfig's directory.
+fn readCAFile(allocator: std.mem.Allocator, kubeconfig_path: []const u8, ca_path: []const u8) ![]u8 {
+    if (ca_path.len > 0 and ca_path[0] == '/')
+        return readFilePath(allocator, ca_path);
+    const dir = std.fs.path.dirname(kubeconfig_path) orelse ".";
+    const full = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir, ca_path });
+    defer allocator.free(full);
+    return readFilePath(allocator, full);
 }
 
 /// A kubeconfig reduced to what the client needs: current-context,
@@ -187,10 +218,19 @@ pub const Flat = struct {
         var entry_name: ?[]const u8 = null;
         var server: ?[]const u8 = null;
         var ca: ?[]const u8 = null;
+        var ca_file: ?[]const u8 = null;
         var token: ?[]const u8 = null;
         var ctx_cluster: ?[]const u8 = null;
         var ctx_user: ?[]const u8 = null;
         var ctx_namespace: ?[]const u8 = null;
+        // Indentation is tracked RELATIVE to each list entry: kubeconfig
+        // files are valid YAML at any indent width, so an absolute depth
+        // (lead/2) misparses equivalently indented files (a 4-space or
+        // indented-sequence file would never reach its nested maps and
+        // fail with KubeconfigNoContext). item_key_indent is the column
+        // of the current entry's mapping keys; a deeper line belongs to
+        // the entry's nested map.
+        var item_key_indent: ?usize = null;
 
         const F = struct {
             fn flush(
@@ -200,6 +240,7 @@ pub const Flat = struct {
                 name_: ?[]const u8,
                 server_: ?[]const u8,
                 ca_: ?[]const u8,
+                ca_file_: ?[]const u8,
                 token_: ?[]const u8,
                 ctx_cluster_: ?[]const u8,
                 ctx_user_: ?[]const u8,
@@ -211,6 +252,7 @@ pub const Flat = struct {
                     .clusters => {
                         if (server_) |s| try map_.put(try std.fmt.allocPrint(a_, "cluster:{s}:server", .{n}), try a_.dupe(u8, s));
                         if (ca_) |c| try map_.put(try std.fmt.allocPrint(a_, "cluster:{s}:ca", .{n}), try a_.dupe(u8, c));
+                        if (ca_file_) |c| try map_.put(try std.fmt.allocPrint(a_, "cluster:{s}:ca-file", .{n}), try a_.dupe(u8, c));
                     },
                     .contexts => {
                         if (ctx_cluster_) |c| try map_.put(try std.fmt.allocPrint(a_, "context:{s}:cluster", .{n}), try a_.dupe(u8, c));
@@ -227,6 +269,7 @@ pub const Flat = struct {
                 entry_name_: *?[]const u8,
                 server_: *?[]const u8,
                 ca_: *?[]const u8,
+                ca_file_: *?[]const u8,
                 token_: *?[]const u8,
                 ctx_cluster_: *?[]const u8,
                 ctx_user_: *?[]const u8,
@@ -235,6 +278,7 @@ pub const Flat = struct {
                 entry_name_.* = null;
                 server_.* = null;
                 ca_.* = null;
+                ca_file_.* = null;
                 token_.* = null;
                 ctx_cluster_.* = null;
                 ctx_user_.* = null;
@@ -248,52 +292,37 @@ pub const Flat = struct {
             while (lead < raw.len and (raw[lead] == ' ' or raw[lead] == '\t')) lead += 1;
             const line = std.mem.trim(u8, raw[lead..], " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
-            var depth = lead / 2;
 
             var content = line;
             var is_list = false;
+            var item_key_col: ?usize = null; // column of the dash entry's first key
             if (std.mem.startsWith(u8, content, "- ")) {
                 is_list = true;
                 content = content[2..];
-                depth += 1;
+                const key_lead = content.len - std.mem.trimStart(u8, content, " \t").len;
+                item_key_col = lead + 2 + key_lead;
             } else if (std.mem.eql(u8, content, "-")) {
-                is_list = true;
-                content = "";
-                depth += 1;
+                // A bare "-" still closes the previous entry: flush
+                // and reset it here, before the colon lookup below
+                // would skip this line entirely and carry the previous
+                // entry's fields into this one. The key column defers
+                // to the first key line that follows.
+                try F.flush(a, &map, section, entry_name, server, ca, ca_file, token, ctx_cluster, ctx_user, ctx_namespace);
+                F.resetEntry(&entry_name, &server, &ca, &ca_file, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
+                sub = .none;
+                item_key_indent = null;
+                continue;
             }
             const colon = std.mem.indexOfScalar(u8, content, ':') orelse continue;
             const key = std.mem.trim(u8, content[0..colon], " \t");
-            const value = std.mem.trim(u8, content[colon + 1 ..], " \t\"");
-
-            if (depth == 0 and value.len == 0) {
-                if (std.mem.eql(u8, key, "clusters")) {
-                    try F.flush(a, &map, section, entry_name, server, ca, token, ctx_cluster, ctx_user, ctx_namespace);
-                    section = .clusters;
-                    F.resetEntry(&entry_name, &server, &ca, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
-                    sub = .none;
-                } else if (std.mem.eql(u8, key, "contexts")) {
-                    try F.flush(a, &map, section, entry_name, server, ca, token, ctx_cluster, ctx_user, ctx_namespace);
-                    section = .contexts;
-                    F.resetEntry(&entry_name, &server, &ca, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
-                    sub = .none;
-                } else if (std.mem.eql(u8, key, "users")) {
-                    try F.flush(a, &map, section, entry_name, server, ca, token, ctx_cluster, ctx_user, ctx_namespace);
-                    section = .users;
-                    F.resetEntry(&entry_name, &server, &ca, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
-                    sub = .none;
-                } else if (std.mem.eql(u8, key, "current-context")) {
-                    // current-context carries its value on the same line;
-                    // handled below (depth 0 with a value).
-                }
-                continue;
-            }
+            const value = try decodeYamlScalar(a, std.mem.trim(u8, content[colon + 1 ..], " \t"));
 
             if (is_list) {
                 // A new entry begins: flush the previous one and drop its
                 // retained values, so a populated field can never leak
                 // from one entry into the next.
-                try F.flush(a, &map, section, entry_name, server, ca, token, ctx_cluster, ctx_user, ctx_namespace);
-                F.resetEntry(&entry_name, &server, &ca, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
+                try F.flush(a, &map, section, entry_name, server, ca, ca_file, token, ctx_cluster, ctx_user, ctx_namespace);
+                F.resetEntry(&entry_name, &server, &ca, &ca_file, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
                 sub = if (std.mem.eql(u8, key, "cluster"))
                     .cluster
                 else if (std.mem.eql(u8, key, "context"))
@@ -302,6 +331,7 @@ pub const Flat = struct {
                     .user
                 else
                     .none;
+                item_key_indent = item_key_col;
                 // Any section may open with "- name: <n>" directly
                 // (name-first form; the nested map follows).
                 if (section != .none and std.mem.eql(u8, key, "name") and value.len > 0) {
@@ -311,45 +341,81 @@ pub const Flat = struct {
                 continue;
             }
 
-            if (depth == 1 and std.mem.eql(u8, key, "name") and value.len > 0 and section != .none) {
-                entry_name = try a.dupe(u8, value);
-                continue;
-            }
-            if (depth == 1 and value.len == 0 and section != .none) {
-                // The entry's nested map opens ("cluster:", "context:",
-                // "user:") — name-first entries reach here after "- name:".
-                if (section == .clusters and std.mem.eql(u8, key, "cluster")) {
-                    sub = .cluster;
+            // Top level: section headers and root scalar keys. A root
+            // mapping key always starts at column 0 in valid YAML.
+            if (lead == 0) {
+                if (value.len == 0) {
+                    const next_section: ?Section = if (std.mem.eql(u8, key, "clusters"))
+                        .clusters
+                    else if (std.mem.eql(u8, key, "contexts"))
+                        .contexts
+                    else if (std.mem.eql(u8, key, "users"))
+                        .users
+                    else
+                        null;
+                    if (next_section) |s| {
+                        try F.flush(a, &map, section, entry_name, server, ca, ca_file, token, ctx_cluster, ctx_user, ctx_namespace);
+                        section = s;
+                        F.resetEntry(&entry_name, &server, &ca, &ca_file, &token, &ctx_cluster, &ctx_user, &ctx_namespace);
+                        sub = .none;
+                        item_key_indent = null;
+                    }
                     continue;
                 }
-                if (section == .contexts and std.mem.eql(u8, key, "context")) {
-                    sub = .context;
-                    continue;
-                }
-                if (section == .users and std.mem.eql(u8, key, "user")) {
-                    sub = .user;
-                    continue;
-                }
-            }
-            if (depth == 2) {
-                if (section == .clusters and sub == .cluster) {
-                    if (std.mem.eql(u8, key, "server")) server = try a.dupe(u8, value);
-                    if (std.mem.eql(u8, key, "certificate-authority-data")) ca = try a.dupe(u8, value);
-                } else if (section == .contexts and sub == .context) {
-                    if (std.mem.eql(u8, key, "cluster")) ctx_cluster = try a.dupe(u8, value);
-                    if (std.mem.eql(u8, key, "user")) ctx_user = try a.dupe(u8, value);
-                    if (std.mem.eql(u8, key, "namespace")) ctx_namespace = try a.dupe(u8, value);
-                } else if (section == .users and sub == .user) {
-                    if (std.mem.eql(u8, key, "token")) token = try a.dupe(u8, value);
+                if (std.mem.eql(u8, key, "current-context")) {
+                    try map.put(try a.dupe(u8, "current-context"), try a.dupe(u8, value));
                 }
                 continue;
             }
-            if (depth == 0 and value.len > 0 and std.mem.eql(u8, key, "current-context")) {
-                try map.put(try a.dupe(u8, "current-context"), try a.dupe(u8, value));
+
+            // Below the top level, relative to the current entry. A line
+            // deeper than the entry's key column belongs to the entry's
+            // nested map (server/CA/token/…); a line at the column is an
+            // entry-level key (name, or the nested map opener).
+            const entry_col = item_key_indent orelse blk: {
+                // A bare "-" opened the entry with no key on its line:
+                // the first key line that follows sets the column.
+                item_key_indent = lead;
+                break :blk lead;
+            };
+            if (lead <= entry_col) {
+                if (lead < entry_col) continue; // outside any entry
+                if (std.mem.eql(u8, key, "name") and value.len > 0 and section != .none) {
+                    entry_name = try a.dupe(u8, value);
+                    continue;
+                }
+                if (value.len == 0 and section != .none) {
+                    // The entry's nested map opens ("cluster:", "context:",
+                    // "user:") — name-first entries reach here after
+                    // "- name:".
+                    if (section == .clusters and std.mem.eql(u8, key, "cluster")) {
+                        sub = .cluster;
+                        continue;
+                    }
+                    if (section == .contexts and std.mem.eql(u8, key, "context")) {
+                        sub = .context;
+                        continue;
+                    }
+                    if (section == .users and std.mem.eql(u8, key, "user")) {
+                        sub = .user;
+                        continue;
+                    }
+                }
                 continue;
+            }
+            if (section == .clusters and sub == .cluster) {
+                if (std.mem.eql(u8, key, "server")) server = try a.dupe(u8, value);
+                if (std.mem.eql(u8, key, "certificate-authority-data")) ca = try a.dupe(u8, value);
+                if (std.mem.eql(u8, key, "certificate-authority")) ca_file = try a.dupe(u8, value);
+            } else if (section == .contexts and sub == .context) {
+                if (std.mem.eql(u8, key, "cluster")) ctx_cluster = try a.dupe(u8, value);
+                if (std.mem.eql(u8, key, "user")) ctx_user = try a.dupe(u8, value);
+                if (std.mem.eql(u8, key, "namespace")) ctx_namespace = try a.dupe(u8, value);
+            } else if (section == .users and sub == .user) {
+                if (std.mem.eql(u8, key, "token")) token = try a.dupe(u8, value);
             }
         }
-        try F.flush(a, &map, section, entry_name, server, ca, token, ctx_cluster, ctx_user, ctx_namespace);
+        try F.flush(a, &map, section, entry_name, server, ca, ca_file, token, ctx_cluster, ctx_user, ctx_namespace);
         return .{ .map = map, .arena = arena };
     }
 
@@ -399,6 +465,12 @@ pub const Flat = struct {
         return self.map.get(key);
     }
 
+    pub fn clusterCAFile(self: *Flat, cluster_name: []const u8) ?[]const u8 {
+        var buf: [256]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "cluster:{s}:ca-file", .{cluster_name}) catch return null;
+        return self.map.get(key);
+    }
+
     pub fn userToken(self: *Flat, user_name: []const u8) ?[]const u8 {
         var buf: [256]u8 = undefined;
         const key = std.fmt.bufPrint(&buf, "user:{s}:token", .{user_name}) catch return null;
@@ -408,23 +480,145 @@ pub const Flat = struct {
 
 // ── Transport seam ────────────────────────────────────────────────────────
 
+/// Decodes a YAML scalar the way kubeconfig values use it: plain,
+/// single-quoted, or double-quoted. The parser used to only trim quote
+/// characters off the ends, so a token written as 'sec''ret' kept its
+/// doubled apostrophe and the transport sent a wrong bearer token.
+/// Single quotes: '' escapes a quote. Double quotes: backslash escapes
+/// (\\, \", \', \n, \r, \t, \0, \uNNNN). Unquoted scalars pass through.
+fn decodeYamlScalar(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    if (raw.len < 2) return raw;
+    const quote = raw[0];
+    if (quote != '\'' and quote != '"') return raw;
+    // Find the closing quote; ignore anything after it (kubeconfig
+    // scalars never carry trailing content, but stay lenient).
+    var end: usize = raw.len;
+    var i: usize = 1;
+    while (i < raw.len) : (i += 1) {
+        if (quote == '\'') {
+            if (raw[i] == '\'') {
+                if (i + 1 < raw.len and raw[i + 1] == '\'') {
+                    i += 1;
+                    continue;
+                }
+                end = i;
+                break;
+            }
+        } else {
+            if (raw[i] == '\\') {
+                i += 1;
+                continue;
+            }
+            if (raw[i] == '"') {
+                end = i;
+                break;
+            }
+        }
+    }
+    const inner = raw[1..end];
+    if (quote == '\'') {
+        if (std.mem.indexOfScalar(u8, inner, '\'') == null) return inner;
+        var out = try std.ArrayList(u8).initCapacity(a, inner.len);
+        var j: usize = 0;
+        while (j < inner.len) : (j += 1) {
+            if (inner[j] == '\'' and j + 1 < inner.len and inner[j + 1] == '\'') {
+                try out.append(a, '\'');
+                j += 1;
+            } else {
+                try out.append(a, inner[j]);
+            }
+        }
+        return out.items;
+    }
+    if (std.mem.indexOfScalar(u8, inner, '\\') == null) return inner;
+    var out = try std.ArrayList(u8).initCapacity(a, inner.len);
+    var j: usize = 0;
+    while (j < inner.len) : (j += 1) {
+        if (inner[j] != '\\' or j + 1 >= inner.len) {
+            try out.append(a, inner[j]);
+            continue;
+        }
+        j += 1;
+        switch (inner[j]) {
+            'n' => try out.append(a, '\n'),
+            'r' => try out.append(a, '\r'),
+            't' => try out.append(a, '\t'),
+            '0' => try out.append(a, 0),
+            'b' => try out.append(a, 0x08),
+            'f' => try out.append(a, 0x0c),
+            'u' => {
+                if (j + 4 < inner.len) {
+                    const cp = std.fmt.parseInt(u21, inner[j + 1 .. j + 5], 16) catch {
+                        try out.append(a, inner[j]);
+                        continue;
+                    };
+                    var buf: [4]u8 = undefined;
+                    const n = std.unicode.utf8Encode(cp, &buf) catch {
+                        try out.append(a, inner[j]);
+                        continue;
+                    };
+                    try out.appendSlice(a, buf[0..n]);
+                    j += 4;
+                } else {
+                    try out.append(a, inner[j]);
+                }
+            },
+            // \\ \" \' and any unknown escape keeps the character itself.
+            else => try out.append(a, inner[j]),
+        }
+    }
+    return out.items;
+}
+
 pub const RoundtripResult = struct {
     status: u16,
     body: []u8, // owned by the transport's caller
 };
 
+/// Monotonic nanoseconds — the clock Transport deadlines are expressed
+/// in. Both the cluster runtime's wait budget and HttpTransport's
+/// between-phase checks read this one clock, so a deadline computed by
+/// the caller means the same instant inside the transport.
+pub fn monotonicNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn checkDeadline(deadline_ns: ?u64) !void {
+    if (deadline_ns) |d| {
+        if (monotonicNowNs() >= d) return error.DeadlineExceeded;
+    }
+}
+
 pub const Transport = struct {
     ctx: *anyopaque,
-    roundtripFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult,
+    /// `deadline_ns` is a monotonicNowNs() deadline (or null for no
+    /// deadline): the caller propagates its remaining budget here so a
+    /// request started near the deadline cannot have its success
+    /// accepted after the budget expired. Implementations check it
+    /// between phases; std 0.17.1's http.Client has no per-call
+    /// deadline for a single blocking send/receiveHead, so one phase
+    /// can still overrun — but its result is then rejected with
+    /// error.DeadlineExceeded instead of being consumed.
+    roundtripFn: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult,
 
-    pub fn roundtrip(self: Transport, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
-        return self.roundtripFn(self.ctx, allocator, method, path, body);
+    pub fn roundtrip(self: Transport, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
+        return self.roundtripFn(self.ctx, allocator, method, path, body, deadline_ns);
     }
 };
 
 /// Production transport: std.http.Client with a custom CA bundle and a
 /// Bearer token. Client certificates are not supported by std's TLS
 /// stack — alpha uses tokens (see the module comment).
+///
+/// Deadline handling: the caller's monotonic deadline is checked
+/// before sending, after the response head arrives, and before each
+/// body chunk, so an overrun phase's result is rejected rather than
+/// consumed. A single blocking send/receiveHead still has no deadline
+/// parameter in the pinned std (0.17.1), so one phase that never
+/// completes can block past the deadline; the exec path additionally
+/// bounds the work itself via the command timeout.
 pub const HttpTransport = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -434,8 +628,9 @@ pub const HttpTransport = struct {
         return .{ .allocator = allocator, .io = io, .cfg = cfg };
     }
 
-    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
+    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
         const self: *HttpTransport = @ptrCast(@alignCast(ctx));
+        try checkDeadline(deadline_ns);
 
         const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ self.cfg.server, path });
         defer allocator.free(url);
@@ -489,6 +684,7 @@ pub const HttpTransport = struct {
         });
         defer req.deinit();
 
+        try checkDeadline(deadline_ns);
         if (body) |b| {
             try req.sendBodyComplete(@constCast(b));
         } else {
@@ -497,12 +693,16 @@ pub const HttpTransport = struct {
 
         var redirect_buf: [2048]u8 = undefined;
         var resp = try req.receiveHead(&redirect_buf);
+        // A head that arrives after the caller's budget expired is not
+        // a success the caller may consume.
+        try checkDeadline(deadline_ns);
         var transfer_buf: [16384]u8 = undefined;
         const reader = resp.reader(&transfer_buf);
         var out = try std.ArrayList(u8).initCapacity(allocator, 256);
         errdefer out.deinit(allocator);
         var chunk: [4096]u8 = undefined;
         while (true) {
+            try checkDeadline(deadline_ns);
             // Read errors propagate: a short read is not the end of the
             // body; 0 bytes is the normal EOF path.
             const n = try reader.readSliceShort(&chunk);
@@ -554,10 +754,20 @@ pub const PodSpec = struct {
 pub const PodStatus = struct {
     phase: []const u8,
     pod_ip: []const u8,
+    /// RFC 3339 deletionTimestamp; empty while the Pod is live. A set
+    /// value means the Pod has started terminating: its name and IP are
+    /// about to be recycled and must not be adopted as a live sandbox.
+    deletion_timestamp: []const u8 = "",
 };
 
 /// Builds the create-Pod request body. Hand-rolled JSON (the repo's
 /// convention: no codegen, no version-sensitive std.json.stringify).
+///
+/// automountServiceAccountToken is explicitly false: the sandbox Pod
+/// must not receive the namespace default ServiceAccount credential —
+/// the same no-mount control the sandboxmatrix spec enforces. Without
+/// it, a Pod where effective admission leaves automount enabled could
+/// read that token from inside the sandbox.
 pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     var out = try std.ArrayList(u8).initCapacity(allocator, 512);
     errdefer out.deinit(allocator);
@@ -567,7 +777,7 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     try out.appendSlice(allocator, "\",\"labels\":{\"app\":\"k8e-sandbox\",\"k8e-sandbox/managed\":\"true\"}},");
     try out.appendSlice(allocator, "\"spec\":{\"runtimeClassName\":\"");
     try appendEscaped(&out, allocator, spec.runtime_class);
-    try out.appendSlice(allocator, "\",\"restartPolicy\":\"Never\",\"containers\":[{\"name\":\"sandbox\",\"image\":\"");
+    try out.appendSlice(allocator, "\",\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"containers\":[{\"name\":\"sandbox\",\"image\":\"");
     try appendEscaped(&out, allocator, spec.image);
     try out.appendSlice(allocator, "\",\"command\":[\"");
     try appendEscaped(&out, allocator, spec.command);
@@ -576,10 +786,13 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Parses the phase + pod IP from a Pod JSON body. Missing fields are
-/// empty strings (a Pending Pod has no IP yet).
+/// Parses the phase, pod IP and deletionTimestamp from a Pod JSON body.
+/// Missing fields are empty strings (a Pending Pod has no IP yet).
 pub fn parsePodStatus(allocator: std.mem.Allocator, body: []const u8) !PodStatus {
     const Parsed = struct {
+        metadata: ?struct {
+            deletionTimestamp: ?[]const u8 = null,
+        } = null,
         status: ?struct {
             phase: ?[]const u8 = null,
             podIP: ?[]const u8 = null,
@@ -588,11 +801,45 @@ pub fn parsePodStatus(allocator: std.mem.Allocator, body: []const u8) !PodStatus
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch
         return error.PodStatusUnparseable;
     defer parsed.deinit();
-    const s = parsed.value.status orelse return .{ .phase = "", .pod_ip = "" };
+    const s = parsed.value.status;
+    const deleting: []const u8 = if (parsed.value.metadata) |m| (m.deletionTimestamp orelse "") else "";
+    // Staged dupes: a failed later allocation must release the earlier
+    // ones instead of leaking them.
+    const phase = try allocator.dupe(u8, if (s) |st| (st.phase orelse "") else "");
+    errdefer allocator.free(phase);
+    const pod_ip = try allocator.dupe(u8, if (s) |st| (st.podIP orelse "") else "");
+    errdefer allocator.free(pod_ip);
+    const deletion_timestamp = try allocator.dupe(u8, deleting);
+    errdefer allocator.free(deletion_timestamp);
     return .{
-        .phase = if (s.phase) |p| try allocator.dupe(u8, p) else try allocator.dupe(u8, ""),
-        .pod_ip = if (s.podIP) |ip| try allocator.dupe(u8, ip) else try allocator.dupe(u8, ""),
+        .phase = phase,
+        .pod_ip = pod_ip,
+        .deletion_timestamp = deletion_timestamp,
     };
+}
+
+/// A Kubernetes Pod name is a DNS-1123 subdomain: lowercase
+/// alphanumerics, '-' and '.', 1-253 bytes, starting and ending with an
+/// alphanumeric. get/delete build request paths by interpolating the
+/// caller's name, so an id containing '/', '?', '#' or '..' would
+/// retarget the request at a different resource; validate before the
+/// path is built (and re-check any externally sourced id).
+pub fn validPodName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 253) return false;
+    for (name, 0..) |c, i| {
+        switch (c) {
+            'a'...'z', '0'...'9' => {},
+            // A label must not start or end with '-': a hyphen next to
+            // a dot (or the name boundary) puts one at a label edge.
+            '-' => if (i == 0 or i == name.len - 1 or name[i - 1] == '.' or name[i + 1] == '.') return false,
+            '.' => {
+                if (i == 0 or i == name.len - 1) return false;
+                if (name[i + 1] == '.') return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
 }
 
 pub const Client = struct {
@@ -611,6 +858,7 @@ pub const Client = struct {
     }
 
     fn podPath(self: *Client, name: []const u8) ![]u8 {
+        if (!validPodName(name)) return error.InvalidPodName;
         return std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods/{s}", .{ self.namespace, name });
     }
 
@@ -619,38 +867,73 @@ pub const Client = struct {
     /// One Client is bound to one namespace: create, get, list and
     /// delete all address the same one, so a Pod this client created
     /// is always findable and cleanable by it.
-    pub fn createPod(self: *Client, spec: PodSpec) !RoundtripResult {
+    pub fn createPod(self: *Client, spec: PodSpec, deadline_ns: ?u64) !RoundtripResult {
+        if (!validPodName(spec.name)) return error.InvalidPodName;
         const body = try podCreateJSON(self.allocator, spec);
         defer self.allocator.free(body);
         const path = try std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods", .{self.namespace});
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "POST", path, body);
+        return self.transport.roundtrip(self.allocator, "POST", path, body, deadline_ns);
     }
 
-    pub fn getPod(self: *Client, name: []const u8) !RoundtripResult {
+    pub fn getPod(self: *Client, name: []const u8, deadline_ns: ?u64) !RoundtripResult {
         const path = try self.podPath(name);
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "GET", path, null);
+        return self.transport.roundtrip(self.allocator, "GET", path, null, deadline_ns);
     }
 
-    pub fn deletePod(self: *Client, name: []const u8) !RoundtripResult {
+    pub fn deletePod(self: *Client, name: []const u8, deadline_ns: ?u64) !RoundtripResult {
         const path = try self.podPath(name);
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "DELETE", path, null);
+        return self.transport.roundtrip(self.allocator, "DELETE", path, null, deadline_ns);
     }
 
     /// Lists the controller's Pods (the reconciliation inventory).
     /// Both labels podCreateJSON writes are required: app alone would
     /// also match foreign Pods carrying the app label.
-    pub fn listPods(self: *Client) !RoundtripResult {
+    pub fn listPods(self: *Client, deadline_ns: ?u64) !RoundtripResult {
         const path = try std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", .{self.namespace});
         defer self.allocator.free(path);
-        return self.transport.roundtrip(self.allocator, "GET", path, null);
+        return self.transport.roundtrip(self.allocator, "GET", path, null, deadline_ns);
     }
 };
 
+/// Length of the valid UTF-8 sequence starting at s[i] (i at a
+/// multi-byte lead), or null when the bytes there are not valid
+/// UTF-8: truncated, overlong, surrogate, or past U+10FFFF. JSON
+/// parsers (std.json included) reject invalid bytes inside strings,
+/// so producers must not copy them through raw.
+pub fn utf8SeqLen(s: []const u8, i: usize) ?usize {
+    const b0 = s[i];
+    var len: usize = undefined;
+    var cp: u32 = undefined;
+    var min: u32 = undefined;
+    if (b0 >= 0xC2 and b0 <= 0xDF) {
+        len = 2;
+        cp = b0 & 0x1F;
+        min = 0x80;
+    } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+        len = 3;
+        cp = b0 & 0x0F;
+        min = 0x800;
+    } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+        len = 4;
+        cp = b0 & 0x07;
+        min = 0x10000;
+    } else return null;
+    if (i + len > s.len) return null;
+    for (s[i + 1 .. i + len]) |b| {
+        if (b < 0x80 or b > 0xBF) return null;
+        cp = (cp << 6) | (b & 0x3F);
+    }
+    if (cp < min or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return null;
+    return len;
+}
+
 fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []const u8) !void {
-    for (s) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
         switch (c) {
             '"' => try out.appendSlice(allocator, "\\\""),
             '\\' => try out.appendSlice(allocator, "\\\\"),
@@ -662,17 +945,82 @@ fn appendEscaped(out: *std.ArrayList(u8), allocator: std.mem.Allocator, s: []con
                     var buf: [8]u8 = undefined;
                     const t = try std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{c});
                     try out.appendSlice(allocator, t);
-                } else {
-                    try out.append(allocator, c);
+                    i += 1;
+                    continue;
                 }
+                if (c < 0x80) {
+                    try out.append(allocator, c);
+                    i += 1;
+                    continue;
+                }
+                // Multi-byte: copy valid UTF-8 through; replace each
+                // invalid byte with U+FFFD so the output stays valid
+                // JSON for strict parsers.
+                if (utf8SeqLen(s, i)) |len| {
+                    try out.appendSlice(allocator, s[i .. i + len]);
+                    i += len;
+                } else {
+                    try out.appendSlice(allocator, "\\ufffd");
+                    i += 1;
+                }
+                continue;
             },
         }
+        i += 1;
     }
+}
+
+/// JSON-escapes s into an owned string without the surrounding quotes:
+/// the exec request body interpolates a caller's command, which may
+/// carry quotes, backslashes or control characters that would otherwise
+/// break the body (or inject extra JSON fields).
+pub fn jsonEscape(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out = try std.ArrayList(u8).initCapacity(allocator, s.len);
+    errdefer out.deinit(allocator);
+    try appendEscaped(&out, allocator, s);
+    return out.toOwnedSlice(allocator);
 }
 
 // ── tests ─────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+// libc env control: the configFromEnv tests must not depend on the
+// developer's shell environment.
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+
+/// Saves, unsets and restores one environment variable around a test.
+const EnvVar = struct {
+    name: [*:0]const u8,
+    saved: [4096]u8 = undefined,
+    saved_len: ?usize = null,
+
+    fn save(self: *EnvVar) void {
+        if (std.c.getenv(self.name)) |v| {
+            const s = std.mem.sliceTo(v, 0);
+            const n = @min(s.len, self.saved.len - 1);
+            @memcpy(self.saved[0..n], s[0..n]);
+            self.saved[n] = 0;
+            self.saved_len = n;
+        }
+        _ = unsetenv(self.name);
+    }
+
+    fn restore(self: *EnvVar) void {
+        if (self.saved_len) |n| {
+            _ = setenv(self.name, self.saved[0..n :0].ptr, 1);
+        } else {
+            _ = unsetenv(self.name);
+        }
+    }
+};
+
+/// Per-process fixture path: two test processes sharing /tmp would
+/// otherwise race on the same file name.
+fn fixturePath(buffer: []u8, name: []const u8) ![:0]const u8 {
+    return std.fmt.bufPrintSentinel(buffer, "/tmp/k8e-kube-test-{d}-{s}", .{ std.c.getpid(), name }, 0);
+}
 
 const SAMPLE_KUBECONFIG =
     \\apiVersion: v1
@@ -705,11 +1053,14 @@ test "kubeconfig extraction: server, CA, token from the current context" {
 }
 
 test "configFromKubeconfig decodes the CA and wires the bearer token" {
-    // Write the sample to a temp file (libc path — the repo convention).
-    const path = "/tmp/k8e-kube-test.yaml";
+    // Write the sample to a per-process temp file (libc path — the repo
+    // convention) and remove it again.
+    var path_buf: [128]u8 = undefined;
+    const path = try fixturePath(&path_buf, "kube.yaml");
     const f = std.c.fopen(path.ptr, "w") orelse return error.FileNotFound;
     _ = std.c.fwrite(SAMPLE_KUBECONFIG.ptr, 1, SAMPLE_KUBECONFIG.len, f);
     _ = std.c.fclose(f);
+    defer _ = std.c.unlink(path.ptr);
 
     var cfg = try configFromKubeconfig(testing.allocator, path);
     defer cfg.deinit(testing.allocator);
@@ -720,10 +1071,40 @@ test "configFromKubeconfig decodes the CA and wires the bearer token" {
 }
 
 test "configFromEnv returns null without K8E_SANDBOX_KUBE_API" {
-    // The test process does not set the env var (and a previous test's
-    // unset persists); configFromEnv answers null → standalone mode.
+    // The developer's environment must not decide this test's outcome:
+    // save, unset and restore the variable around the check.
+    var api = EnvVar{ .name = "K8E_SANDBOX_KUBE_API" };
+    var ca = EnvVar{ .name = "K8E_SANDBOX_KUBE_CA" };
+    api.save();
+    ca.save();
+    defer api.restore();
+    defer ca.restore();
     const cfg = try configFromEnv(testing.allocator);
     try testing.expect(cfg == null);
+}
+
+test "configFromEnv reads the operator's environment and frees the config" {
+    var api = EnvVar{ .name = "K8E_SANDBOX_KUBE_API" };
+    var ns = EnvVar{ .name = "K8E_SANDBOX_KUBE_NAMESPACE" };
+    var tok = EnvVar{ .name = "K8E_SANDBOX_KUBE_TOKEN" };
+    var ca = EnvVar{ .name = "K8E_SANDBOX_KUBE_CA" };
+    api.save();
+    ns.save();
+    tok.save();
+    ca.save();
+    defer api.restore();
+    defer ns.restore();
+    defer tok.restore();
+    defer ca.restore();
+    _ = setenv("K8E_SANDBOX_KUBE_API", "https://127.0.0.1:6443", 1);
+    _ = setenv("K8E_SANDBOX_KUBE_NAMESPACE", "env-ns", 1);
+    _ = setenv("K8E_SANDBOX_KUBE_TOKEN", "env-token", 1);
+
+    var cfg = (try configFromEnv(testing.allocator)).?;
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualStrings("https://127.0.0.1:6443", cfg.server);
+    try testing.expectEqualStrings("env-ns", cfg.namespace);
+    try testing.expectEqualStrings("env-token", cfg.token.?);
 }
 
 const FakeTransport = struct {
@@ -759,7 +1140,8 @@ const FakeTransport = struct {
         });
     }
 
-    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8) anyerror!RoundtripResult {
+    fn roundtripFn(ctx: *anyopaque, allocator: std.mem.Allocator, method: []const u8, path: []const u8, body: ?[]const u8, deadline_ns: ?u64) anyerror!RoundtripResult {
+        _ = deadline_ns; // the fake answers instantly; deadline behaviour is HttpTransport's
         const self: *FakeTransport = @ptrCast(@alignCast(ctx));
         const call = if (body) |b|
             try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ method, path, b })
@@ -790,6 +1172,9 @@ test "podCreateJSON shapes the create body with runtimeClass and sandboxd port" 
     try testing.expect(std.mem.indexOf(u8, body, "\"runtimeClassName\":\"gvisor\"") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"containerPort\":2024") != null);
     try testing.expect(std.mem.indexOf(u8, body, "\"restartPolicy\":\"Never\"") != null);
+    // The sandbox never receives the namespace default ServiceAccount
+    // credential (the sandboxmatrix no-mount control).
+    try testing.expect(std.mem.indexOf(u8, body, "\"automountServiceAccountToken\":false") != null);
 }
 
 test "Client.createPod posts to the namespace path with the JSON body" {
@@ -799,7 +1184,7 @@ test "Client.createPod posts to the namespace path with the JSON body" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.createPod(.{ .name = "sb-1", .image = "img" });
+    const res = try client.createPod(.{ .name = "sb-1", .image = "img" }, null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 201), res.status);
     // The recorded call carries the create body.
@@ -817,18 +1202,19 @@ test "Client.getPod parses phase and podIP; delete uses the pod path" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.getPod("sb-1");
+    const res = try client.getPod("sb-1", null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 200), res.status);
     const st = try parsePodStatus(testing.allocator, res.body);
     defer {
         testing.allocator.free(st.phase);
         testing.allocator.free(st.pod_ip);
+        testing.allocator.free(st.deletion_timestamp);
     }
     try testing.expectEqualStrings("Running", st.phase);
     try testing.expectEqualStrings("10.42.0.5", st.pod_ip);
 
-    const del = try client.deletePod("sb-1");
+    const del = try client.deletePod("sb-1", null);
     defer testing.allocator.free(del.body);
     try testing.expectEqual(@as(u16, 200), del.status);
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[1], "DELETE /api/v1/namespaces/sandbox-matrix/pods/sb-1") != null);
@@ -841,9 +1227,53 @@ test "parsePodStatus handles a Pending Pod with no IP" {
     defer {
         testing.allocator.free(st.phase);
         testing.allocator.free(st.pod_ip);
+        testing.allocator.free(st.deletion_timestamp);
     }
     try testing.expectEqualStrings("Pending", st.phase);
     try testing.expectEqualStrings("", st.pod_ip);
+}
+
+test "parsePodStatus exposes the deletionTimestamp of a terminating Pod" {
+    const st = try parsePodStatus(testing.allocator,
+        \\{"metadata":{"deletionTimestamp":"2026-12-23T05:46:00Z"},"status":{"phase":"Running","podIP":"10.42.0.9"}}
+    );
+    defer {
+        testing.allocator.free(st.phase);
+        testing.allocator.free(st.pod_ip);
+        testing.allocator.free(st.deletion_timestamp);
+    }
+    try testing.expectEqualStrings("Running", st.phase);
+    try testing.expectEqualStrings("2026-12-23T05:46:00Z", st.deletion_timestamp);
+}
+
+test "validPodName accepts DNS-1123 subdomains and rejects path metacharacters" {
+    try testing.expect(validPodName("sb-000001"));
+    try testing.expect(validPodName("sb.actor-1.example"));
+    try testing.expect(!validPodName(""));
+    try testing.expect(!validPodName("SB-1")); // uppercase
+    try testing.expect(!validPodName("-sb")); // leading '-'
+    try testing.expect(!validPodName("sb-")); // trailing '-'
+    try testing.expect(!validPodName(".sb")); // leading '.'
+    try testing.expect(!validPodName("sb.")); // trailing '.'
+    try testing.expect(!validPodName("sb..1")); // empty label
+    try testing.expect(!validPodName("a.-b")); // label starts with '-'
+    try testing.expect(!validPodName("a-.b")); // label ends with '-'
+    try testing.expect(!validPodName("sb/1")); // path separator
+    try testing.expect(!validPodName("sb?x")); // query
+    try testing.expect(!validPodName("sb#x")); // fragment
+    try testing.expect(!validPodName("..")); // traversal
+}
+
+test "Client rejects a Pod name that is not a DNS-1123 subdomain" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
+    try testing.expectError(error.InvalidPodName, client.getPod("../secrets", null));
+    try testing.expectError(error.InvalidPodName, client.deletePod("sb?x", null));
+    try testing.expectError(error.InvalidPodName, client.createPod(.{ .name = "sb/1", .image = "img" }, null));
+    // No request may reach the transport with an unvalidated name.
+    try testing.expectEqual(@as(usize, 0), fake.calls.items.len);
 }
 
 test "listPods uses the managed label selector" {
@@ -853,7 +1283,7 @@ test "listPods uses the managed label selector" {
 
     const cfg: Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var client = Client.init(testing.allocator, fake.transport(), cfg, "img");
-    const res = try client.listPods();
+    const res = try client.listPods(null);
     defer testing.allocator.free(res.body);
     try testing.expectEqual(@as(u16, 200), res.status);
     const call = fake.calls.items[0];
@@ -916,14 +1346,210 @@ test "configFromKubeconfig uses the context namespace when present" {
         \\  name: gate-ctx
         \\current-context: gate-ctx
     ;
-    const path = "/tmp/k8e-kube-ns-test.yaml";
+    var path_buf: [128]u8 = undefined;
+    const path = try fixturePath(&path_buf, "ns.yaml");
     const f = std.c.fopen(path.ptr, "w") orelse return error.FileNotFound;
     _ = std.c.fwrite(ns_kubeconfig.ptr, 1, ns_kubeconfig.len, f);
     _ = std.c.fclose(f);
+    defer _ = std.c.unlink(path.ptr);
 
     var cfg = try configFromKubeconfig(testing.allocator, path);
     defer cfg.deinit(testing.allocator);
     try testing.expectEqualStrings("gate-ns", cfg.namespace);
+}
+
+test "kubeconfig parser accepts equivalently indented (4-space) files" {
+    // Same shape as SAMPLE_KUBECONFIG, but the sequence items are
+    // indented and the nested maps use 4-space steps: relative-indent
+    // tracking must reach the same fields.
+    const indented =
+        \\apiVersion: v1
+        \\kind: Config
+        \\clusters:
+        \\  - cluster:
+        \\      certificate-authority-data: aGVsbG8tY2E=
+        \\      server: https://127.0.0.3:6443
+        \\    name: gate3
+        \\contexts:
+        \\  - context:
+        \\      cluster: gate3
+        \\      user: gate3-admin
+        \\    name: gate3-ctx
+        \\current-context: gate3-ctx
+        \\users:
+        \\  - name: gate3-admin
+        \\    user:
+        \\      token: sekrit-token
+    ;
+    var flat = Flat.parse(testing.allocator, indented) catch return error.TestUnexpectedResult;
+    defer flat.deinit();
+    try testing.expectEqualStrings("gate3-ctx", flat.currentContext().?);
+    try testing.expectEqualStrings("https://127.0.0.3:6443", flat.clusterServer("gate3").?);
+    try testing.expectEqualStrings("aGVsbG8tY2E=", flat.clusterCA("gate3").?);
+    try testing.expectEqualStrings("gate3", flat.contextCluster("gate3-ctx").?);
+    try testing.expectEqualStrings("gate3-admin", flat.contextUser("gate3-ctx").?);
+    try testing.expectEqualStrings("sekrit-token", flat.userToken("gate3-admin").?);
+}
+
+test "kubeconfig parser decodes quoted scalars" {
+    const quoted =
+        \\apiVersion: v1
+        \\kind: Config
+        \\clusters:
+        \\- cluster:
+        \\    server: https://127.0.0.1:6443
+        \\  name: gate
+        \\contexts:
+        \\- context:
+        \\    cluster: gate
+        \\    user: gate-admin
+        \\  name: gate-ctx
+        \\current-context: "gate-ctx"
+        \\users:
+        \\- name: gate-admin
+        \\  user:
+        \\    token: 'sec''ret'
+    ;
+    var flat = Flat.parse(testing.allocator, quoted) catch return error.TestUnexpectedResult;
+    defer flat.deinit();
+    // Double quotes stripped; the doubled apostrophe decoded to one.
+    try testing.expectEqualStrings("gate-ctx", flat.currentContext().?);
+    try testing.expectEqualStrings("sec'ret", flat.userToken("gate-admin").?);
+}
+
+test "kubeconfig parser handles a bare-dash sequence entry" {
+    // A "-" alone on its line (no key): the first key line that follows
+    // sets the entry's column.
+    const bare_dash =
+        \\apiVersion: v1
+        \\kind: Config
+        \\clusters:
+        \\-
+        \\  cluster:
+        \\    server: https://127.0.0.4:6443
+        \\  name: gate4
+        \\contexts:
+        \\- context:
+        \\    cluster: gate4
+        \\  name: gate4-ctx
+        \\current-context: gate4-ctx
+    ;
+    var flat = Flat.parse(testing.allocator, bare_dash) catch return error.TestUnexpectedResult;
+    defer flat.deinit();
+    try testing.expectEqualStrings("https://127.0.0.4:6443", flat.clusterServer("gate4").?);
+    try testing.expectEqualStrings("gate4", flat.contextCluster("gate4-ctx").?);
+}
+
+test "kubeconfig parser: a bare dash closes the previous entry" {
+    // Regression: the bare "-" line has no colon, and the parser used
+    // to skip it before flushing — user a's token carried into user b.
+    const two_users =
+        \\users:
+        \\-
+        \\  name: a
+        \\  user:
+        \\    token: t-a
+        \\-
+        \\  name: b
+        \\  user:
+        \\    token: t-b
+        \\-
+        \\  name: c
+        \\  user: {}
+    ;
+    var flat = Flat.parse(testing.allocator, two_users) catch return error.TestUnexpectedResult;
+    defer flat.deinit();
+    try testing.expectEqualStrings("t-a", flat.userToken("a").?);
+    try testing.expectEqualStrings("t-b", flat.userToken("b").?);
+    // c has no token field: nothing may leak in from b.
+    try testing.expect(flat.userToken("c") == null);
+}
+
+test "jsonEscape replaces invalid UTF-8 bytes with U+FFFD" {
+    const out = try jsonEscape(testing.allocator, "a\xffb");
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("a\\ufffdb", out);
+    // Valid multi-byte UTF-8 passes through unchanged.
+    const ok = try jsonEscape(testing.allocator, "héllo");
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("héllo", ok);
+}
+
+test "configFromKubeconfig loads the certificate-authority file, data wins" {
+    // A CA written next to the kubeconfig, referenced by a relative
+    // certificate-authority entry.
+    var kubeconfig_buf: [160]u8 = undefined;
+    var ca_buf: [160]u8 = undefined;
+    const kubeconfig_path = try fixturePath(&kubeconfig_buf, "cafile.yaml");
+    const ca_path = try fixturePath(&ca_buf, "rel-ca.pem");
+
+    const body = try std.fmt.allocPrint(testing.allocator,
+        \\apiVersion: v1
+        \\kind: Config
+        \\clusters:
+        \\- cluster:
+        \\    certificate-authority: {s}
+        \\    server: https://127.0.0.1:6443
+        \\  name: gate
+        \\contexts:
+        \\- context:
+        \\    cluster: gate
+        \\  name: gate-ctx
+        \\current-context: gate-ctx
+    , .{std.mem.sliceTo(ca_path.ptr, 0)});
+    defer testing.allocator.free(body);
+
+    const f = std.c.fopen(kubeconfig_path.ptr, "w") orelse return error.FileNotFound;
+    _ = std.c.fwrite(body.ptr, 1, body.len, f);
+    _ = std.c.fclose(f);
+    const cf = std.c.fopen(ca_path.ptr, "w") orelse return error.FileNotFound;
+    _ = std.c.fwrite("hello-ca-file", 1, 13, cf);
+    _ = std.c.fclose(cf);
+    defer {
+        _ = std.c.unlink(kubeconfig_path.ptr);
+        _ = std.c.unlink(ca_path.ptr);
+    }
+
+    var cfg = try configFromKubeconfig(testing.allocator, kubeconfig_path);
+    defer cfg.deinit(testing.allocator);
+    // The relative CA path resolved against the kubeconfig's directory.
+    try testing.expectEqualStrings("hello-ca-file", cfg.ca_pem.?);
+}
+
+test "configFromKubeconfig prefers certificate-authority-data over the file" {
+    var kubeconfig_buf: [192]u8 = undefined;
+    var ca_buf: [160]u8 = undefined;
+    const kubeconfig_path = try fixturePath(&kubeconfig_buf, "cadata.yaml");
+    const ca_path = try fixturePath(&ca_buf, "other-ca.pem");
+
+    const body = try std.fmt.allocPrint(testing.allocator,
+        \\clusters:
+        \\- cluster:
+        \\    certificate-authority-data: aGVsbG8tY2E=
+        \\    certificate-authority: {s}
+        \\    server: https://127.0.0.1:6443
+        \\  name: gate
+        \\contexts:
+        \\- context:
+        \\    cluster: gate
+        \\  name: gate-ctx
+        \\current-context: gate-ctx
+    , .{std.mem.sliceTo(ca_path.ptr, 0)});
+    defer testing.allocator.free(body);
+
+    const f = std.c.fopen(kubeconfig_path.ptr, "w") orelse return error.FileNotFound;
+    _ = std.c.fwrite(body.ptr, 1, body.len, f);
+    _ = std.c.fclose(f);
+    defer _ = std.c.unlink(kubeconfig_path.ptr);
+    // The file also exists: embedded data must still win.
+    const cf = std.c.fopen(ca_path.ptr, "w") orelse return error.FileNotFound;
+    _ = std.c.fwrite("file-ca", 1, 7, cf);
+    _ = std.c.fclose(cf);
+    defer _ = std.c.unlink(ca_path.ptr);
+
+    var cfg = try configFromKubeconfig(testing.allocator, kubeconfig_path);
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualStrings("hello-ca", cfg.ca_pem.?);
 }
 
 test "HttpTransport refuses to carry a bearer token over plaintext" {
@@ -932,8 +1558,19 @@ test "HttpTransport refuses to carry a bearer token over plaintext" {
         .namespace = "sandbox-matrix",
         .token = "sekrit",
     });
-    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null);
+    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null, null);
     try testing.expectError(error.TokenRequiresHttps, res);
+}
+
+test "HttpTransport rejects a request whose deadline already passed" {
+    var t = HttpTransport.init(testing.allocator, undefined, .{
+        .server = "https://127.0.0.1:6443",
+        .namespace = "sandbox-matrix",
+    });
+    // A deadline of 0 is always in the past for a monotonic clock:
+    // the propagated budget must stop the roundtrip before it starts.
+    const res = t.transport().roundtrip(testing.allocator, "GET", "/api/v1/namespaces/sandbox-matrix/pods", null, 0);
+    try testing.expectError(error.DeadlineExceeded, res);
 }
 
 test "HttpTransport builds a CA bundle from PEM memory" {
