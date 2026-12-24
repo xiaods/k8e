@@ -26,10 +26,10 @@ signal. The manifests are the install surface the wiring PR completes.
    `sandbox/spike-a-standalone-probe.sh`).
 3. **The controller image** built from `sandbox/cluster/Dockerfile`
    and pushed where the cluster can pull it:
-   `ghcr.io/xiaods/k8e-sandbox-controller:latest` by default (override
-   in manifests.yaml for air-gap). Build from the repository root after
-   `zig build sandboxcore`:
-   `docker build -f sandbox/cluster/Dockerfile -t ghcr.io/xiaods/k8e-sandbox-controller:latest .`
+   `ghcr.io/xiaods/k8e-sandbox-controller:v0.1.0-alpha.1` by default
+   (override in manifests.yaml for air-gap). Build from the repository
+   root after `zig build sandboxcore`:
+   `docker build -f sandbox/cluster/Dockerfile -t ghcr.io/xiaods/k8e-sandbox-controller:v0.1.0-alpha.1 .`
    This is **not** the sandbox image (`sandbox/Dockerfile`): that image
    runs `sandboxd` as PID 1 — an unauthenticated execution daemon that
    must never hold the controller's Pod-CRUD ServiceAccount

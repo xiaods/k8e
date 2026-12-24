@@ -98,8 +98,10 @@ spec:
           # core binary as standalone, staged as a static musl
           # executable. Never point this at the sandbox image — it runs
           # sandboxd, an unauthenticated execution daemon, which must not
-          # hold this ServiceAccount's Pod-CRUD credentials.
-          image: ghcr.io/xiaods/k8e-sandbox-controller:latest
+          # hold this ServiceAccount's Pod-CRUD credentials. The tag is
+          # pinned (not :latest) so an install is reproducible; bump it
+          # when you rebuild and push.
+          image: ghcr.io/xiaods/k8e-sandbox-controller:v0.1.0-alpha.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -133,9 +135,11 @@ spec:
             requests:
               cpu: 100m
               memory: 128Mi
+              ephemeral-storage: 1Gi
             limits:
               cpu: "1"
               memory: 512Mi
+              ephemeral-storage: 2Gi
 ---
 # The fleet entry point: the core service's HTTP surface (fleet index,
 # /v1 routes, /w/{id}/ workbench proxy). The selector carries the

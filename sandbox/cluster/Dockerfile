@@ -11,7 +11,7 @@
 # Build from the repository root (bin/ is populated by
 # `zig build sandboxcore`):
 #   docker build -f sandbox/cluster/Dockerfile -t \
-#     ghcr.io/xiaods/k8e-sandbox-controller:latest .
+#     ghcr.io/xiaods/k8e-sandbox-controller:v0.1.0-alpha.1 .
 ARG TARGETARCH
 
 # ── Stage 1: pick the correct core binary for this arch ─────────────────────
@@ -19,17 +19,23 @@ FROM busybox:musl AS picker
 ARG TARGETARCH
 COPY bin/k8e-sandbox-x86_64-linux-musl /bins/k8e-sandbox-amd64
 COPY bin/k8e-sandbox-aarch64-linux-musl /bins/k8e-sandbox-arm64
-RUN cp /bins/k8e-sandbox-${TARGETARCH} /k8e-sandbox && chmod +x /k8e-sandbox
+RUN cp "/bins/k8e-sandbox-${TARGETARCH}" /k8e-sandbox && chmod +x /k8e-sandbox
 
 # ── Stage 2: runtime image ───────────────────────────────────────────────────
-# scratch: the core is a static musl binary (see sandboxcore/build.zig)
-# with no runtime dependencies beyond the kernel.
-FROM scratch
+# busybox:musl rather than scratch: the controller needs a writable,
+# non-root state dir and a named user; the core is a static musl binary,
+# so the musl busybox base adds no library dependencies.
+FROM busybox:musl
 COPY --from=picker /k8e-sandbox /k8e-sandbox
 
 # The Actor store lives under /var/lib/k8e-sandbox (config.state_dir).
 # No volume is mounted in alpha: state is lost when the container is
 # recreated — see sandbox/cluster/README.md.
+RUN mkdir -p /var/lib/k8e-sandbox \
+    && adduser -D -u 1000 -g sandbox sandbox \
+    && chown -R sandbox /var/lib/k8e-sandbox
+USER sandbox
+
 EXPOSE 7024
 
 ENTRYPOINT ["/k8e-sandbox"]
