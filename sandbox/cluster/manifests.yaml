@@ -1,0 +1,131 @@
+# Cluster mode install manifests (KIP-35 D4 alpha).
+#
+# Installs the k8e-sandbox controller onto an existing conformant
+# cluster — the D2 revision: no embedded control plane, the operator
+# points the service at a cluster and applies these manifests.
+#
+# Prerequisites (the operator's responsibility, documented in README.md):
+#   - a RuntimeClass named `gvisor` on every node that will run sandbox
+#     Pods (runsc installed; see sandbox/spike-a-standalone-probe.sh for
+#     the host prerequisites — arch-matched gVisor, cgroup v2)
+#   - the k8e-sandbox image pushed to a registry the cluster can pull
+#     from (GHCR by default; override the image below for air-gap)
+#
+# The controller is the SAME k8e-sandbox binary as standalone mode, run
+# in cluster configuration: K8E_SANDBOX_KUBE_API points at the in-cluster
+# API, and the ServiceAccount token + CA are auto-mounted — the env
+# config path the core service already reads (kube.zig configFromEnv).
+#
+# Apply:
+#   kubectl apply -f sandbox/cluster/manifests.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-matrix
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+---
+# The controller's whole surface is Pod lifecycle in its namespace
+# (kube.zig: createPod/getPod/deletePod/listPods). No Secrets, no
+# ConfigMaps, no CRDs in alpha — the Actor state lives in the
+# controller's own persistent state file, not the API server.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k8e-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: k8e-sandbox
+    namespace: sandbox-matrix
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+  labels:
+    app: k8e-sandbox
+spec:
+  # Alpha: one replica. The Actor store is a local state file — two
+  # replicas would each see their own store (leader election is the
+  # cluster-GA item, not alpha).
+  replicas: 1
+  selector:
+    matchLabels:
+      app: k8e-sandbox
+  template:
+    metadata:
+      labels:
+        app: k8e-sandbox
+    spec:
+      serviceAccountName: k8e-sandbox
+      containers:
+        - name: core
+          # The same binary as standalone; the cluster behavior comes
+          # from the env below, not a different build.
+          image: ghcr.io/xiaods/k8e-sandbox:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 7024
+          env:
+            - name: K8E_SANDBOX_KUBE_API
+              value: https://kubernetes.default.svc
+            - name: K8E_SANDBOX_KUBE_NAMESPACE
+              value: sandbox-matrix
+            # ServiceAccount credentials are auto-mounted; the core
+            # service reads the CA from this path (kube.zig
+            # configFromEnv) and the bearer token from the mounted
+            # token file.
+            - name: K8E_SANDBOX_KUBE_CA
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: K8E_SANDBOX_KUBE_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 7024
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+---
+# The fleet entry point: the core service's HTTP surface (fleet index,
+# /v1 routes, /w/{id}/ workbench proxy).
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+spec:
+  selector:
+    app: k8e-sandbox
+  ports:
+    - name: http
+      port: 7024
+      targetPort: 7024

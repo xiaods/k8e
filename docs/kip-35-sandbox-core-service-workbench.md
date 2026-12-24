@@ -388,7 +388,27 @@ apiserver/etcd/kubelet.
   workbench proxy
 - pi + loopx + workbench auto-start in every sandbox; task assignment
   end-to-end (goal in → loopx todos → verified result out)
-- Cluster mode alpha (existing orchestrator path behind the core service)
+- Cluster mode alpha — **delivered 2026-12-23** (kube client +
+  ClusterRuntime + install manifests): the k8s API seam the standalone
+  Worker's runsc driver occupies on a single host. `kube.zig`: Config
+  from env (K8E_SANDBOX_KUBE_API unset = standalone; the mode switch is
+  one variable) or a kubeconfig state-machine parser, a Transport seam
+  (std.http.Client + custom CA + bearer token in production, a
+  call-recording fake in tests; client-cert auth is a documented
+  std-TLS limitation — alpha uses RBAC-bound tokens, including the
+  in-cluster SA token file), and Pod lifecycle (create with
+  runtimeClassName gvisor + sandboxd :2024, get with phase/podIP
+  parsing, delete, list by managed label). `cluster_runtime.zig`:
+  schedule = createPod + poll to Running (409 = reclaim; Failed/Succeeded
+  fast-fail), exec = sandboxd HTTP on the Pod IP — NOT the k8s exec
+  subresource (the sandboxd surface already exists; std's HTTP client
+  keeps us off SPDY), delete with 200/404 tolerated; sleep/wake are
+  gVisor host features the cluster path does not expose in alpha
+  (delete + recreate instead). `sandbox/cluster/manifests.yaml`:
+  Namespace + SA + Role/RoleBinding (Pod CRUD only — no CRDs, the
+  Actor state lives in the controller's own state file) + one-replica
+  Deployment + Service; README records the gvisor RuntimeClass
+  prerequisite and the standalone/cluster difference table.
 
 ### Phase 2 (2027 Q2–Q3) — density + cluster GA
 
