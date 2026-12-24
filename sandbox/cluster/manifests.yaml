@@ -13,6 +13,12 @@
 #     below for air-gap). This is not the sandbox image (sandbox/`
 #     Dockerfile`): that image runs sandboxd as PID 1 inside gVisor Pods
 #     and must never hold the controller's ServiceAccount credentials.
+#   - a `k8e-sandbox-workbench` Secret (key `token`) in this namespace,
+#     carrying the SAME workbench token baked into the sandbox image
+#     (LOOPX_WORKBENCH_TOKEN build-arg). No Secret resource is shipped
+#     here on purpose: a missing Secret keeps the controller Pod from
+#     starting — a loud failure — instead of the silent 401s every
+#     /w/{id}/ proxied request would otherwise get.
 #
 # The controller runs the SAME k8e-sandbox binary as standalone mode:
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
@@ -63,6 +69,20 @@ subjects:
   - kind: ServiceAccount
     name: k8e-sandbox
     namespace: sandbox-matrix
+---
+# The controller's workbench credential — the same value as the
+# image's LOOPX_WORKBENCH_TOKEN build-arg. Create it before applying:
+#   kubectl -n sandbox-matrix create secret generic k8e-sandbox-workbench \
+#     --from-literal=token=$(openssl rand -hex 24)
+apiVersion: v1
+kind: Secret
+metadata:
+  name: k8e-sandbox-workbench
+  namespace: sandbox-matrix
+type: Opaque
+stringData:
+  token: "REPLACE_WITH_THE_IMAGE_BUILD_ARG_VALUE"
+
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -119,12 +139,31 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: K8E_SANDBOX_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            # The /w/{id}/ proxy presents this to each sandbox's
+            # embedded workbench; it must equal the image's
+            # LOOPX_WORKBENCH_TOKEN build-arg (see README.md).
+            - name: K8E_SANDBOX_WORKBENCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: k8e-sandbox-workbench
+                  key: token
             # Bind the Pod IP so the kubelet probe and the Service reach
             # the listener; the standalone default stays 127.0.0.1. The
             # listener is plaintext HTTP with no auth — the NetworkPolicy
             # below is the alpha's ingress restriction.
             - name: K8E_SANDBOX_LISTEN_ADDR
               value: 0.0.0.0
+            # The /w/{id}/ workbench proxy's Bearer credential: the same
+            # token baked into the sandbox image (sandbox/Dockerfile's
+            # LOOPX_WORKBENCH_TOKEN build-arg). Alpha: one image-level
+            # shared token — the sandbox image registry must be private
+            # and the workbench port :8796 must stay pod-internal;
+            # per-pod tokens are the cluster-GA hardening item.
+            - name: K8E_SANDBOX_WORKBENCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: k8e-sandbox-workbench
+                  key: token
           readinessProbe:
             httpGet:
               path: /healthz

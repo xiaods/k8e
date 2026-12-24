@@ -232,6 +232,16 @@ GATE_OWNS_STATE=1
 # real supervisor, a real curl, and a workbench — plain Alpine or a
 # renamed core binary would fail the lifecycle's own assertions.
 echo "== staging the sandbox image"
+# The image requires the workbench token at build time (sandbox/
+# Dockerfile ARG LOOPX_WORKBENCH_TOKEN, no default): generate one per
+# run and reuse it for the core service below, so the /w/{id}/ proxy
+# presents the same credential the image's workbench enforces (the
+# busybox stand-in in the fallback rootfs ignores the header).
+if command -v openssl >/dev/null 2>&1; then
+  WB_TOKEN="$(openssl rand -hex 24)"
+else
+  WB_TOKEN="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+fi
 if command -v docker >/dev/null 2>&1; then
   echo "docker present: building the gate image from sandbox/Dockerfile"
   CTX="$WORKDIR/docker-context"
@@ -245,6 +255,7 @@ if command -v docker >/dev/null 2>&1; then
   # First build pulls node:24-bookworm-slim and installs the agent stack;
   # later runs are cache hits.
   DOCKER_BUILDKIT=1 docker build --platform "linux/$GV_ARCH" \
+    --build-arg LOOPX_WORKBENCH_TOKEN="$WB_TOKEN" \
     -f "$REPO_ROOT/sandbox/Dockerfile" -t k8e-worker-gate-rootfs "$CTX" >&2
   IMG_CID="workergate-rootfs"
   docker rm -f "$IMG_CID" >/dev/null 2>&1 || true
@@ -313,6 +324,10 @@ fi
 
 echo "== starting the core service on :$CORE_PORT"
 export RUNSC_BIN
+# The /w/{id}/ proxy presents this token to the in-sandbox workbench —
+# the same value baked into the gate image above. Without it every
+# proxied request would 401 against a token-enforcing workbench.
+export K8E_SANDBOX_WORKBENCH_TOKEN="$WB_TOKEN"
 "$CORE_BIN" > "$WORKDIR/core.log" 2>&1 &
 CORE_PID=$!
 # Wait for /healthz (the socket loop comes up before the state file

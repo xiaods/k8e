@@ -30,9 +30,18 @@ pass() { echo "ok: $*"; }
 command -v docker >/dev/null || fail "docker not available"
 
 echo "== building $TAG (context: repo root)"
+# The image requires the workbench token at build time (sandbox/Dockerfile
+# ARG LOOPX_WORKBENCH_TOKEN, no default): generate one per run. The
+# workbench itself is not asserted here (see header), so the value only
+# has to satisfy the build guard.
+if command -v openssl >/dev/null 2>&1; then
+  WB_TOKEN="$(openssl rand -hex 24)"
+else
+  WB_TOKEN="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+fi
 # -q prints the built image's ID; run that exact image so a concurrent
 # build reassigning the tag between build and run cannot swap images.
-IMG_ID=$(docker build -q -f sandbox/Dockerfile -t "$TAG" .) || fail "image build failed"
+IMG_ID=$(docker build -q --build-arg LOOPX_WORKBENCH_TOKEN="$WB_TOKEN" -f sandbox/Dockerfile -t "$TAG" .) || fail "image build failed"
 
 echo "== image size budget"
 docker image inspect "$IMG_ID" --format "{{.RepoTags}} {{.Size}} bytes"

@@ -99,7 +99,12 @@ pub const Runtime = struct {
     /// /w/{id}/ proxy presents it as the Bearer credential so the
     /// embedded workbench accepts proxied requests. Read from the core
     /// service's environment at init; null disables the header (a
-    /// workbench that trusts loopback still answers).
+    /// workbench that trusts loopback still answers). Alpha model: one
+    /// image-level shared token — every sandbox built from the image
+    /// carries it, so a leak opens the workbench of every sandbox that
+    /// can reach :8796. The image registry must stay private and :8796
+    /// must stay pod-internal; per-sandbox tokens are the cluster-GA
+    /// hardening item.
     workbench_token: ?[]const u8 = null,
     /// Every invocation is appended here for diagnostics and tests.
     calls: std.ArrayList(Call),
@@ -121,6 +126,9 @@ pub const Runtime = struct {
             const t = std.mem.sliceTo(tok, 0);
             if (t.len >= 16) workbench_token = try allocator.dupe(u8, t);
         }
+        // The struct literal below can still fail (sandbox_root dupe,
+        // calls capacity): release the token on those paths too.
+        errdefer if (workbench_token) |tok| allocator.free(tok);
         return .{
             .allocator = allocator,
             .io = io,
@@ -382,8 +390,11 @@ pub const Runtime = struct {
         argv.appendAssumeCapacity("-X");
         argv.appendAssumeCapacity(method);
         // The embedded workbench's Bearer credential (the image ENV
-        // sets the same value; the token only ever opens the sandbox's
-        // OWN workbench, so a leak is scoped to it). Allocated at
+        // sets the same value). Alpha model: one image-level shared
+        // token — a leak opens the workbench of every sandbox that can
+        // reach :8796, so the image registry must stay private and
+        // :8796 must stay pod-internal (per-sandbox tokens are the
+        // cluster-GA item). Allocated at
         // function scope: a block-scoped defer would free the header
         // before the child exec reads it (0xAA in the argv log).
         const wb_header: ?[]u8 = if (self.workbench_token) |tok|

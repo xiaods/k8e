@@ -509,20 +509,27 @@ test "workbenchRequest presents the workbench token as the Bearer credential" {
     const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
     const saved = std.c.getenv(env_name);
     var saved_buf: [256]u8 = undefined;
+    // Whether the previous value was actually captured into saved_buf:
+    // without this flag a >= 256-char predecessor would leave saved_buf
+    // undefined and the defer would pass uninitialized memory to setenv.
+    var saved_valid = false;
     if (saved) |sv| {
         const v = std.mem.sliceTo(sv, 0);
         if (v.len < saved_buf.len) {
             @memcpy(saved_buf[0..v.len], v);
             saved_buf[v.len] = 0;
+            saved_valid = true;
         }
     }
     _ = setenv(env_name, "test-workbench-token-0123456789", 1);
     defer {
-        if (saved) |_| {
+        if (saved_valid) {
             _ = setenv(env_name, @ptrCast(&saved_buf), 1);
-        } else {
+        } else if (saved == null) {
             _ = unsetenv(env_name);
         }
+        // else: a predecessor >= saved_buf.len could not be captured —
+        // skip the restore rather than setenv from uninitialized memory.
     }
 
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);

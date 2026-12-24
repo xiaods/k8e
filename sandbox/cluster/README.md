@@ -37,6 +37,41 @@ signal. The manifests are the install surface the wiring PR completes.
 
 ## Install
 
+The `/w/{id}/` workbench proxy authenticates to each sandbox's
+embedded workbench with a bearer token (KIP-35 D3). Alpha model: **one
+image-level shared token** — the same value is baked into the sandbox
+image (`LOOPX_WORKBENCH_TOKEN` build-arg) and handed to the controller
+through a Secret. Per-pod tokens are the cluster-GA hardening item;
+until then the sandbox image's registry must stay private and the
+workbench port (:8796) must stay pod-internal.
+
+1. Generate a token (48 hex chars) and build the sandbox image with it —
+   the build fails without the build-arg:
+
+   ```bash
+   TOKEN="$(openssl rand -hex 24)"   # or: od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+   docker build -f sandbox/Dockerfile \
+     --build-arg LOOPX_WORKBENCH_TOKEN="$TOKEN" \
+     -t <registry>/k8e-sandbox:<tag> .
+   docker push <registry>/k8e-sandbox:<tag>
+   ```
+
+2. Create the Secret the controller Deployment reads
+   (`K8E_SANDBOX_WORKBENCH_TOKEN` ← the `token` key of
+   `k8e-sandbox-workbench`) with the **same** value, before applying the
+   manifests:
+
+   ```bash
+   kubectl create secret generic k8e-sandbox-workbench \
+     -n sandbox-matrix --from-literal=token="$TOKEN"
+   ```
+
+   No Secret is shipped in manifests.yaml on purpose: a missing Secret
+   keeps the controller Pod from starting — a loud failure — instead of
+   every proxied workbench request failing with a silent 401.
+
+3. Apply the manifests:
+
 ```bash
 kubectl apply -f sandbox/cluster/manifests.yaml
 kubectl -n sandbox-matrix rollout status deploy/k8e-sandbox
@@ -81,6 +116,26 @@ wired yet is the service-side switch that hands Actor lifecycle
 operations to `ClusterRuntime` — the controller refuses a
 cluster-configured start until it is.
 
+## The workbench token
+
+The sandbox image carries `LOOPX_WORKBENCH_TOKEN` (set at **build**
+time — `--build-arg LOOPX_WORKBENCH_TOKEN=$(openssl rand -hex 24)`; the
+build fails on an empty value rather than shipping a workbench that
+401s every proxied request). The controller reads the same value into
+`K8E_SANDBOX_WORKBENCH_TOKEN` so the `/w/{id}/` proxy can present it.
+
+Alpha model: **one image-level shared token**. Every sandbox built from
+the image carries the same credential, so a leak opens the workbench of
+every sandbox that can reach :8796, not just one. Two mitigations hold
+in alpha:
+
+- the image registry stays **private** (a public image with the token
+  baked in would hand every reader a workbench credential), and
+- :8796 stays **pod-internal** — never exposed through a Service or a
+  port mapping (the manifests do not expose it).
+
+Per-sandbox tokens are the cluster-GA hardening item.
+
 ## Alpha limitations
 
 - The service-side runtime switch is not wired: the controller fail-fasts
@@ -100,5 +155,9 @@ cluster-configured start until it is.
   one, keep the Service on a trusted network. Standalone keeps its
   loopback default (`K8E_SANDBOX_LISTEN_ADDR` overrides the bind
   address; the manifest sets `0.0.0.0` only inside the controller Pod).
+- One image-level shared workbench token (the `k8e-sandbox-workbench`
+  Secret / sandbox-image `LOOPX_WORKBENCH_TOKEN`): every sandbox built
+  from the image shares it, so the image registry must be private and
+  :8796 must stay pod-internal. Per-pod tokens are the GA item.
 - exec rides the Pod network; a NetworkPolicy that blocks the
   controller's egress to sandbox Pods breaks exec.

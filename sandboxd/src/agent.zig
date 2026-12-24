@@ -47,23 +47,33 @@ fn piExitWatcher(pid: i32) void {
 /// The child environment: the image's fixed PATH/HOME plus the
 /// workbench token the Pod was started with. The image ENV sets
 /// LOOPX_WORKBENCH_TOKEN, so the supervised workbench and the core
-/// service's /w/{id}/ proxy share one credential — the token only ever
-/// opens the sandbox's OWN workbench, so a leak is scoped to the
-/// sandbox itself.
+/// service's /w/{id}/ proxy share one credential — an image-level
+/// shared token: every sandbox built from the image carries it, so a
+/// leak opens the workbench of every sandbox that can reach :8796, not
+/// just this one. The image registry must stay private and :8796 must
+/// stay pod-internal; per-sandbox tokens are the cluster-GA item.
 var child_envp_buf: [4:null]?[*:0]const u8 = .{ null, null, null, null };
 var child_envp_ready = false;
 var token_entry: [513]u8 = undefined;
 
 /// Reads LOOPX_WORKBENCH_TOKEN from /proc/self/environ (sandboxd links
 /// no libc; the raw-syscall open/read is the same shape as main.zig's
-/// socket loop). Returns the value slice into `buf`, or null.
+/// socket loop). Copies the value into `buf` — the caller's destination
+/// for the value alone, which is what bounds it — and returns that
+/// slice, or null.
 fn workbenchTokenFromProc(buf: []u8) ?[]const u8 {
     const prefix = "LOOPX_WORKBENCH_TOKEN=";
     const fd_raw = std.os.linux.open("/proc/self/environ", std.os.linux.O{ .ACCMODE = .RDONLY }, 0);
     if (@as(isize, @bitCast(fd_raw)) < 0) return null;
     const fd: i32 = @intCast(fd_raw);
     defer _ = std.os.linux.close(fd);
-    var raw: [4096]u8 = undefined;
+    // Read to EOF or a 16 KiB cap. The cap bounds the static buffer: the
+    // kernel limits one env entry to MAX_ARG_STRLEN (32 pages = 128 KiB)
+    // and this image's environ is a few hundred bytes, so 16 KiB leaves
+    // wide margin; a host.environ beyond it truncates the scan and drops
+    // the token (the workbench then 401s visibly) rather than growing
+    // an unbounded stack buffer in PID 1.
+    var raw: [16 * 1024]u8 = undefined;
     var total: usize = 0;
     while (total < raw.len) {
         const n = std.os.linux.read(fd, raw[total..].ptr, raw.len - total);
@@ -90,11 +100,13 @@ fn childEnvp() [*:null]?[*:0]const u8 {
         child_envp_buf[2] = "VIRTUAL_ENV=/workspace/.venv";
         // "LOOPX_WORKBENCH_TOKEN=<value>" in a static buffer: the execve
         // envp pointers must stay valid for the child's lifetime, and
-        // the supervision spawn happens once.
-        if (workbenchTokenFromProc(token_entry[0 .. token_entry.len - 1])) |value| {
-            const prefix = "LOOPX_WORKBENCH_TOKEN=";
+        // the supervision spawn happens once. The function copies the
+        // value into the slot after the prefix, bounded by the NUL byte
+        // this write appends — the value can never overflow the entry.
+        const prefix = "LOOPX_WORKBENCH_TOKEN=";
+        const value_dest = token_entry[prefix.len..][0 .. token_entry.len - prefix.len - 1];
+        if (workbenchTokenFromProc(value_dest)) |value| {
             @memcpy(token_entry[0..prefix.len], prefix);
-            @memcpy(token_entry[prefix.len .. prefix.len + value.len], value);
             token_entry[prefix.len + value.len] = 0;
             child_envp_buf[3] = @ptrCast(&token_entry);
         }
