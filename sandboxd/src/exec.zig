@@ -434,6 +434,35 @@ const TimeoutKiller = struct {
     }
 };
 
+/// Reaps the child with wait4 and decodes its status the shell way
+/// (128+signo for signals, so `kill -9` surfaces as 137). Callers must
+/// have confirmed the exit (waitChildExited) or accept blocking until
+/// it — wait4 itself blocks. Returns -1 when unreapable (e.g. already
+/// auto-reaped under SIGCHLD=IGN).
+///
+/// wait4 succeeds because setupSignals installs a real SIGCHLD
+/// handler (not SIG_IGN/SA_NOCLDWAIT), so the kernel leaves the status
+/// word for us instead of auto-reaping it.
+fn reapChild(pid: usize) i32 {
+    var status: u32 = 0;
+    const wrc = std.os.linux.syscall4(
+        .wait4,
+        @as(usize, @bitCast(@as(isize, @intCast(pid)))),
+        @intFromPtr(&status),
+        0,
+        0,
+    );
+    const werr = std.posix.errno(@as(usize, @bitCast(wrc)));
+    return if (werr != .SUCCESS)
+        -1
+    else if (std.posix.W.IFEXITED(status))
+        @intCast(std.posix.W.EXITSTATUS(status))
+    else if (std.posix.W.IFSIGNALED(status))
+        128 + @as(i32, @intCast(@as(u8, @truncate(status))))
+    else
+        -1;
+}
+
 pub fn handleExec(allocator: std.mem.Allocator, client_fd: i32, body: []const u8, streaming: bool) !void {
     const parsed = std.json.parseFromSlice(ExecRequest, allocator, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         try main.writeResponse(client_fd, "400 Bad Request", "application/json", "{\"error\":\"invalid json\"}");
@@ -543,6 +572,31 @@ pub fn handleExec(allocator: std.mem.Allocator, client_fd: i32, body: []const u8
             killer_thread = std.Thread.spawn(.{}, TimeoutKiller.run, .{ &killer, child_pid_i32, req.timeout }) catch null;
         }
 
+        // Error-path teardown: every early return below (pid-frame
+        // failure, stream write error on client disconnect) must
+        // cancel+join the watcher while `killer` is still in scope —
+        // the thread holds &killer and reads `cancelled` every 10ms,
+        // so leaving it detached past this frame is a dangling stack
+        // pointer. The normal path below joins and reaps explicitly
+        // and sets watcher_joined, making this defer a no-op there.
+        // On the error path we cancel+join first (the unreaped child
+        // cannot have its PID recycled while the watcher is joined),
+        // close the pipes, unregister, and reap only if the child has
+        // already exited — with no timeout armed a still-running
+        // child is left as before rather than blocked on here.
+        var watcher_joined = false;
+        defer if (!watcher_joined) {
+            if (killer_thread) |t| {
+                killer.cancelled.store(true, .release);
+                t.join();
+            }
+            _ = std.os.linux.close(stdout_pipe[0]);
+            _ = std.os.linux.close(stderr_pipe[0]);
+            execctl.markDone(@intCast(child_pid));
+            if (childExited(child_pid)) _ = reapChild(child_pid);
+            execctl.unregister(@intCast(child_pid));
+        };
+
         // Write SSE header
         const header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         _ = std.os.linux.write(client_fd, header.ptr, header.len);
@@ -585,34 +639,13 @@ pub fn handleExec(allocator: std.mem.Allocator, client_fd: i32, body: []const u8
             waitChildExited(child_pid);
             killer.cancelled.store(true, .release);
             t.join();
+            watcher_joined = true;
         }
 
-        // Reap the child and report its exit code as the final SSE frame so
-        // the e2b layer gets the honest code in-stream.
-        //
-        // wait4 succeeds here because setupSignals installs a real SIGCHLD
-        // handler (not SIG_IGN/SA_NOCLDWAIT), so the kernel leaves the status
-        // word for us instead of auto-reaping it.
-        var status: u32 = 0;
-        const wrc = std.os.linux.syscall4(
-            .wait4,
-            @as(usize, @bitCast(@as(isize, @intCast(child_pid)))),
-            @intFromPtr(&status),
-            0,
-            0,
-        );
-        const werr = std.posix.errno(@as(usize, @bitCast(wrc)));
-        const exit_code: i32 = if (werr != .SUCCESS)
-            // Genuinely unreapable (should not happen with a real handler).
-            -1
-        else if (std.posix.W.IFEXITED(status))
-            @intCast(std.posix.W.EXITSTATUS(status))
-        else if (std.posix.W.IFSIGNALED(status))
-            // Report the terminating signal the way a shell does: 128+signo,
-            // so `kill -9` surfaces as 137 rather than a bare -1.
-            128 + @as(i32, @intCast(@as(u8, @truncate(status))))
-        else
-            -1;
+        // Reap the child and report its exit code as the final SSE
+        // frame so the e2b layer gets the honest code in-stream.
+        const exit_code: i32 = reapChild(child_pid);
+        watcher_joined = true; // normal-path teardown owns the rest; the defer stands down
         var exit_frame_buf: [64]u8 = undefined;
         const exit_frame = std.fmt.bufPrint(&exit_frame_buf, "data: {{\"exit\":{d}}}\n\n", .{exit_code}) catch {
             _ = std.os.linux.write(client_fd, "data: {\"exit\":-1}\n\n".ptr, "data: {\"exit\":-1}\n\n".len);
