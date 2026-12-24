@@ -78,12 +78,12 @@ pub fn configFromEnv(allocator: std.mem.Allocator) !?Config {
         if (tf.len > 0) {
             const data = readFilePath(allocator, tf) catch null;
             if (data) |d| {
+                // Free the file buffer on every path — including a failed
+                // token duplication — so the read itself never leaks.
+                defer allocator.free(d);
                 const trimmed = std.mem.trim(u8, d, " \r\n");
                 if (trimmed.len > 0) {
                     cfg.token = try allocator.dupe(u8, trimmed);
-                    allocator.free(d);
-                } else {
-                    allocator.free(d);
                 }
             }
         }
@@ -727,7 +727,7 @@ pub const HttpTransport = struct {
             if (n == 0) break;
             try out.appendSlice(allocator, chunk[0..n]);
         }
-        return .{ .status = @intFromEnum(resp.head.status), .body = try out.toOwnedSlice(allocator) };
+        return .{ .status = @backingInt(resp.head.status), .body = try out.toOwnedSlice(allocator) };
     }
 
     pub fn transport(self: *HttpTransport) Transport {
@@ -1007,6 +1007,7 @@ const testing = std.testing;
 // developer's shell environment.
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
 
 /// Saves, unsets and restores one environment variable around a test.
 const EnvVar = struct {
@@ -1141,11 +1142,15 @@ test "configFromEnv reads a token file (the in-cluster SA mount)" {
     _ = setenv("K8E_SANDBOX_KUBE_API", "https://kubernetes.default.svc", 1);
     _ = unsetenv("K8E_SANDBOX_KUBE_TOKEN");
     _ = unsetenv("K8E_SANDBOX_KUBE_CA");
-    // A mounted token file: trailing newline like the real SA mount.
-    const path = "/tmp/k8e-sa-token-test";
+    // A mounted token file: trailing newline like the real SA mount. The
+    // fixture path is process-specific (fixturePath) and unlinked on exit,
+    // so concurrent test processes cannot race on the same file.
+    var path_buf: [64]u8 = undefined;
+    const path = try fixturePath(&path_buf, "sa-token");
     const f = std.c.fopen(path.ptr, "w") orelse return error.FileNotFound;
     _ = std.c.fwrite("sa-token-value\n", 1, 15, f);
     _ = std.c.fclose(f);
+    defer _ = unlink(path.ptr);
     _ = setenv("K8E_SANDBOX_KUBE_TOKEN_FILE", path, 1);
 
     var cfg = (try configFromEnv(testing.allocator)).?;

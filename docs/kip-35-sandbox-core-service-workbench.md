@@ -388,9 +388,10 @@ apiserver/etcd/kubelet.
   workbench proxy
 - pi + loopx + workbench auto-start in every sandbox; task assignment
   end-to-end (goal in → loopx todos → verified result out)
-- Cluster mode alpha — **delivered 2026-12-23** (kube client +
-  ClusterRuntime + install manifests): the k8s API seam the standalone
-  Worker's runsc driver occupies on a single host. `kube.zig`: Config
+- Cluster mode alpha — **install surface delivered 2026-12-23** (kube
+  client + ClusterRuntime + install manifests + controller image): the
+  k8s API seam the standalone Worker's runsc driver occupies on a single
+  host. `kube.zig`: Config
   from env (K8E_SANDBOX_KUBE_API unset = standalone; the mode switch is
   one variable) or a kubeconfig state-machine parser, a Transport seam
   (std.http.Client + custom CA + bearer token in production, a
@@ -408,7 +409,12 @@ apiserver/etcd/kubelet.
   Namespace + SA + Role/RoleBinding (Pod CRUD only — no CRDs, the
   Actor state lives in the controller's own state file) + one-replica
   Deployment + Service; README records the gvisor RuntimeClass
-  prerequisite and the standalone/cluster difference table.
+  prerequisite and the standalone/cluster difference table. The
+  service-side switch — main selecting `ClusterRuntime` from
+  `K8E_SANDBOX_KUBE_API` — is the next step: until it lands, a
+  cluster-configured controller exits with `ClusterModeNotWired`
+  instead of silently running standalone, and the install manifests
+  carry a NetworkPolicy because the fleet API has no auth in alpha.
 
 ### Phase 2 (2027 Q2–Q3) — density + cluster GA
 
