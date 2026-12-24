@@ -267,7 +267,7 @@ pub fn runCommandWithEnv(allocator: std.mem.Allocator, command: []const u8, work
         if (std.posix.W.IFSIGNALED(status)) {
             // Mask to the signal number (see reapChild): the raw byte
             // includes the core-dump flag.
-            break :blk 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(status))));
+            break :blk 128 + @as(i32, @intCast(@intFromEnum(std.posix.W.TERMSIG(status))));
         }
         break :blk -1;
     };
@@ -472,7 +472,7 @@ fn reapChild(pid: usize) i32 {
         // Mask to the signal number: the raw status byte also carries
         // the core-dump flag (0x80), and an unmasked SIGSEGV would be
         // reported as 267 instead of the shell convention 139.
-        128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(status))))
+        128 + @as(i32, @intCast(@intFromEnum(std.posix.W.TERMSIG(status))))
     else
         -1;
 }
