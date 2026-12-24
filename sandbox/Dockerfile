@@ -96,28 +96,17 @@ USER node
 COPY --from=picker /sandboxd /sandboxd
 
 # The embedded workbench's bearer token (loopx workbench requires
-# LOOPX_WORKBENCH_TOKEN, >= 16 chars). The same value goes into the core
-# service's K8E_SANDBOX_WORKBENCH_TOKEN (the k8e-sandbox-workbench
-# Secret, see sandbox/cluster/README.md) so the /w/{id}/ proxy can
-# present it. Alpha model: ONE image-level shared token — every sandbox
-# built from this image carries the same credential, so a leak (or a
-# real token baked into a public image) opens the workbench of every
-# sandbox that can reach :8796, not just one. The registry holding this
-# image must be private and :8796 must stay pod-internal (never exposed
-# through a Service or port mapping). Per-sandbox tokens are the
-# cluster-GA hardening item.
-ARG LOOPX_WORKBENCH_TOKEN
-ENV LOOPX_WORKBENCH_TOKEN=${LOOPX_WORKBENCH_TOKEN}
-# Fail the build rather than ship an image whose workbench credential is
-# empty (sandboxd would pass an empty token and every /w/{id}/ proxied
-# request would 401).
-RUN if [ -z "$LOOPX_WORKBENCH_TOKEN" ]; then \
-        echo "ERROR: LOOPX_WORKBENCH_TOKEN is empty — rebuild with" >&2; \
-        echo "  --build-arg LOOPX_WORKBENCH_TOKEN=<48-hex>" >&2; \
-        echo "(e.g. openssl rand -hex 24; the SAME value must become the" >&2; \
-        echo "k8e-sandbox-workbench Secret's token key — see sandbox/cluster/README.md)" >&2; \
-        exit 1; \
-    fi
+# LOOPX_WORKBENCH_TOKEN, >= 16 chars) is INJECTED AT RUNTIME, never
+# baked into the image: a build-arg value would land in the image
+# config, readable by everyone who can pull the image, and a baked
+# value would open the workbench of every sandbox built from it. The
+# token instead rides the OCI process env that the launcher writes into
+# the bundle's config.json (standalone: sandboxcore's createBundle from
+# K8E_SANDBOX_WORKBENCH_TOKEN; cluster: the k8e-sandbox-workbench
+# Secret) — sandboxd reads its own environ and forwards it to the
+# supervised workbench, so only each sandbox's PID 1 ever sees it.
+# Per-sandbox tokens are the cluster-GA hardening item; until then the
+# shared value must never appear in the image or the registry.
 
 EXPOSE 2024 8796
 

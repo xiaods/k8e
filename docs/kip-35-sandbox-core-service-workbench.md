@@ -310,6 +310,23 @@ apiserver/etcd/kubelet.
   conversation transport itself (browser WebSocket → workbench) remains
   open question 4 — this proxy is the HTTP plane the workbench UI and
   its API ride on.
+- Workbench token — **delivered 2026-12-23, runtime-injected** (the
+  `/w/{id}/` proxy's authentication, #712): the embedded workbench
+  requires a bearer token (LOOPX_WORKBENCH_TOKEN, >= 16 chars). The
+  token is injected at RUNTIME, never baked into the image: the
+  launcher writes it into the OCI process env (`config.json`'s `env` —
+  standalone `createBundle` from K8E_SANDBOX_WORKBENCH_TOKEN; cluster:
+  the k8e-sandbox-workbench Secret through the Pod env), sandboxd reads
+  its own environ (a /proc/self/environ scan — sandboxd links no libc)
+  and forwards it to the supervised workbench. Only each sandbox's PID
+  1 holds the value; the image config carries no credential at all.
+  Alpha model: ONE shared token — known limitations recorded: the
+  value reaches Actor-controlled code through the in-sandbox curl argv
+  (a curl-config-file follow-up only hides it from ps; per-sandbox
+  tokens are the real fix) and the /w/{id}/ proxy does not yet
+  authorize callers per Actor (needs an auth frame). Both are
+  cluster-GA hardening items.
+
 - Warm pool — **delivered 2026-12-21** (`sandboxcore/src/warm_pool.zig`,
   `POST /v1/warm-pool/claim|reconcile`): KIP-25's warm-pool semantics on
   the Actor store — pre-started running Actors (tenant-less, warm-marked)

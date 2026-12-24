@@ -38,37 +38,40 @@ signal. The manifests are the install surface the wiring PR completes.
 ## Install
 
 The `/w/{id}/` workbench proxy authenticates to each sandbox's
-embedded workbench with a bearer token (KIP-35 D3). Alpha model: **one
-image-level shared token** — the same value is baked into the sandbox
-image (`LOOPX_WORKBENCH_TOKEN` build-arg) and handed to the controller
-through a Secret. Per-pod tokens are the cluster-GA hardening item;
-until then the sandbox image's registry must stay private and the
-workbench port (:8796) must stay pod-internal.
+embedded workbench with a bearer token (KIP-35 D3). The token is
+**injected at runtime**, never baked into the image (a build-arg value
+would land in the image config, readable by everyone who can pull it).
+Alpha model: **one shared token** — the same value goes to the
+controller (as a Secret) and to every sandbox (as the OCI process env
+the launcher writes into the bundle). Per-pod tokens are the
+cluster-GA hardening item; until then the workbench port (:8796) must
+stay pod-internal.
 
-1. Generate a token (48 hex chars) and build the sandbox image with it —
-   the build fails without the build-arg:
+1. Generate a token (48 hex chars) and build the sandbox image — the
+   image itself carries **no** credential:
 
    ```bash
    TOKEN="$(openssl rand -hex 24)"   # or: od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
-   docker build -f sandbox/Dockerfile \
-     --build-arg LOOPX_WORKBENCH_TOKEN="$TOKEN" \
-     -t <registry>/k8e-sandbox:<tag> .
+   docker build -f sandbox/Dockerfile -t <registry>/k8e-sandbox:<tag> .
    docker push <registry>/k8e-sandbox:<tag>
    ```
 
-2. Create the Secret the controller Deployment reads
+2. Create the namespace and the Secret the controller Deployment reads
    (`K8E_SANDBOX_WORKBENCH_TOKEN` ← the `token` key of
-   `k8e-sandbox-workbench`) with the **same** value, before applying the
-   manifests:
+   `k8e-sandbox-workbench`), **before** applying the manifests — the
+   namespace step is idempotent and the missing Secret keeps the
+   controller Pod from starting (a loud failure instead of silent 401s
+   on every proxied request):
 
    ```bash
+   kubectl create namespace sandbox-matrix --dry-run=client -o yaml | kubectl apply -f -
    kubectl create secret generic k8e-sandbox-workbench \
      -n sandbox-matrix --from-literal=token="$TOKEN"
    ```
 
-   No Secret is shipped in manifests.yaml on purpose: a missing Secret
-   keeps the controller Pod from starting — a loud failure — instead of
-   every proxied workbench request failing with a silent 401.
+   No Secret resource is shipped in manifests.yaml on purpose: an
+   `apply` would otherwise overwrite an operator-provisioned token with
+   whatever the manifest carries.
 
 3. Apply the manifests:
 
@@ -118,23 +121,26 @@ cluster-configured start until it is.
 
 ## The workbench token
 
-The sandbox image carries `LOOPX_WORKBENCH_TOKEN` (set at **build**
-time — `--build-arg LOOPX_WORKBENCH_TOKEN=$(openssl rand -hex 24)`; the
-build fails on an empty value rather than shipping a workbench that
-401s every proxied request). The controller reads the same value into
-`K8E_SANDBOX_WORKBENCH_TOKEN` so the `/w/{id}/` proxy can present it.
+The token is **injected at runtime**: the controller reads it from the
+`k8e-sandbox-workbench` Secret into `K8E_SANDBOX_WORKBENCH_TOKEN`
+(`kube.zig` config), and each sandbox's launcher writes it into the
+OCI process env (`config.json`'s `env` — standalone: `createBundle`;
+cluster: the Pod env). sandboxd reads its own environ and forwards it
+to the supervised workbench, so only each sandbox's PID 1 ever holds
+the value — the image config carries no credential at all.
 
-Alpha model: **one image-level shared token**. Every sandbox built from
-the image carries the same credential, so a leak opens the workbench of
-every sandbox that can reach :8796, not just one. Two mitigations hold
-in alpha:
+Alpha model: **one shared token**. Every sandbox gets the same
+credential, so a leak opens the workbench of every sandbox that can
+reach :8796, not just one. One mitigation holds in alpha:
 
-- the image registry stays **private** (a public image with the token
-  baked in would hand every reader a workbench credential), and
 - :8796 stays **pod-internal** — never exposed through a Service or a
   port mapping (the manifests do not expose it).
 
-Per-sandbox tokens are the cluster-GA hardening item.
+Known alpha limitations (recorded in KIP-35): the shared value reaches
+Actor-controlled code through the in-sandbox curl argv (a follow-up
+moves it into a curl config file) and the `/w/{id}/` proxy does not
+yet authorize callers per Actor. Per-sandbox tokens and proxy-side
+authorization are the cluster-GA hardening items.
 
 ## Alpha limitations
 

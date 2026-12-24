@@ -52,6 +52,42 @@ test "start invokes runsc create and start in the bundle directory" {
     try std.testing.expect(std.mem.indexOf(u8, config, "/usr/local/bin/sandboxd") != null);
 }
 
+test "createBundle embeds the workbench token in the process env" {
+    const base = try testBase(allocator, "wbenv");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    _ = setenv(env_name, "{{SECRET_p0vteyjn}}", 1);
+    defer {
+        if (saved) |_| {
+            _ = setenv(env_name, @ptrCast(&saved), 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/ac-000001/bundle/config.json", .{sb_root});
+    defer allocator.free(config_path);
+    const config = try fixtures.readFile(allocator, config_path, 8192);
+    defer allocator.free(config);
+    // The token rides the OCI process env — sandboxd's /proc scan finds
+    // it and forwards it to the workbench; the image config carries no
+    // credential at all.
+    try std.testing.expect(std.mem.indexOf(u8, config, "\"env\":[\"LOOPX_WORKBENCH_TOKEN={{SECRET_p0vteyjn}}\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, config, "\"HOME=/home/node\"") != null);
+}
+
 test "checkpoint passes the image path" {
     const base = try testBase(allocator, "checkpoint");
     defer allocator.free(base);

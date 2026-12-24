@@ -14,11 +14,12 @@
 #     Dockerfile`): that image runs sandboxd as PID 1 inside gVisor Pods
 #     and must never hold the controller's ServiceAccount credentials.
 #   - a `k8e-sandbox-workbench` Secret (key `token`) in this namespace,
-#     carrying the SAME workbench token baked into the sandbox image
-#     (LOOPX_WORKBENCH_TOKEN build-arg). No Secret resource is shipped
-#     here on purpose: a missing Secret keeps the controller Pod from
-#     starting — a loud failure — instead of the silent 401s every
-#     /w/{id}/ proxied request would otherwise get.
+#     carrying the SAME workbench token the sandbox launchers inject
+#     into the OCI process env. No Secret resource is shipped here on
+#     purpose: a missing Secret keeps the controller Pod from starting
+#     — a loud failure — instead of the silent 401s every /w/{id}/
+#     proxied request would otherwise get, and an apply must never
+#     overwrite an operator-provisioned token with a placeholder.
 #
 # The controller runs the SAME k8e-sandbox binary as standalone mode:
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the

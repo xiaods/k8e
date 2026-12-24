@@ -238,9 +238,27 @@ pub const Runtime = struct {
         // (Spike B's in-sandbox supervisor) is the init process. runsc
         // accepts a non-privileged bundle when the host cgroup is
         // delegated (Spike A prerequisites).
+        //
+        // The process env carries the workbench token: sandboxd reads
+        // LOOPX_WORKBENCH_TOKEN from its own environ and forwards it to
+        // the supervised workbench, so the /w/{id}/ proxy and the
+        // workbench share the credential WITHOUT it living in the image
+        // config (every image reader would see a build-arg value; the
+        // env reaches only this one sandbox's PID 1). The fixed entries
+        // mirror the image's own PATH/HOME/VIRTUAL_ENV.
+        const env_json = if (self.workbench_token) |tok| blk: {
+            // The token is 48-hex by construction; still, refuse to
+            // embed anything JSON-hostile rather than produce a config
+            // the runtime rejects at create time.
+            for (tok) |ch| {
+                if (ch == '"' or ch == '\\' or ch < 0x20) return error.BundleWriteFailed;
+            }
+            break :blk try std.fmt.allocPrint(self.allocator, ",\"env\":[\"LOOPX_WORKBENCH_TOKEN={s}\",\"PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"HOME=/home/node\",\"VIRTUAL_ENV=/workspace/.venv\"]", .{tok});
+        } else try self.allocator.dupe(u8, "");
+        defer self.allocator.free(env_json);
         const config = try std.fmt.allocPrint(self.allocator,
-            \\{{"ociVersion":"1.0.2","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/usr/local/bin/sandboxd"],"cwd":"/"}},"root":{{"path":"rootfs"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"network"}}]}}}}
-        , .{});
+            \\{{"ociVersion":"1.0.2","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/usr/local/bin/sandboxd"],"cwd":"/"{s}}},"root":{{"path":"rootfs"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"network"}}]}}}}
+        , .{env_json});
         defer self.allocator.free(config);
         const config_path = try std.fmt.allocPrint(self.allocator, "{s}/config.json", .{bundle});
         defer self.allocator.free(config_path);
