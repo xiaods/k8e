@@ -265,7 +265,9 @@ pub fn runCommandWithEnv(allocator: std.mem.Allocator, command: []const u8, work
         if (err != .SUCCESS) break :blk -1;
         if (std.posix.W.IFEXITED(status)) break :blk @intCast(std.posix.W.EXITSTATUS(status));
         if (std.posix.W.IFSIGNALED(status)) {
-            break :blk 128 + @as(i32, @intCast(@as(u8, @truncate(status))));
+            // Mask to the signal number (see reapChild): the raw byte
+            // includes the core-dump flag.
+            break :blk 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(status))));
         }
         break :blk -1;
     };
@@ -414,17 +416,26 @@ const TimeoutKiller = struct {
     cancelled: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *TimeoutKiller, pid: std.os.linux.pid_t, timeout_sec: u32) void {
-        var elapsed_ms: i64 = 0;
-        const total_ms: i64 = @as(i64, @intCast(timeout_sec)) * 1000;
-        while (elapsed_ms < total_ms) {
+        // Absolute monotonic deadline: nanosleep slices interrupted by
+        // SIGCHLD (the daemon installs a handled SIGCHLD handler) can
+        // return early, and counting the requested slice would kill
+        // the command before its requested timeout. Compare the clock
+        // against the deadline after each slice instead.
+        var now_ts: std.os.linux.timespec = undefined;
+        _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &now_ts);
+        const deadline_ns: i128 = @as(i128, now_ts.sec) * 1_000_000_000 + @as(i128, timeout_sec) * 1_000_000_000;
+        while (true) {
             if (self.cancelled.load(.acquire)) return;
-            const slice_ms: i64 = @min(@as(i64, 10), total_ms - elapsed_ms);
+            _ = std.os.linux.clock_gettime(std.os.linux.CLOCK.MONOTONIC, &now_ts);
+            const now_ns: i128 = @as(i128, now_ts.sec) * 1_000_000_000 + @as(i128, now_ts.nsec);
+            if (now_ns >= deadline_ns) break;
+            const remaining_ns: u64 = @intCast(deadline_ns - now_ns);
+            const slice_ns: u64 = @min(@as(u64, 10_000_000), remaining_ns);
             const ts = std.os.linux.timespec{
-                .sec = @as(isize, @intCast(@divTrunc(slice_ms, 1000))),
-                .nsec = @as(isize, @intCast(@mod(slice_ms, 1000) * 1_000_000)),
+                .sec = @as(isize, @intCast(slice_ns / 1_000_000_000)),
+                .nsec = @as(isize, @intCast(slice_ns % 1_000_000_000)),
             };
             _ = std.os.linux.nanosleep(&ts, null);
-            elapsed_ms += slice_ms;
         }
         if (self.cancelled.load(.acquire)) return;
         // The child may have exited at the deadline boundary: never
@@ -458,7 +469,10 @@ fn reapChild(pid: usize) i32 {
     else if (std.posix.W.IFEXITED(status))
         @intCast(std.posix.W.EXITSTATUS(status))
     else if (std.posix.W.IFSIGNALED(status))
-        128 + @as(i32, @intCast(@as(u8, @truncate(status))))
+        // Mask to the signal number: the raw status byte also carries
+        // the core-dump flag (0x80), and an unmasked SIGSEGV would be
+        // reported as 267 instead of the shell convention 139.
+        128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(status))))
     else
         -1;
 }
@@ -596,6 +610,21 @@ pub fn handleExec(allocator: std.mem.Allocator, client_fd: i32, body: []const u8
             if (childExited(child_pid)) _ = reapChild(child_pid);
             execctl.unregister(@intCast(child_pid));
         };
+
+        // Bound blocking client writes so a stalled reader cannot hold
+        // the handler in write() past the request deadline: the
+        // watcher kills the command at the deadline, but without a
+        // send timeout the handler thread, client fd and execctl entry
+        // would stay until the client reads or disconnects. The
+        // accepted socket is blocking (main.zig accept loop), so the
+        // timeout rides the socket option. Two documented tradeoffs:
+        // (1) a stalled client can see a truncated SSE frame — it was
+        // disconnecting anyway; (2) a blocked chunk can extend the
+        // handler by one timeout per chunk, bounded by the number of
+        // chunks. Write errors propagate to the error-path teardown,
+        // which cancels+joins the watcher and reaps the child.
+        const send_tv = std.os.linux.timeval{ .sec = 5, .usec = 0 };
+        _ = std.os.linux.setsockopt(client_fd, std.os.linux.SOL.SOCKET, std.os.linux.SO.SNDTIMEO, @ptrCast(&send_tv), @sizeOf(std.os.linux.timeval));
 
         // Write SSE header
         const header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
