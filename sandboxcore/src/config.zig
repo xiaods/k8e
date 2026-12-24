@@ -10,8 +10,11 @@ const std = @import("std");
 pub const version = "0.0.0-skeleton";
 
 /// Loopback by default: the skeleton serves plaintext HTTP with no auth
-/// yet (the mTLS/auth seam lands with the gateway work). Change to
-/// 0.0.0.0:7024 only on trusted networks.
+/// yet (the mTLS/auth seam lands with the gateway work). The cluster
+/// install overrides the bind address to 0.0.0.0 via
+/// K8E_SANDBOX_LISTEN_ADDR (the kubelet probe and the Service need the
+/// Pod IP, and the manifest pairs the override with a NetworkPolicy);
+/// never widen it beyond a trusted network.
 pub const listen_addr = "127.0.0.1";
 pub const listen_port: u16 = 7024;
 

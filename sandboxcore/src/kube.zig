@@ -41,7 +41,9 @@ pub const Config = struct {
 
 /// Env-based configuration (the operator's simplest path):
 ///   K8E_SANDBOX_KUBE_API     — https://host:port (required)
-///   K8E_SANDBOX_KUBE_TOKEN   — bearer token
+///   K8E_SANDBOX_KUBE_TOKEN   — bearer token (or K8E_SANDBOX_KUBE_TOKEN_FILE:
+///                              a path to one — the in-cluster ServiceAccount
+///                              mount, used by the cluster install manifest)
 ///   K8E_SANDBOX_KUBE_CA      — path to the cluster CA PEM file
 ///   K8E_SANDBOX_KUBE_NAMESPACE — namespace (default sandbox-matrix)
 /// Returns null when K8E_SANDBOX_KUBE_API is unset (standalone mode).
@@ -69,6 +71,22 @@ pub fn configFromEnv(allocator: std.mem.Allocator) !?Config {
     if (std.c.getenv("K8E_SANDBOX_KUBE_TOKEN")) |tok| {
         const t = std.mem.sliceTo(tok, 0);
         if (t.len > 0) cfg.token = try allocator.dupe(u8, t);
+    } else if (std.c.getenv("K8E_SANDBOX_KUBE_TOKEN_FILE")) |tok_file| {
+        // In-cluster ServiceAccount token: mounted as a file, not an env
+        // value (the manifest sets this path).
+        const tf = std.mem.sliceTo(tok_file, 0);
+        if (tf.len > 0) {
+            const data = readFilePath(allocator, tf) catch null;
+            if (data) |d| {
+                // Free the file buffer on every path — including a failed
+                // token duplication — so the read itself never leaks.
+                defer allocator.free(d);
+                const trimmed = std.mem.trim(u8, d, " \r\n");
+                if (trimmed.len > 0) {
+                    cfg.token = try allocator.dupe(u8, trimmed);
+                }
+            }
+        }
     }
     if (std.c.getenv("K8E_SANDBOX_KUBE_CA")) |ca_path| {
         const cp = std.mem.sliceTo(ca_path, 0);
@@ -989,6 +1007,7 @@ const testing = std.testing;
 // developer's shell environment.
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
+extern "c" fn unlink(path: [*:0]const u8) c_int;
 
 /// Saves, unsets and restores one environment variable around a test.
 const EnvVar = struct {
@@ -1105,6 +1124,38 @@ test "configFromEnv reads the operator's environment and frees the config" {
     try testing.expectEqualStrings("https://127.0.0.1:6443", cfg.server);
     try testing.expectEqualStrings("env-ns", cfg.namespace);
     try testing.expectEqualStrings("env-token", cfg.token.?);
+}
+
+test "configFromEnv reads a token file (the in-cluster SA mount)" {
+    var api = EnvVar{ .name = "K8E_SANDBOX_KUBE_API" };
+    var tok = EnvVar{ .name = "K8E_SANDBOX_KUBE_TOKEN" };
+    var tokf = EnvVar{ .name = "K8E_SANDBOX_KUBE_TOKEN_FILE" };
+    var ca = EnvVar{ .name = "K8E_SANDBOX_KUBE_CA" };
+    api.save();
+    tok.save();
+    tokf.save();
+    ca.save();
+    defer api.restore();
+    defer tok.restore();
+    defer tokf.restore();
+    defer ca.restore();
+    _ = setenv("K8E_SANDBOX_KUBE_API", "https://kubernetes.default.svc", 1);
+    _ = unsetenv("K8E_SANDBOX_KUBE_TOKEN");
+    _ = unsetenv("K8E_SANDBOX_KUBE_CA");
+    // A mounted token file: trailing newline like the real SA mount. The
+    // fixture path is process-specific (fixturePath) and unlinked on exit,
+    // so concurrent test processes cannot race on the same file.
+    var path_buf: [64]u8 = undefined;
+    const path = try fixturePath(&path_buf, "sa-token");
+    const f = std.c.fopen(path.ptr, "w") orelse return error.FileNotFound;
+    _ = std.c.fwrite("sa-token-value\n", 1, 15, f);
+    _ = std.c.fclose(f);
+    defer _ = unlink(path.ptr);
+    _ = setenv("K8E_SANDBOX_KUBE_TOKEN_FILE", path, 1);
+
+    var cfg = (try configFromEnv(testing.allocator)).?;
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualStrings("sa-token-value", cfg.token.?);
 }
 
 const FakeTransport = struct {

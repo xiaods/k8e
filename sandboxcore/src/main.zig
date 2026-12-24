@@ -31,6 +31,7 @@ const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const httpio = @import("httpio.zig");
 const state = @import("state.zig");
+const kube = @import("kube.zig");
 
 /// syscallErrno decodes a raw std.os.linux syscall result into its errno,
 /// or null when the syscall succeeded. socket/bind/listen/accept4 return
@@ -51,6 +52,36 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     const Errno = std.posix.E;
     const Backing = @typeInfo(Errno).@"enum".tag_type;
     return @fromBackingInt(@intCast(@as(Backing, @intCast(-signed))));
+}
+
+/// parseIPv4 parses a dotted-quad address into the big-endian u32 the raw
+/// socket bind expects, or null when the text is not a valid IPv4 address.
+fn parseIPv4(text: []const u8) ?u32 {
+    var out: u32 = 0;
+    var it = std.mem.splitScalar(u8, text, '.');
+    var count: usize = 0;
+    while (it.next()) |part| {
+        if (count == 4) return null;
+        count += 1;
+        const octet = std.fmt.parseInt(u8, part, 10) catch return null;
+        out = (out << 8) | octet;
+    }
+    if (count != 4) return null;
+    return out;
+}
+
+/// listenAddr resolves the bind address: K8E_SANDBOX_LISTEN_ADDR overrides
+/// config.listen_addr (127.0.0.1). The standalone default stays loopback —
+/// the listener is plaintext HTTP with no auth yet — while the cluster
+/// install sets 0.0.0.0 so the kubelet probe and the Service can reach the
+/// Pod IP. An invalid explicit value fails startup rather than silently
+/// binding somewhere the operator did not ask for.
+fn listenAddr() !u32 {
+    const default = parseIPv4(config.listen_addr) orelse return error.InvalidListenAddr;
+    const raw = std.c.getenv("K8E_SANDBOX_LISTEN_ADDR") orelse return default;
+    const text = std.mem.sliceTo(raw, 0);
+    if (text.len == 0) return default;
+    return parseIPv4(text) orelse error.InvalidListenAddr;
 }
 
 pub fn main() !void {
@@ -93,6 +124,20 @@ pub fn main() !void {
     };
     defer store.deinit();
 
+    // Cluster configuration is honored by the client seam (kube.zig
+    // configFromEnv), but the service-side Worker switch — main selecting
+    // ClusterRuntime from K8E_SANDBOX_KUBE_API — is not wired yet (KIP-35
+    // D4 follow-up). A cluster-configured start must fail loudly here
+    // instead of silently running the standalone runtime inside the Pod:
+    // green readiness with no Kubernetes lifecycle behind it is exactly
+    // the wrong signal the cluster install must not send.
+    if (try kube.configFromEnv(allocator)) |cfg| {
+        var cluster_cfg = cfg;
+        std.log.err("K8E_SANDBOX_KUBE_API is set but cluster mode is not wired into this build; refusing to start the standalone runtime under a cluster configuration", .{});
+        cluster_cfg.deinit(allocator);
+        return error.ClusterModeNotWired;
+    }
+
     // Standalone Worker runtime (KIP-35 Phase 1): drives the gVisor
     // sandboxes directly via runsc — no containerd, no Kubernetes. runsc
     // is resolved lazily (flag/env/conventional install/PATH), so this
@@ -132,14 +177,19 @@ pub fn main() !void {
     const one: i32 = 1;
     _ = std.os.linux.setsockopt(sockfd, std.os.linux.SOL.SOCKET, std.os.linux.SO.REUSEADDR, @ptrCast(&one), @sizeOf(i32));
 
+    const listen_addr = try listenAddr();
     var addr = std.os.linux.sockaddr.in{
         .family = std.os.linux.AF.INET,
         .port = std.mem.nativeToBig(u16, config.listen_port),
-        .addr = std.mem.nativeToBig(u32, 0x7F000001), // 127.0.0.1
+        .addr = std.mem.nativeToBig(u32, listen_addr),
     };
     const bind_rc = std.os.linux.bind(sockfd, @ptrCast(&addr), @sizeOf(std.os.linux.sockaddr.in));
     if (syscallErrno(bind_rc)) |e| {
-        std.log.err("bind failed on 127.0.0.1:{d}: {s}", .{ config.listen_port, @tagName(e) });
+        std.log.err("bind failed on {d}.{d}.{d}.{d}:{d}: {s}", .{
+            (listen_addr >> 24) & 0xff, (listen_addr >> 16) & 0xff,
+            (listen_addr >> 8) & 0xff,  listen_addr & 0xff,
+            config.listen_port,         @tagName(e),
+        });
         return error.BindFailed;
     }
 
@@ -149,8 +199,10 @@ pub fn main() !void {
         return error.ListenFailed;
     }
 
-    std.log.info("k8e-sandbox core {s} listening on 127.0.0.1:{d} (state: {s})", .{
-        config.version, config.listen_port, config.state_dir,
+    std.log.info("k8e-sandbox core {s} listening on {d}.{d}.{d}.{d}:{d} (state: {s})", .{
+        config.version,            (listen_addr >> 24) & 0xff, (listen_addr >> 16) & 0xff,
+        (listen_addr >> 8) & 0xff, listen_addr & 0xff,         config.listen_port,
+        config.state_dir,
     });
 
     while (true) {

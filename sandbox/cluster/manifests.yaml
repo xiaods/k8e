@@ -1,0 +1,189 @@
+# Cluster mode install manifests (KIP-35 D4 alpha).
+#
+# Installs the k8e-sandbox controller onto an existing conformant
+# cluster — the D2 revision: no embedded control plane, the operator
+# points the service at a cluster and applies these manifests.
+#
+# Prerequisites (the operator's responsibility, documented in README.md):
+#   - a RuntimeClass named `gvisor` on every node that will run sandbox
+#     Pods (runsc installed; see sandbox/spike-a-standalone-probe.sh for
+#     the host prerequisites — arch-matched gVisor, cgroup v2)
+#   - the CONTROLLER image built from sandbox/cluster/Dockerfile and
+#     pushed to a registry the cluster can pull from (override the image
+#     below for air-gap). This is not the sandbox image (sandbox/`
+#     Dockerfile`): that image runs sandboxd as PID 1 inside gVisor Pods
+#     and must never hold the controller's ServiceAccount credentials.
+#
+# The controller runs the SAME k8e-sandbox binary as standalone mode:
+# K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
+# ServiceAccount token + CA are auto-mounted — the env config path the
+# core service already reads (kube.zig configFromEnv). Until the
+# service-side Worker switch is wired (next step), a cluster-configured
+# controller exits with ClusterModeNotWired instead of silently running
+# standalone; see README.md.
+#
+# Apply:
+#   kubectl apply -f sandbox/cluster/manifests.yaml
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandbox-matrix
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+---
+# The controller's whole surface is Pod lifecycle in its namespace
+# (kube.zig: createPod/getPod/deletePod/listPods). No Secrets, no
+# ConfigMaps, no CRDs in alpha — the Actor state lives in the
+# controller's own persistent state file, not the API server.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k8e-sandbox
+subjects:
+  - kind: ServiceAccount
+    name: k8e-sandbox
+    namespace: sandbox-matrix
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+  labels:
+    app: k8e-sandbox
+    k8e-sandbox/role: controller
+spec:
+  # Alpha: one replica. The Actor store is a local state file — two
+  # replicas would each see their own store (leader election is the
+  # cluster-GA item, not alpha). Recreate stops the old replica before
+  # the new one starts: a default rolling update would run two
+  # controllers with separate state files against the same namespace.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: k8e-sandbox
+      k8e-sandbox/role: controller
+  template:
+    metadata:
+      labels:
+        app: k8e-sandbox
+        k8e-sandbox/role: controller
+    spec:
+      serviceAccountName: k8e-sandbox
+      containers:
+        - name: core
+          # The controller image (sandbox/cluster/Dockerfile): the same
+          # core binary as standalone, staged as a static musl
+          # executable. Never point this at the sandbox image — it runs
+          # sandboxd, an unauthenticated execution daemon, which must not
+          # hold this ServiceAccount's Pod-CRUD credentials. The tag is
+          # pinned (not :latest) so an install is reproducible; bump it
+          # when you rebuild and push.
+          image: ghcr.io/xiaods/k8e-sandbox-controller:v0.1.0-alpha.1
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 7024
+          env:
+            - name: K8E_SANDBOX_KUBE_API
+              value: https://kubernetes.default.svc
+            - name: K8E_SANDBOX_KUBE_NAMESPACE
+              value: sandbox-matrix
+            # ServiceAccount credentials are auto-mounted; the core
+            # service reads the CA from this path (kube.zig
+            # configFromEnv) and the bearer token from the mounted
+            # token file.
+            - name: K8E_SANDBOX_KUBE_CA
+              value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+            - name: K8E_SANDBOX_KUBE_TOKEN_FILE
+              value: /var/run/secrets/kubernetes.io/serviceaccount/token
+            # Bind the Pod IP so the kubelet probe and the Service reach
+            # the listener; the standalone default stays 127.0.0.1. The
+            # listener is plaintext HTTP with no auth — the NetworkPolicy
+            # below is the alpha's ingress restriction.
+            - name: K8E_SANDBOX_LISTEN_ADDR
+              value: 0.0.0.0
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 7024
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+              ephemeral-storage: 1Gi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+              ephemeral-storage: 2Gi
+---
+# The fleet entry point: the core service's HTTP surface (fleet index,
+# /v1 routes, /w/{id}/ workbench proxy). The selector carries the
+# controller-only role label: sandbox Pods are created with
+# app=k8e-sandbox (kube.zig podCreateJSON), and without the role label
+# they would be selected as fleet endpoints once cluster scheduling is
+# wired.
+apiVersion: v1
+kind: Service
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+spec:
+  selector:
+    app: k8e-sandbox
+    k8e-sandbox/role: controller
+  ports:
+    - name: http
+      port: 7024
+      targetPort: 7024
+---
+# Alpha ingress restriction: the fleet API is plaintext HTTP with no
+# authentication, so ingress to the controller is deny-by-default and
+# only pods explicitly labeled k8e-sandbox/client: "true" (same
+# namespace) may reach :7024. Requires a CNI that enforces
+# NetworkPolicy; without one, keep the Service on a trusted network
+# (see README.md).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: k8e-sandbox
+  namespace: sandbox-matrix
+spec:
+  podSelector:
+    matchLabels:
+      app: k8e-sandbox
+      k8e-sandbox/role: controller
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              k8e-sandbox/client: "true"
+      ports:
+        - protocol: TCP
+          port: 7024
