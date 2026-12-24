@@ -62,12 +62,20 @@ pub const ClusterRuntime = struct {
     /// wiring must construct a dedicated transport for this field.
     exec_transport: kube.Transport,
 
+    /// Workbench bearer token (K8E_SANDBOX_WORKBENCH_TOKEN, the
+    /// k8e-sandbox-workbench Secret's value) injected into every
+    /// scheduled Pod's container env, so each sandbox's sandboxd can
+    /// forward it to the embedded workbench. Empty disables the
+    /// injection (Pods boot without the credential).
+    workbench_token: []const u8,
+
     pub fn init(
         allocator: std.mem.Allocator,
         transport: kube.Transport,
         exec_transport: kube.Transport,
         cfg: kube.Config,
         image: []const u8,
+        workbench_token: []const u8,
         wait_timeout_ns: u64,
     ) ClusterRuntime {
         return .{
@@ -75,6 +83,7 @@ pub const ClusterRuntime = struct {
             .client = kube.Client.init(allocator, transport, cfg, image),
             .wait_timeout_ns = wait_timeout_ns,
             .exec_transport = exec_transport,
+            .workbench_token = workbench_token,
         };
     }
 
@@ -102,6 +111,7 @@ pub const ClusterRuntime = struct {
             const res = self.client.createPod(.{
                 .name = id,
                 .image = self.client.image,
+                .workbench_token = self.workbench_token,
             }, deadline) catch |err| {
                 if (err == error.DeadlineExceeded) return error.PodCreateFailed;
                 return err;
@@ -460,15 +470,18 @@ test "schedule creates the Pod and waits for Running, returning the IP" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "{{SECRET_p0vteyjn}}", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0; // test mode: no sleeping
 
     const ip = try rt.schedule("sb-1");
     defer testing.allocator.free(ip);
     try testing.expectEqualStrings("10.42.0.5", ip);
-    // Three calls: create + two polls.
+    // Three calls: create + two polls. The create body carries the
+    // workbench token as the container env (the cluster leg of the
+    // runtime-injection path: the Pod env reaches sandboxd's /proc scan).
     try testing.expectEqual(@as(usize, 3), fake.calls.items.len);
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"{{SECRET_p0vteyjn}}\"}]") != null);
 }
 
 test "schedule fails after the wait budget with the Pod still Pending" {
@@ -480,7 +493,7 @@ test "schedule fails after the wait budget with the Pod still Pending" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0; // test mode: exhaust the budget immediately
 
@@ -496,7 +509,7 @@ test "schedule rejects a Pod that reached a terminal phase" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 
@@ -514,7 +527,7 @@ test "schedule reclaims an already-existing Pod (409)" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 
@@ -539,7 +552,7 @@ test "schedule waits out a terminating Pod and recreates (409 with deletionTimes
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 
@@ -558,7 +571,7 @@ test "schedule refuses to reclaim a Pod that never leaves deletion" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 
@@ -574,7 +587,7 @@ test "delete tolerates 200 and 404" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     try rt.delete("sb-1");
@@ -589,7 +602,7 @@ test "delete treats 202 as an accepted deletion" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     try rt.delete("sb-202");
@@ -604,7 +617,7 @@ test "phase answers empty for a gone Pod and Running for a live one" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     const gone = try rt.phase("sb-gone");
@@ -623,7 +636,7 @@ test "exec posts to sandboxd's /exec on the pod IP and parses the result" {
     defer fake.deinit();
 
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     // The exec transport sees the full sandboxd URL as the path (the
@@ -646,7 +659,7 @@ test "exec JSON-escapes the command" {
     defer fake.deinit();
 
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     try fake.push("POST", "http://10.42.0.5:2024/exec", 200, "{\"stdout\":\"\",\"stderr\":\"\",\"exit_code\":0}");
@@ -663,7 +676,7 @@ test "exec brackets an IPv6 Pod IP in the sandboxd URL" {
     defer fake.deinit();
 
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
 
     try fake.push("POST", "http://[fd00::5]:2024/exec", 200, "{\"stdout\":\"ok\",\"stderr\":\"\",\"exit_code\":0}");
@@ -700,7 +713,7 @@ test "schedule does not adopt a terminating Pod that still reports Running" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 
@@ -722,7 +735,7 @@ test "schedule retries the create when the conflicting Pod is already gone" {
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
     defer fake_exec.deinit();
-    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", 10_000_000_000);
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
     defer rt.deinit();
     rt.poll_ns = 0;
 

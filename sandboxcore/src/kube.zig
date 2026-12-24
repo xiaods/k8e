@@ -767,6 +767,13 @@ pub const PodSpec = struct {
     runtime_class: []const u8 = "gvisor",
     /// Container command (sandboxd as PID 1 in the shipped image).
     command: []const u8 = "/usr/local/bin/sandboxd",
+    /// Workbench bearer token injected as the container's
+    /// LOOPX_WORKBENCH_TOKEN env (the k8e-sandbox-workbench Secret's
+    /// value): sandboxd reads its own environ and forwards it to the
+    /// supervised workbench, so the /w/{id}/ proxy and the receiver
+    /// share the credential. Empty (default) injects nothing — the
+    /// pre-token Pod contract.
+    workbench_token: []const u8 = "",
 };
 
 pub const PodStatus = struct {
@@ -799,7 +806,17 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     try appendEscaped(&out, allocator, spec.image);
     try out.appendSlice(allocator, "\",\"command\":[\"");
     try appendEscaped(&out, allocator, spec.command);
-    try out.appendSlice(allocator, "\"],\"ports\":[{\"name\":\"sandboxd\",\"containerPort\":2024}]}]}");
+    try out.appendSlice(allocator, "\"],\"ports\":[{\"name\":\"sandboxd\",\"containerPort\":2024}]");
+    if (spec.workbench_token.len > 0) {
+        // The Workbench bearer token rides the container env: sandboxd
+        // reads its own environ and forwards it to the supervised
+        // workbench, matching the sender/receiver credential the
+        // cluster install guide promises.
+        try out.appendSlice(allocator, ",\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"");
+        try appendEscaped(&out, allocator, spec.workbench_token);
+        try out.appendSlice(allocator, "\"}]");
+    }
+    try out.appendSlice(allocator, "}]}");
     try out.appendSlice(allocator, "}");
     return out.toOwnedSlice(allocator);
 }
@@ -1226,6 +1243,26 @@ test "podCreateJSON shapes the create body with runtimeClass and sandboxd port" 
     // The sandbox never receives the namespace default ServiceAccount
     // credential (the sandboxmatrix no-mount control).
     try testing.expect(std.mem.indexOf(u8, body, "\"automountServiceAccountToken\":false") != null);
+}
+
+test "podCreateJSON injects the workbench token as the container env" {
+    const body = try podCreateJSON(testing.allocator, .{
+        .name = "sb-000001",
+        .image = "ghcr.io/xiaods/k8e-sandbox:latest",
+        .workbench_token = "{{SECRET_p0vteyjn}}",
+    });
+    defer testing.allocator.free(body);
+    // The token rides the container env so sandboxd's /proc scan finds it
+    // and forwards it to the supervised workbench (the cluster leg of the
+    // runtime-injection path).
+    try testing.expect(std.mem.indexOf(u8, body, "\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"{{SECRET_p0vteyjn}}\"}]") != null);
+    // Without a token no env is emitted — the pre-token Pod contract.
+    const bare = try podCreateJSON(testing.allocator, .{
+        .name = "sb-000001",
+        .image = "ghcr.io/xiaods/k8e-sandbox:latest",
+    });
+    defer testing.allocator.free(bare);
+    try testing.expect(std.mem.indexOf(u8, bare, "\"env\"") == null);
 }
 
 test "Client.createPod posts to the namespace path with the JSON body" {

@@ -138,9 +138,11 @@ reach :8796, not just one. One mitigation holds in alpha:
 
 Known alpha limitations (recorded in KIP-35): the shared value reaches
 Actor-controlled code through the in-sandbox curl argv (a follow-up
-moves it into a curl config file) and the `/w/{id}/` proxy does not
-yet authorize callers per Actor. Per-sandbox tokens and proxy-side
-authorization are the cluster-GA hardening items.
+moves it into a curl config file), any rootfs the Worker API boots
+receives the token in its launch env (a caller-staged image's init
+included), and rotating the Worker's bearer does not propagate to
+already-created Actors. Per-sandbox tokens, Worker API authorization
+and a rotation story are the cluster-GA hardening items.
 
 ## Alpha limitations
 
@@ -164,6 +166,10 @@ authorization are the cluster-GA hardening items.
 - One image-level shared workbench token (the `k8e-sandbox-workbench`
   Secret / sandbox-image `LOOPX_WORKBENCH_TOKEN`): every sandbox built
   from the image shares it, so the image registry must be private and
-  :8796 must stay pod-internal. Per-pod tokens are the GA item.
+  :8796 must stay pod-internal. The token also reaches the launch env
+  of any rootfs the Worker API boots (a caller-staged image's init
+  included) and does not rotate across already-created Actors.
+  Per-pod tokens, Worker API authorization and a rotation story are
+  the GA items.
 - exec rides the Pod network; a NetworkPolicy that blocks the
   controller's egress to sandbox Pods breaks exec.

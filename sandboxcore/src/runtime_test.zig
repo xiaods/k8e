@@ -62,10 +62,16 @@ test "createBundle embeds the workbench token in the process env" {
 
     const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
     const saved = std.c.getenv(env_name);
+    // NUL-terminated copy of the predecessor value: the restore below must
+    // pass setenv a stable C string, not the bytes of a frame-local optional.
+    var saved_copy: ?[:0]u8 = null;
+    if (saved) |sv| saved_copy = try allocator.dupeSentinel(u8, std.mem.sliceTo(sv, 0), 0);
+    // Declared before the restore defer so the copy frees after its last use.
+    defer if (saved_copy) |sc| allocator.free(sc);
     _ = setenv(env_name, "{{SECRET_p0vteyjn}}", 1);
     defer {
-        if (saved) |_| {
-            _ = setenv(env_name, @ptrCast(&saved), 1);
+        if (saved_copy) |sc| {
+            _ = setenv(env_name, sc.ptr, 1);
         } else {
             _ = unsetenv(env_name);
         }
@@ -86,6 +92,15 @@ test "createBundle embeds the workbench token in the process env" {
     // credential at all.
     try std.testing.expect(std.mem.indexOf(u8, config, "\"env\":[\"LOOPX_WORKBENCH_TOKEN={{SECRET_p0vteyjn}}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, config, "\"HOME=/home/node\"") != null);
+    // The config carries the credential: owner-only mode, never world-readable.
+    var p_buf: [512]u8 = undefined;
+    const p_c = runtime.cstr(&p_buf, config_path) orelse return error.BundleWriteFailed;
+    const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    try std.testing.expect(ffd >= 0);
+    defer _ = std.c.close(@intCast(ffd));
+    var st: std.c.Stat = undefined;
+    try std.testing.expect(std.c.fstat(@intCast(ffd), &st) == 0);
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
 }
 
 test "checkpoint passes the image path" {

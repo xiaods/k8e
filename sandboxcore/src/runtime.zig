@@ -264,7 +264,11 @@ pub const Runtime = struct {
         defer self.allocator.free(config_path);
         var c_buf: [512]u8 = undefined;
         const config_c = cstr(&c_buf, config_path) orelse return error.BundleWriteFailed;
-        const fd = std.c.open(config_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+        // 0o600, not 0o644: the config carries the workbench token when one
+        // is configured — owner read is enough (runsc and the tests read it
+        // back as the same user), so the credential must not be world-readable
+        // on the host.
+        const fd = std.c.open(config_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.BundleWriteFailed;
         defer _ = std.c.close(@intCast(fd));
         var written: usize = 0;
