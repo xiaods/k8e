@@ -95,6 +95,12 @@ pub const Runtime = struct {
     /// Resolved runsc binary path (or "runsc" for PATH lookup).
     runsc: []const u8,
     timeout_ns: u64,
+    /// The sandbox image's workbench token (LOOPX_WORKBENCH_TOKEN): the
+    /// /w/{id}/ proxy presents it as the Bearer credential so the
+    /// embedded workbench accepts proxied requests. Read from the core
+    /// service's environment at init; null disables the header (a
+    /// workbench that trusts loopback still answers).
+    workbench_token: ?[]const u8 = null,
     /// Every invocation is appended here for diagnostics and tests.
     calls: std.ArrayList(Call),
     /// Guards `calls` appends: the server shares one Runtime across
@@ -110,12 +116,18 @@ pub const Runtime = struct {
     ) !Runtime {
         const runsc = try resolveRunsc(allocator, runsc_override);
         errdefer allocator.free(runsc);
+        var workbench_token: ?[]const u8 = null;
+        if (std.c.getenv("K8E_SANDBOX_WORKBENCH_TOKEN")) |tok| {
+            const t = std.mem.sliceTo(tok, 0);
+            if (t.len >= 16) workbench_token = try allocator.dupe(u8, t);
+        }
         return .{
             .allocator = allocator,
             .io = io,
             .sandbox_root = try allocator.dupe(u8, sandbox_root),
             .runsc = runsc,
             .timeout_ns = timeout_ns,
+            .workbench_token = workbench_token,
             .calls = try std.ArrayList(Call).initCapacity(allocator, 0),
         };
     }
@@ -130,6 +142,7 @@ pub const Runtime = struct {
         self.calls.deinit(self.allocator);
         self.allocator.free(self.sandbox_root);
         self.allocator.free(self.runsc);
+        if (self.workbench_token) |tok| self.allocator.free(tok);
     }
 
     fn resolveRunsc(allocator: std.mem.Allocator, override: ?[]const u8) ![]const u8 {
@@ -351,7 +364,7 @@ pub const Runtime = struct {
         // to stdout (see --write-out below). A GET has no body (-X with
         // a body on GET is what the workbench rejects).
         // 11 fixed entries + the optional --data-raw pair = 13 max.
-        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 13) catch return error.OutOfMemory;
+        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 15) catch return error.OutOfMemory;
         defer argv.deinit(self.allocator);
         argv.appendAssumeCapacity("exec");
         argv.appendAssumeCapacity(id);
@@ -368,6 +381,20 @@ pub const Runtime = struct {
         argv.appendAssumeCapacity(write_out);
         argv.appendAssumeCapacity("-X");
         argv.appendAssumeCapacity(method);
+        // The embedded workbench's Bearer credential (the image ENV
+        // sets the same value; the token only ever opens the sandbox's
+        // OWN workbench, so a leak is scoped to it). Allocated at
+        // function scope: a block-scoped defer would free the header
+        // before the child exec reads it (0xAA in the argv log).
+        const wb_header: ?[]u8 = if (self.workbench_token) |tok|
+            try std.fmt.allocPrint(self.allocator, "Authorization: Bearer {s}", .{tok})
+        else
+            null;
+        defer if (wb_header) |h| self.allocator.free(h);
+        if (wb_header) |h| {
+            argv.appendAssumeCapacity("-H");
+            argv.appendAssumeCapacity(h);
+        }
         if (body.len > 0) {
             // --data-raw, not --data-binary: the latter interprets a
             // leading '@' as a file reference inside the sandbox, which

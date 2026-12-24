@@ -44,11 +44,64 @@ fn piExitWatcher(pid: i32) void {
     if (fd >= 0) _ = std.os.linux.close(fd);
 }
 
-const child_envp = [_:null]?[*:0]const u8{
-    "PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    "HOME=/home/node",
-    "VIRTUAL_ENV=/workspace/.venv",
-};
+/// The child environment: the image's fixed PATH/HOME plus the
+/// workbench token the Pod was started with. The image ENV sets
+/// LOOPX_WORKBENCH_TOKEN, so the supervised workbench and the core
+/// service's /w/{id}/ proxy share one credential — the token only ever
+/// opens the sandbox's OWN workbench, so a leak is scoped to the
+/// sandbox itself.
+var child_envp_buf: [4:null]?[*:0]const u8 = .{ null, null, null, null };
+var child_envp_ready = false;
+var token_entry: [513]u8 = undefined;
+
+/// Reads LOOPX_WORKBENCH_TOKEN from /proc/self/environ (sandboxd links
+/// no libc; the raw-syscall open/read is the same shape as main.zig's
+/// socket loop). Returns the value slice into `buf`, or null.
+fn workbenchTokenFromProc(buf: []u8) ?[]const u8 {
+    const prefix = "LOOPX_WORKBENCH_TOKEN=";
+    const fd_raw = std.os.linux.open("/proc/self/environ", std.os.linux.O{ .ACCMODE = .RDONLY }, 0);
+    if (@as(isize, @bitCast(fd_raw)) < 0) return null;
+    const fd: i32 = @intCast(fd_raw);
+    defer _ = std.os.linux.close(fd);
+    var raw: [4096]u8 = undefined;
+    var total: usize = 0;
+    while (total < raw.len) {
+        const n = std.os.linux.read(fd, raw[total..].ptr, raw.len - total);
+        if (n == 0) break;
+        if (n > raw.len - total) break;
+        total += n;
+    }
+    var it = std.mem.splitScalar(u8, raw[0..total], 0);
+    while (it.next()) |entry| {
+        if (std.mem.startsWith(u8, entry, prefix)) {
+            const value = entry[prefix.len..];
+            if (value.len == 0 or value.len > buf.len) return null;
+            @memcpy(buf[0..value.len], value);
+            return buf[0..value.len];
+        }
+    }
+    return null;
+}
+
+fn childEnvp() [*:null]?[*:0]const u8 {
+    if (!child_envp_ready) {
+        child_envp_buf[0] = "PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+        child_envp_buf[1] = "HOME=/home/node";
+        child_envp_buf[2] = "VIRTUAL_ENV=/workspace/.venv";
+        // "LOOPX_WORKBENCH_TOKEN=<value>" in a static buffer: the execve
+        // envp pointers must stay valid for the child's lifetime, and
+        // the supervision spawn happens once.
+        if (workbenchTokenFromProc(token_entry[0 .. token_entry.len - 1])) |value| {
+            const prefix = "LOOPX_WORKBENCH_TOKEN=";
+            @memcpy(token_entry[0..prefix.len], prefix);
+            @memcpy(token_entry[prefix.len .. prefix.len + value.len], value);
+            token_entry[prefix.len + value.len] = 0;
+            child_envp_buf[3] = @ptrCast(&token_entry);
+        }
+        child_envp_ready = true;
+    }
+    return @ptrCast(&child_envp_buf);
+}
 
 pub fn ensureSupervision() void {
     ensureWorkbench();
@@ -74,7 +127,7 @@ fn ensureWorkbench() void {
     const pid = std.os.linux.fork();
     if (pid == 0) {
         const argv = [6:null]?[*:0]const u8{ loopx_bin, "workbench", "start", "--port", port, null };
-        _ = std.os.linux.execve(loopx_bin, &argv, &child_envp);
+        _ = std.os.linux.execve(loopx_bin, &argv, childEnvp());
         std.os.linux.exit(1);
     }
 
@@ -117,7 +170,7 @@ fn ensurePiSession() void {
             _ = std.os.linux.dup2(@intCast(log_fd), 2);
         }
         const argv = [4:null]?[*:0]const u8{ pi_bin, "--mode", "rpc", null };
-        _ = std.os.linux.execve(pi_bin, &argv, &child_envp);
+        _ = std.os.linux.execve(pi_bin, &argv, childEnvp());
         std.os.linux.exit(1);
     }
 

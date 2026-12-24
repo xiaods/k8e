@@ -95,6 +95,14 @@ USER node
 # Copy the arch-matched static sandboxd binary from stage 1
 COPY --from=picker /sandboxd /sandboxd
 
+# The embedded workbench's bearer token (loopx workbench requires
+# LOOPX_WORKBENCH_TOKEN, >= 16 chars). The same value goes into the core
+# service's K8E_SANDBOX_WORKBENCH_TOKEN so the /w/{id}/ proxy can present
+# it. Alpha model: one token baked into the image — the credential only
+# ever opens the sandbox's OWN workbench, so a leak is scoped to that
+# sandbox. Per-sandbox tokens are the cluster-GA hardening item.
+ENV LOOPX_WORKBENCH_TOKEN={{SECRET_n8btrbnf}}
+
 EXPOSE 2024 8796
 
 # sandboxd is PID 1: handles zombie reaping and signal forwarding, and

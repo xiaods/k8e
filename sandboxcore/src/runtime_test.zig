@@ -8,6 +8,9 @@
 //! POSIX host.
 
 const std = @import("std");
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 const runtime = @import("runtime.zig");
 const fixtures = @import("test_fixtures.zig");
 
@@ -490,4 +493,57 @@ test "workbenchRequest treats a nonzero curl exit as transport failure" {
     const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
     defer wb.deinit(allocator);
     try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+}
+
+test "workbenchRequest presents the workbench token as the Bearer credential" {
+    const base = try testBase(allocator, "wbtoken");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The token env is process-global: set it before init, restore after
+    // (the same shape the env-dependent tests in other files use).
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    var saved_buf: [256]u8 = undefined;
+    if (saved) |sv| {
+        const v = std.mem.sliceTo(sv, 0);
+        if (v.len < saved_buf.len) {
+            @memcpy(saved_buf[0..v.len], v);
+            saved_buf[v.len] = 0;
+        }
+    }
+    _ = setenv(env_name, "test-workbench-token-0123456789", 1);
+    defer {
+        if (saved) |_| {
+            _ = setenv(env_name, @ptrCast(&saved_buf), 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    try std.testing.expect(rt.workbench_token != null);
+
+    try fake.setContainers("ac-000001 4321 running\n");
+    const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
+    defer wb.deinit(allocator);
+
+    // The curl argv carries the Authorization header. The recorded
+    // history redacts the whole curl argument list, so assert against
+    // the fake runsc's full argv log instead.
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| allocator.free(line);
+        allocator.free(calls);
+    }
+    var saw_header = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "Authorization: Bearer test-workbench-token-0123456789") != null) saw_header = true;
+    }
+    try std.testing.expect(saw_header);
 }
