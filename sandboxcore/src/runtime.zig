@@ -26,6 +26,11 @@
 
 const std = @import("std");
 
+/// The workbench token's minimum length: a K8E_SANDBOX_WORKBENCH_TOKEN
+/// shorter than this is treated as unset (no Bearer header on proxied
+/// /w/{id}/ requests) instead of trusted.
+const min_workbench_token_len = 16;
+
 /// Error surface for one runtime operation.
 pub const Error = error{
     /// Sandbox ids must be safe as a directory name and a runsc container
@@ -124,7 +129,7 @@ pub const Runtime = struct {
         var workbench_token: ?[]const u8 = null;
         if (std.c.getenv("K8E_SANDBOX_WORKBENCH_TOKEN")) |tok| {
             const t = std.mem.sliceTo(tok, 0);
-            if (t.len >= 16) workbench_token = try allocator.dupe(u8, t);
+            if (t.len >= min_workbench_token_len) workbench_token = try allocator.dupe(u8, t);
         }
         // The struct literal below can still fail (sandbox_root dupe,
         // calls capacity): release the token on those paths too.
@@ -371,7 +376,8 @@ pub const Runtime = struct {
         // curl writes the response body plus a "\n<code> <type>" suffix
         // to stdout (see --write-out below). A GET has no body (-X with
         // a body on GET is what the workbench rejects).
-        // 11 fixed entries + the optional --data-raw pair = 13 max.
+        // 11 fixed entries + the optional -H pair + the optional
+        // --data-raw pair = 15 max.
         var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 15) catch return error.OutOfMemory;
         defer argv.deinit(self.allocator);
         argv.appendAssumeCapacity("exec");

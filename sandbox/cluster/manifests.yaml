@@ -70,20 +70,6 @@ subjects:
     name: k8e-sandbox
     namespace: sandbox-matrix
 ---
-# The controller's workbench credential — the same value as the
-# image's LOOPX_WORKBENCH_TOKEN build-arg. Create it before applying:
-#   kubectl -n sandbox-matrix create secret generic k8e-sandbox-workbench \
-#     --from-literal=token=$(openssl rand -hex 24)
-apiVersion: v1
-kind: Secret
-metadata:
-  name: k8e-sandbox-workbench
-  namespace: sandbox-matrix
-type: Opaque
-stringData:
-  token: "REPLACE_WITH_THE_IMAGE_BUILD_ARG_VALUE"
-
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -139,14 +125,6 @@ spec:
               value: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - name: K8E_SANDBOX_KUBE_TOKEN_FILE
               value: /var/run/secrets/kubernetes.io/serviceaccount/token
-            # The /w/{id}/ proxy presents this to each sandbox's
-            # embedded workbench; it must equal the image's
-            # LOOPX_WORKBENCH_TOKEN build-arg (see README.md).
-            - name: K8E_SANDBOX_WORKBENCH_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: k8e-sandbox-workbench
-                  key: token
             # Bind the Pod IP so the kubelet probe and the Service reach
             # the listener; the standalone default stays 127.0.0.1. The
             # listener is plaintext HTTP with no auth — the NetworkPolicy

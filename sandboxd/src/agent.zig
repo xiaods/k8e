@@ -22,6 +22,12 @@ const pi_bin = "/usr/local/bin/pi"; // node:24 image npm prefix is /usr/local
 const pi_session_log = "/var/log/sandboxd/pi-session.log";
 const workbench_port: u16 = 8796;
 
+/// The env entry sandboxd forwards to supervised children so the loopx
+/// workbench sees the image's token: "LOOPX_WORKBENCH_TOKEN=<value>".
+/// Load-bearing: childEnvp's slot arithmetic on token_entry (prefix
+/// copy-in, value destination, NUL placement) is sized off this prefix.
+const workbench_env_prefix = "LOOPX_WORKBENCH_TOKEN=";
+
 /// Write end of the pi session's stdin pipe. Never written; closed only by
 /// the exit watcher below once pi has been reaped (a closed stdin is what
 /// would end a still-running session). Atomic: the watcher thread clears it.
@@ -62,7 +68,6 @@ var token_entry: [513]u8 = undefined;
 /// for the value alone, which is what bounds it — and returns that
 /// slice, or null.
 fn workbenchTokenFromProc(buf: []u8) ?[]const u8 {
-    const prefix = "LOOPX_WORKBENCH_TOKEN=";
     const fd_raw = std.os.linux.open("/proc/self/environ", std.os.linux.O{ .ACCMODE = .RDONLY }, 0);
     if (@as(isize, @bitCast(fd_raw)) < 0) return null;
     const fd: i32 = @intCast(fd_raw);
@@ -83,8 +88,8 @@ fn workbenchTokenFromProc(buf: []u8) ?[]const u8 {
     }
     var it = std.mem.splitScalar(u8, raw[0..total], 0);
     while (it.next()) |entry| {
-        if (std.mem.startsWith(u8, entry, prefix)) {
-            const value = entry[prefix.len..];
+        if (std.mem.startsWith(u8, entry, workbench_env_prefix)) {
+            const value = entry[workbench_env_prefix.len..];
             if (value.len == 0 or value.len > buf.len) return null;
             @memcpy(buf[0..value.len], value);
             return buf[0..value.len];
@@ -103,11 +108,10 @@ fn childEnvp() [*:null]?[*:0]const u8 {
         // the supervision spawn happens once. The function copies the
         // value into the slot after the prefix, bounded by the NUL byte
         // this write appends — the value can never overflow the entry.
-        const prefix = "LOOPX_WORKBENCH_TOKEN=";
-        const value_dest = token_entry[prefix.len..][0 .. token_entry.len - prefix.len - 1];
+        const value_dest = token_entry[workbench_env_prefix.len..][0 .. token_entry.len - workbench_env_prefix.len - 1];
         if (workbenchTokenFromProc(value_dest)) |value| {
-            @memcpy(token_entry[0..prefix.len], prefix);
-            token_entry[prefix.len + value.len] = 0;
+            @memcpy(token_entry[0..workbench_env_prefix.len], workbench_env_prefix);
+            token_entry[workbench_env_prefix.len + value.len] = 0;
             child_envp_buf[3] = @ptrCast(&token_entry);
         }
         child_envp_ready = true;
