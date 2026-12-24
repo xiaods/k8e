@@ -8,6 +8,7 @@
 //! POSIX host.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -93,14 +94,25 @@ test "createBundle embeds the workbench token in the process env" {
     try std.testing.expect(std.mem.indexOf(u8, config, "\"env\":[\"LOOPX_WORKBENCH_TOKEN={{SECRET_p0vteyjn}}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, config, "\"HOME=/home/node\"") != null);
     // The config carries the credential: owner-only mode, never world-readable.
+    // std.c.Stat/fstat are void on Linux (see images.zig isRegularFile): Linux
+    // goes through the statx syscall, other targets through libc fstat.
     var p_buf: [512]u8 = undefined;
     const p_c = runtime.cstr(&p_buf, config_path) orelse return error.BundleWriteFailed;
-    const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-    try std.testing.expect(ffd >= 0);
-    defer _ = std.c.close(@intCast(ffd));
-    var st: std.c.Stat = undefined;
-    try std.testing.expect(std.c.fstat(@intCast(ffd), &st) == 0);
-    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, st.mode) & 0o777);
+    const mode: u32 = blk: {
+        if (builtin.os.tag == .linux) {
+            var stx: std.os.linux.Statx = undefined;
+            const rc = std.os.linux.statx(std.c.AT.FDCWD, p_c, 0, .{ .MODE = true }, &stx);
+            try std.testing.expect(rc == 0);
+            break :blk @intCast(stx.mode);
+        }
+        const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+        try std.testing.expect(ffd >= 0);
+        defer _ = std.c.close(@intCast(ffd));
+        var st: std.c.Stat = undefined;
+        try std.testing.expect(std.c.fstat(@intCast(ffd), &st) == 0);
+        break :blk @intCast(st.mode);
+    };
+    try std.testing.expectEqual(@as(u32, 0o600), mode & 0o777);
 }
 
 test "checkpoint passes the image path" {
