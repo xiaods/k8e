@@ -31,10 +31,171 @@
 
 const std = @import("std");
 const kube = @import("kube.zig");
+const runtime = @import("runtime.zig");
 
 /// How many 409-driven create retries schedule() makes while a
 /// terminating Pod's name frees up.
 const max_reclaim_attempts: usize = 3;
+
+// ── the Backend seam (KIP-35 D4) ─────────────────────────────────────────
+
+/// The cluster view of the Worker seam: Pod lifecycle over the k8s API.
+/// createBundle schedules the Pod and waits for Running (the standalone
+/// pair createBundle+start collapses into one create-and-wait); start is
+/// a no-op after that. checkpoint/restore are gVisor host features the
+/// cluster path does not expose — Unsupported until the GA item lands
+/// (cluster Actors get delete + recreate). The workbench proxy rides
+/// the pod network (core → Pod IP:8796) instead of a runsc exec.
+pub fn backend(self: *ClusterRuntime) runtime.Backend {
+    return .{ .ctx = self, .vtable = &.{
+        .createBundle = createBundleThunk,
+        .start = startThunk,
+        .stop = stopThunk,
+        .removeSandboxFiles = removeFilesThunk,
+        .listSandboxes = listSandboxesThunk,
+        .checkpoint = unsupportedThunk,
+        .restore = unsupportedThunk,
+        .workbenchRequest = workbenchThunk,
+    } };
+}
+
+fn createBundleThunk(ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerror!void {
+    const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
+    const ip = try self.scheduleWithImage(id, rootfs);
+    self.allocator.free(ip);
+}
+
+fn startThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
+    _ = ctx;
+    _ = id;
+    // createBundle already waited for Running.
+}
+
+fn stopThunk(ctx: *anyopaque, id: []const u8) anyerror!runtime.StopOutcome {
+    const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
+    try self.delete(id);
+    return .gone;
+}
+
+fn removeFilesThunk(ctx: *anyopaque, id: []const u8) void {
+    _ = ctx;
+    _ = id;
+    // No bundle files exist for a Pod — the API server owns the state.
+}
+
+fn listSandboxesThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]runtime.Container {
+    const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
+    const res = try self.client.listPods(null);
+    defer self.allocator.free(res.body);
+    if (res.status != 200) return error.RunscFailed;
+    const Parsed = struct {
+        items: ?[]const struct {
+            metadata: ?struct { name: ?[]const u8 = null } = null,
+            status: ?struct { phase: ?[]const u8 = null } = null,
+        } = null,
+    };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, res.body, .{ .ignore_unknown_fields = true }) catch
+        return error.RunscFailed;
+    defer parsed.deinit();
+    var rows = try std.ArrayList(runtime.Container).initCapacity(allocator, 0);
+    if (parsed.value.items) |items| {
+        for (items) |item| {
+            const name = if (item.metadata) |m| (m.name orelse "") else "";
+            const phase = if (item.status) |st| (st.phase orelse "") else "";
+            if (name.len == 0) continue;
+            try rows.append(allocator, .{
+                .id = try allocator.dupe(u8, name),
+                .state = try allocator.dupe(u8, phase),
+            });
+        }
+    }
+    return try rows.toOwnedSlice(allocator);
+}
+
+fn unsupportedThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
+    _ = ctx;
+    _ = id;
+    return error.UnsupportedByCluster;
+}
+
+fn workbenchThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!runtime.WorkbenchResponse {
+    _ = allocator;
+    const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
+    // The workbench rides the pod network: resolve the Pod IP, then a
+    // plain HTTP request to <ip>:8796 with the shared bearer.
+    const ip = try podIP(self, id);
+    defer self.allocator.free(ip);
+    return workbenchOverPodNetwork(self.allocator, self.workbench_token, ip, method, path, body);
+}
+
+/// The Pod's IP for an existing Pod (the workbench proxy's address).
+pub fn podIP(self: *ClusterRuntime, id: []const u8) ![]u8 {
+    const res = try self.client.getPod(id, null);
+    defer self.allocator.free(res.body);
+    if (res.status != 200) return error.PodNotFound;
+    const st = try kube.parsePodStatus(self.allocator, res.body);
+    defer self.allocator.free(st.phase);
+    if (st.pod_ip.len == 0) return error.PodNotRunning;
+    return try self.allocator.dupe(u8, st.pod_ip);
+}
+
+/// One HTTP request to the workbench on a Pod's IP (the cluster
+/// workbench proxy's transport — the core service reaches the Pod
+/// network directly; no runsc exec involved).
+fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_ip: []const u8, method: []const u8, path: []const u8, body: []const u8) !runtime.WorkbenchResponse {
+    var threaded = std.Io.Threaded.init(allocator, .{});
+    defer threaded.deinit();
+    var client = std.http.Client{ .allocator = allocator, .io = threaded.io() };
+    defer client.deinit();
+    const url = try std.fmt.allocPrint(allocator, "http://{s}:8796{s}", .{ pod_ip, path });
+    defer allocator.free(url);
+    const uri = try std.Uri.parse(url);
+    const m: std.http.Method = if (std.mem.eql(u8, method, "GET"))
+        .GET
+    else if (std.mem.eql(u8, method, "POST"))
+        .POST
+    else if (std.mem.eql(u8, method, "DELETE"))
+        .DELETE
+    else
+        return error.UnsupportedMethod;
+    var extra: [1]std.http.Header = undefined;
+    var extra_len: usize = 0;
+    if (token.len > 0) {
+        const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token});
+        defer allocator.free(auth);
+        extra[0] = .{ .name = "authorization", .value = auth };
+        extra_len = 1;
+    }
+    var req = try client.request(m, uri, .{
+        .extra_headers = extra[0..extra_len],
+        .headers = .{ .content_type = .{ .override = "application/json" } },
+    });
+    defer req.deinit();
+    if (body.len > 0) {
+        req.transfer_encoding = .{ .content_length = body.len };
+        var send_body = try req.sendBodyUnflushed(&.{});
+        try send_body.writer.writeAll(body);
+        try send_body.end();
+        try req.connection.?.flush();
+    } else {
+        try req.sendBodiless();
+    }
+    var redirect_buf: [2048]u8 = undefined;
+    var resp = try req.receiveHead(&redirect_buf);
+    var transfer_buf: [16384]u8 = undefined;
+    const reader = resp.reader(&transfer_buf);
+    var out = try std.ArrayList(u8).initCapacity(allocator, 0);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        try out.appendSlice(allocator, chunk[0..n]);
+    }
+    // The numeric status alone is a valid HTTP status line; the phrase
+    // mapping (0.16's std has no Status.phrase) is the caller's concern.
+    const status = try std.fmt.allocPrint(allocator, "{d}", .{@intFromEnum(resp.head.status)});
+    return .{ .status = status, .body = try out.toOwnedSlice(allocator), .status_alloc = status };
+}
 
 /// Monotonic nanoseconds (kube.monotonicNowNs — the same clock the
 /// transport checks deadlines against): the wait budget must measure
@@ -102,6 +263,12 @@ pub const ClusterRuntime = struct {
     /// address that is about to be recycled. schedule waits for the
     /// name to free (bounded by the wait budget) and retries the create.
     pub fn schedule(self: *ClusterRuntime, id: []const u8) ![]u8 {
+        return self.scheduleWithImage(id, self.client.image);
+    }
+
+    /// schedule with an explicit image (the Backend's createBundle
+    /// passes the staged image name as the rootfs argument).
+    pub fn scheduleWithImage(self: *ClusterRuntime, id: []const u8, image: []const u8) ![]u8 {
         // One deadline for the whole call: create, any 409 reclaim
         // cycles, removal waits and the Running poll all spend the
         // same budget instead of each starting a fresh one.
@@ -110,7 +277,7 @@ pub const ClusterRuntime = struct {
         while (true) {
             const res = self.client.createPod(.{
                 .name = id,
-                .image = self.client.image,
+                .image = image,
                 .workbench_token = self.workbench_token,
             }, deadline) catch |err| {
                 if (err == error.DeadlineExceeded) return error.PodCreateFailed;
@@ -756,4 +923,62 @@ test "parseExecResult accepts sandboxd output sanitized by the producer" {
     defer testing.allocator.free(result.stdout);
     defer testing.allocator.free(result.stderr);
     try testing.expectEqualStrings("\u{fffd}", result.stdout);
+}
+
+// ── backend tests ─────────────────────────────────────────────────────────
+
+test "backend createBundle schedules the Pod; start is a no-op; stop deletes" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+    try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, "{}");
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "wb-token-0123456789", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    const b = backend(&rt);
+    // createBundle → the create-and-wait schedule (the standalone pair
+    // collapses into one operation on the cluster path).
+    try b.createBundle("sb-1", "img-override");
+    // start: nothing to do — the Pod is already Running.
+    try b.start("sb-1");
+    // stop → deletePod, confirmed gone.
+    const outcome = try b.stop("sb-1");
+    try std.testing.expectEqual(runtime.StopOutcome.gone, outcome);
+}
+
+test "backend listSandboxes maps Pod items to containers; sleep/wake refuse" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"sb-1"},"status":{"phase":"Running"}},
+        \\  {"metadata":{"name":"sb-2"},"status":{"phase":"Pending"}}
+        \\]}
+    );
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    const b = backend(&rt);
+    const rows = try b.listSandboxes(testing.allocator);
+    defer runtime.Runtime.freeContainersAlloc(testing.allocator, rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("sb-1", rows[0].id);
+    try std.testing.expectEqualStrings("Running", rows[0].state);
+    try std.testing.expectEqualStrings("Pending", rows[1].state);
+
+    // checkpoint/restore are gVisor host features the cluster path
+    // does not expose: a loud Unsupported, never a silent success.
+    try std.testing.expectError(error.UnsupportedByCluster, b.checkpoint("sb-1"));
+    try std.testing.expectError(error.UnsupportedByCluster, b.restore("sb-1"));
 }

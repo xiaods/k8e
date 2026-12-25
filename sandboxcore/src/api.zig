@@ -97,11 +97,11 @@ const oom_body = "{\"error\":\"out of memory\"}";
 fn claimWarmActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     body: []const u8,
     now_secs: i64,
 ) Response {
-    _ = rt;
+    _ = backend;
     const Parsed = struct { tenantId: []const u8 = "", name: []const u8 = "" };
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
         return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
@@ -135,10 +135,10 @@ fn claimWarmActor(
 fn warmPoolReconcile(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     now_secs: i64,
 ) Response {
-    const r = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+    const r = backend orelse return errorResponse(allocator, "503 Service Unavailable", "runtime not attached");
     const cfg = warm_pool.Config{};
     // Error responses after the pass may have partially mutated the
     // store (started some Actors, reclaimed others, rolled some
@@ -227,10 +227,10 @@ fn stageImage(
 fn reconcileReport(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     apply: bool,
 ) Response {
-    const r = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+    const r = backend orelse return errorResponse(allocator, "503 Service Unavailable", "runtime not attached");
     var report = reconcile.collect(allocator, store, r) catch |err| switch (err) {
         error.OutOfMemory => return oom(),
         error.RunscFailed => return errorResponse(allocator, "502 Bad Gateway", "runsc list failed; reconciliation refused"),
@@ -248,7 +248,7 @@ fn reconcileReport(
 
 /// A runtime operation failed before the store changed: report it without
 /// mutating anything.
-fn actorRuntimeError(allocator: std.mem.Allocator, err: runtime.Error, op: []const u8) Response {
+fn actorRuntimeError(allocator: std.mem.Allocator, err: anyerror, op: []const u8) Response {
     const msg = std.fmt.allocPrint(allocator, "{{\"error\":\"{s} failed\",\"reason\":\"{s}\"}}", .{ op, @errorName(err) }) catch return oom();
     return json("502 Bad Gateway", msg);
 }
@@ -271,9 +271,9 @@ const ContainerEffect = enum { nothing_created, maybe_created };
 fn actorRuntimeFailed(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     id: []const u8,
-    err: runtime.Error,
+    err: anyerror,
     op: []const u8,
     effect: ContainerEffect,
 ) Response {
@@ -284,7 +284,7 @@ fn actorRuntimeFailed(
         // a bundle that never ran. The partially-written bundle files
         // (if any) and the record are dropped directly.
         .nothing_created => {
-            if (rt) |r| r.removeSandboxFiles(id);
+            if (backend) |b| b.removeSandboxFiles(id);
             _ = store.deleteActor(id) catch {};
             resp.mutated = true;
             return resp;
@@ -293,8 +293,8 @@ fn actorRuntimeFailed(
         // shows nothing) licenses removing the record; the container
         // that survives keeps the Actor tracking it.
         .maybe_created => {
-            if (rt) |r| {
-                const outcome = r.stop(id) catch {
+            if (backend) |b| {
+                const outcome = b.stop(id) catch {
                     // stop could not verify the container: keep the Actor so the
                     // (unknown-state) sandbox stays tracked.
                     resp.mutated = true;
@@ -306,7 +306,7 @@ fn actorRuntimeFailed(
                         resp.mutated = true;
                         return resp;
                     },
-                    .gone => r.removeSandboxFiles(id),
+                    .gone => b.removeSandboxFiles(id),
                 }
             }
             _ = store.deleteActor(id) catch {};
@@ -341,14 +341,14 @@ const CreateRequest = struct {
 pub fn route(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     st: ?*images.Stager,
     method: []const u8,
     path: []const u8,
     body: []const u8,
     now_secs: i64,
 ) Response {
-    return routeWithOrigin(allocator, store, rt, st, method, path, body, false, now_secs);
+    return routeWithOrigin(allocator, store, backend, st, method, path, body, false, now_secs);
 }
 
 /// route() with whether the request carried an Origin header at all
@@ -359,7 +359,7 @@ pub fn route(
 pub fn routeWithOrigin(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     st: ?*images.Stager,
     method: []const u8,
     path: []const u8,
@@ -367,7 +367,7 @@ pub fn routeWithOrigin(
     origin_present: bool,
     now_secs: i64,
 ) Response {
-    return routeWithQuery(allocator, store, rt, st, method, path, body, origin_present, "", now_secs);
+    return routeWithQuery(allocator, store, backend, st, method, path, body, origin_present, "", now_secs);
 }
 
 /// routeWithOrigin plus the parsed query string ("" when the request
@@ -376,7 +376,7 @@ pub fn routeWithOrigin(
 pub fn routeWithQuery(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     st: ?*images.Stager,
     method: []const u8,
     path: []const u8,
@@ -486,7 +486,7 @@ pub fn routeWithQuery(
     }
 
     if (std.mem.eql(u8, path, "/v1/actors")) {
-        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, rt, body, now_secs);
+        if (std.mem.eql(u8, method, "POST")) return createActor(allocator, store, backend, body, now_secs);
         if (std.mem.eql(u8, method, "GET")) {
             const list = store.listActorsJSON(allocator) catch return oom();
             return json("200 OK", list);
@@ -498,10 +498,10 @@ pub fn routeWithQuery(
         const sub = path["/v1/actors/".len..];
         if (sub.len == 0) return notFound(allocator);
         if (std.mem.endsWith(u8, sub, "/sleep") and std.mem.eql(u8, method, "POST")) {
-            return sleepActor(allocator, store, rt, sub[0 .. sub.len - "/sleep".len], now_secs);
+            return sleepActor(allocator, store, backend, sub[0 .. sub.len - "/sleep".len], now_secs);
         }
         if (std.mem.endsWith(u8, sub, "/wake") and std.mem.eql(u8, method, "POST")) {
-            return wakeActor(allocator, store, rt, sub[0 .. sub.len - "/wake".len], now_secs);
+            return wakeActor(allocator, store, backend, sub[0 .. sub.len - "/wake".len], now_secs);
         }
         if (std.mem.indexOfScalar(u8, sub, '/') != null) return notFound(allocator);
         if (std.mem.eql(u8, method, "GET")) {
@@ -527,8 +527,8 @@ pub fn routeWithQuery(
             // confirms no container remains) licenses the record removal;
             // .present keeps the Actor so a live sandbox never goes
             // untracked; an error stops the deletion outright.
-            if (rt) |r| {
-                const outcome = r.stop(sub) catch |err| {
+            if (backend) |b| {
+                const outcome = b.stop(sub) catch |err| {
                     allocator.free(msg);
                     return actorRuntimeError(allocator, err, "stop");
                 };
@@ -553,11 +553,11 @@ pub fn routeWithQuery(
     }
 
     if (std.mem.eql(u8, path, "/v1/warm-pool/claim")) {
-        if (std.mem.eql(u8, method, "POST")) return claimWarmActor(allocator, store, rt, body, now_secs);
+        if (std.mem.eql(u8, method, "POST")) return claimWarmActor(allocator, store, backend, body, now_secs);
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
     if (std.mem.eql(u8, path, "/v1/warm-pool/reconcile")) {
-        if (std.mem.eql(u8, method, "POST")) return warmPoolReconcile(allocator, store, rt, now_secs);
+        if (std.mem.eql(u8, method, "POST")) return warmPoolReconcile(allocator, store, backend, now_secs);
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
@@ -581,8 +581,8 @@ pub fn routeWithQuery(
     }
 
     if (std.mem.eql(u8, path, "/v1/reconcile")) {
-        if (std.mem.eql(u8, method, "GET")) return reconcileReport(allocator, store, rt, false);
-        if (std.mem.eql(u8, method, "POST")) return reconcileReport(allocator, store, rt, true);
+        if (std.mem.eql(u8, method, "GET")) return reconcileReport(allocator, store, backend, false);
+        if (std.mem.eql(u8, method, "POST")) return reconcileReport(allocator, store, backend, true);
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
@@ -596,7 +596,7 @@ pub fn routeWithQuery(
         const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return notFound(allocator);
         const id = rest[0..slash];
         const wb_path = rest[slash..];
-        const rt_v = rt orelse return errorResponse(allocator, "503 Service Unavailable", "standalone runtime not attached");
+        const rt_v = backend orelse return errorResponse(allocator, "503 Service Unavailable", "runtime not attached");
         // An Actor state check before the exec: a missing Actor answers
         // 404 without invoking runsc.
         if (store.actorState(id) == .missing) return notFound(allocator);
@@ -624,7 +624,7 @@ pub fn routeWithQuery(
             target_buf = std.fmt.allocPrint(allocator, "{s}?{s}", .{ wb_path, query }) catch return oom();
             break :blk target_buf.?;
         };
-        const wb = rt_v.workbenchRequest(id, method, wb_target, body) catch |err| switch (err) {
+        const wb = rt_v.workbenchRequest(allocator, id, method, wb_target, body) catch |err| switch (err) {
             error.OutOfMemory => return oom(),
             else => return errorResponse(allocator, "502 Bad Gateway", "workbench request failed"),
         };
@@ -742,7 +742,7 @@ const ActorRequest = struct {
 fn createActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     body: []const u8,
     now_secs: i64,
 ) Response {
@@ -795,12 +795,12 @@ fn createActor(
     // With a runtime attached (standalone mode), start the gVisor
     // sandbox for the new Actor. A failed start rolls the scheduling
     // back: the Actor never exists with a sandbox that is not running.
-    if (rt) |r| {
+    if (backend) |b| {
         const rootfs = if (req.image.len > 0) req.image else config.default_rootfs;
-        r.createBundle(scheduled.id, rootfs) catch |err|
-            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "create bundle", .nothing_created);
-        r.start(scheduled.id) catch |err|
-            return actorRuntimeFailed(allocator, store, rt, scheduled.id, err, "start", .maybe_created);
+        b.createBundle(scheduled.id, rootfs) catch |err|
+            return actorRuntimeFailed(allocator, store, backend, scheduled.id, err, "create bundle", .nothing_created);
+        b.start(scheduled.id) catch |err|
+            return actorRuntimeFailed(allocator, store, backend, scheduled.id, err, "start", .maybe_created);
     }
     const record = (store.getActorJSON(allocator, scheduled.id) catch null) orelse {
         var resp = oom();
@@ -809,8 +809,8 @@ fn createActor(
         // stop licenses removing the record — otherwise the Actor is kept
         // (persisted, rollback = .none) so the live sandbox stays tracked
         // instead of going untracked to satisfy a 500.
-        if (rt) |r| {
-            const outcome = r.stop(scheduled.id) catch {
+        if (backend) |b| {
+            const outcome = b.stop(scheduled.id) catch {
                 resp.mutated = true;
                 return resp;
             };
@@ -819,7 +819,7 @@ fn createActor(
                     resp.mutated = true;
                     return resp;
                 },
-                .gone => r.removeSandboxFiles(scheduled.id),
+                .gone => b.removeSandboxFiles(scheduled.id),
             }
         }
         _ = store.deleteActor(scheduled.id) catch {
@@ -835,7 +835,7 @@ fn createActor(
 fn sleepActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     id: []const u8,
     now_secs: i64,
 ) Response {
@@ -856,7 +856,7 @@ fn sleepActor(
     // Checkpoint stops the sandbox; only then does the Actor claim its
     // sleeping state. A failed checkpoint releases the reservation and
     // leaves the Actor running — the correct user-visible outcome.
-    if (rt) |r| r.checkpoint(id) catch |err| return actorRuntimeError(allocator, err, "checkpoint");
+    if (backend) |b| b.checkpoint(id) catch |err| return actorRuntimeError(allocator, err, "checkpoint");
     // Commit is allocation-free: a stopped sandbox can never be left
     // marked running by a late allocation failure.
     if (!store.commitSleep(id, &res, now_secs)) return notFound(allocator);
@@ -877,7 +877,7 @@ fn sleepActor(
 fn wakeActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: ?*runtime.Runtime,
+    backend: ?runtime.Backend,
     id: []const u8,
     now_secs: i64,
 ) Response {
@@ -905,8 +905,8 @@ fn wakeActor(
     // rollback is a store mutation: the response carries mutated so the
     // rolled-back sleeping state persists — otherwise a crash before the
     // next mutation would leave the transient waking status on disk.
-    if (rt) |r| {
-        r.restore(id) catch |err| {
+    if (backend) |b| {
+        b.restore(id) catch |err| {
             store.rollbackWake(id, &res);
             var resp = actorRuntimeError(allocator, err, "restore");
             resp.mutated = true;

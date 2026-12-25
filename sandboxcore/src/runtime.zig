@@ -92,6 +92,76 @@ const Lock = struct {
     }
 };
 
+pub const StopOutcome = enum { gone, present };
+
+pub const WorkbenchResponse = struct {
+    status: []const u8,
+    body: []u8,
+    /// Upstream Content-Type copied out of the capture; "" when the
+    /// workbench sent none (or on a transport failure).
+    content_type: []const u8 = "",
+    /// Allocations backing `status`/`content_type` when they are not
+    /// static strings; freed by deinit (or transferred to the HTTP
+    /// Response, whose owner frees them).
+    status_alloc: ?[]u8 = null,
+    content_type_alloc: ?[]u8 = null,
+
+    pub fn deinit(self: WorkbenchResponse, allocator: std.mem.Allocator) void {
+        allocator.free(self.body);
+        if (self.status_alloc) |s| allocator.free(s);
+        if (self.content_type_alloc) |c| allocator.free(c);
+    }
+};
+
+pub const Container = struct { id: []const u8, state: []const u8 };
+
+/// The Worker seam both runtimes implement (KIP-35 D4): the Actor
+/// lifecycle operations the core service performs, as a vtable so the
+/// routes, warm pool, and reconciliation drive either the standalone
+/// runsc driver (Runtime) or the cluster driver (ClusterRuntime)
+/// without knowing which one is attached. Types from Runtime
+/// (StopOutcome, Container, WorkbenchResponse) are the shared contract.
+pub const Backend = struct {
+    ctx: *anyopaque,
+    vtable: *const VTable,
+
+    pub const VTable = struct {
+        createBundle: *const fn (ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerror!void,
+        start: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
+        stop: *const fn (ctx: *anyopaque, id: []const u8) anyerror!StopOutcome,
+        removeSandboxFiles: *const fn (ctx: *anyopaque, id: []const u8) void,
+        listSandboxes: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]Container,
+        checkpoint: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
+        restore: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
+        workbenchRequest: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse,
+    };
+
+    pub fn createBundle(self: Backend, id: []const u8, rootfs: []const u8) !void {
+        return self.vtable.createBundle(self.ctx, id, rootfs);
+    }
+    pub fn start(self: Backend, id: []const u8) !void {
+        return self.vtable.start(self.ctx, id);
+    }
+    pub fn stop(self: Backend, id: []const u8) !StopOutcome {
+        return self.vtable.stop(self.ctx, id);
+    }
+    pub fn removeSandboxFiles(self: Backend, id: []const u8) void {
+        return self.vtable.removeSandboxFiles(self.ctx, id);
+    }
+    pub fn listSandboxes(self: Backend, allocator: std.mem.Allocator) ![]Container {
+        return self.vtable.listSandboxes(self.ctx, allocator);
+    }
+    pub fn checkpoint(self: Backend, id: []const u8) !void {
+        return self.vtable.checkpoint(self.ctx, id);
+    }
+    pub fn restore(self: Backend, id: []const u8) !void {
+        return self.vtable.restore(self.ctx, id);
+    }
+    pub fn workbenchRequest(self: Backend, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) !WorkbenchResponse {
+        return self.vtable.workbenchRequest(self.ctx, allocator, id, method, path, body);
+    }
+};
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -156,6 +226,57 @@ pub const Runtime = struct {
         self.allocator.free(self.sandbox_root);
         self.allocator.free(self.runsc);
         if (self.workbench_token) |tok| self.allocator.free(tok);
+    }
+
+    /// The Backend view of this runtime: what the routes, warm pool,
+    /// and reconciliation drive (KIP-35 D4's one-seam-two-backends).
+    /// The vtable thunks cast ctx back to *Runtime; the caller keeps
+    /// the Runtime alive for the Backend's lifetime.
+    pub fn backend(self: *Runtime) Backend {
+        return .{ .ctx = self, .vtable = &.{
+            .createBundle = createBundleThunk,
+            .start = startThunk,
+            .stop = stopThunk,
+            .removeSandboxFiles = removeSandboxFilesThunk,
+            .listSandboxes = listSandboxesThunk,
+            .checkpoint = checkpointThunk,
+            .restore = restoreThunk,
+            .workbenchRequest = workbenchRequestThunk,
+        } };
+    }
+
+    fn createBundleThunk(ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.createBundle(id, rootfs);
+    }
+    fn startThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.start(id);
+    }
+    fn stopThunk(ctx: *anyopaque, id: []const u8) anyerror!StopOutcome {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.stop(id);
+    }
+    fn removeSandboxFilesThunk(ctx: *anyopaque, id: []const u8) void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.removeSandboxFiles(id);
+    }
+    fn listSandboxesThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]Container {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.listSandboxesAlloc(allocator);
+    }
+    fn checkpointThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.checkpoint(id);
+    }
+    fn restoreThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.restore(id);
+    }
+    fn workbenchRequestThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse {
+        _ = allocator;
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.workbenchRequest(id, method, path, body);
     }
 
     fn resolveRunsc(allocator: std.mem.Allocator, override: ?[]const u8) ![]const u8 {
@@ -334,8 +455,6 @@ pub const Runtime = struct {
     /// still shows (or could not be verified). Only .gone licenses the
     /// caller to drop the Actor record: with .present the live sandbox
     /// must stay tracked.
-    pub const StopOutcome = enum { gone, present };
-
     /// runsc kill <id> then runsc delete (Actor deletion); tolerant of an
     /// already-absent container. The kill and delete invocations are best
     /// effort — the deciding evidence is `runsc list`: a container that
@@ -373,25 +492,6 @@ pub const Runtime = struct {
     /// The response is the workbench's body; the caller owns it. A
     /// non-2xx from curl still returns the body (the proxy is
     /// transparent); only transport failures are errors.
-    pub const WorkbenchResponse = struct {
-        status: []const u8,
-        body: []u8,
-        /// Upstream Content-Type copied out of the capture; "" when the
-        /// workbench sent none (or on a transport failure).
-        content_type: []const u8 = "",
-        /// Allocations backing `status`/`content_type` when they are not
-        /// static strings; freed by deinit (or transferred to the HTTP
-        /// Response, whose owner frees them).
-        status_alloc: ?[]u8 = null,
-        content_type_alloc: ?[]u8 = null,
-
-        pub fn deinit(self: WorkbenchResponse, allocator: std.mem.Allocator) void {
-            allocator.free(self.body);
-            if (self.status_alloc) |s| allocator.free(s);
-            if (self.content_type_alloc) |c| allocator.free(c);
-        }
-    };
-
     pub fn workbenchRequest(
         self: *Runtime,
         id: []const u8,
@@ -611,8 +711,6 @@ pub const Runtime = struct {
     /// as "container gone".
     /// One row of `runsc list`: the container id and runsc's own status
     /// word for it. Owned by the caller.
-    pub const Container = struct { id: []const u8, state: []const u8 };
-
     /// `runsc list` — the Worker's sandbox inventory, the ground truth
     /// reconciliation compares the Actor state machine against. Rows are
     /// `<id> <pid> <status> ...` (Spike C greps field 1 and awk's field
@@ -620,17 +718,24 @@ pub const Runtime = struct {
     /// is RunscFailed — reconciliation must never read silence as "no
     /// containers".
     pub fn listSandboxes(self: *Runtime) Error![]Container {
+        return self.listSandboxesAlloc(self.allocator);
+    }
+
+    /// listSandboxes with the caller's allocator: the Backend vtable's
+    /// inventory shape — rows are allocated and released with the same
+    /// allocator the caller passes (freeContainersAlloc).
+    pub fn listSandboxesAlloc(self: *Runtime, allocator: std.mem.Allocator) Error![]Container {
         const result = try self.invokeCapture(&.{"list"});
         defer result.deinit(self.allocator);
         if (result.exit_code != 0) return error.RunscFailed;
-        var rows = std.ArrayList(Container).initCapacity(self.allocator, 0) catch return error.OutOfMemory;
-        defer rows.deinit(self.allocator);
+        var rows = std.ArrayList(Container).initCapacity(allocator, 0) catch return error.OutOfMemory;
+        defer rows.deinit(allocator);
         // A failed dupe, append or toOwnedSlice must release the strings
         // of every row already built: rows.deinit frees only the backing
         // array, and freeContainers is the success-path release.
         errdefer for (rows.items) |built| {
-            self.allocator.free(built.id);
-            self.allocator.free(built.state);
+            allocator.free(built.id);
+            allocator.free(built.state);
         };
         var it = std.mem.splitScalar(u8, result.stdout, '\n');
         while (it.next()) |line| {
@@ -644,10 +749,10 @@ pub const Runtime = struct {
             const state = fields.next() orelse continue;
             // The current row's copies stay scoped here until append
             // transfers ownership to rows.
-            const id_dup = self.allocator.dupe(u8, id) catch return error.OutOfMemory;
-            errdefer self.allocator.free(id_dup);
-            const state_dup = self.allocator.dupe(u8, state) catch return error.OutOfMemory;
-            errdefer self.allocator.free(state_dup);
+            const id_dup = allocator.dupe(u8, id) catch return error.OutOfMemory;
+            errdefer allocator.free(id_dup);
+            const state_dup = allocator.dupe(u8, state) catch return error.OutOfMemory;
+            errdefer allocator.free(state_dup);
             rows.append(self.allocator, .{ .id = id_dup, .state = state_dup }) catch return error.OutOfMemory;
         }
         return rows.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
@@ -655,11 +760,15 @@ pub const Runtime = struct {
 
     /// Frees a listSandboxes inventory.
     pub fn freeContainers(self: *Runtime, rows: []Container) void {
+        Runtime.freeContainersAlloc(self.allocator, rows);
+    }
+
+    pub fn freeContainersAlloc(allocator: std.mem.Allocator, rows: []Container) void {
         for (rows) |row| {
-            self.allocator.free(row.id);
-            self.allocator.free(row.state);
+            allocator.free(row.id);
+            allocator.free(row.state);
         }
-        self.allocator.free(rows);
+        allocator.free(rows);
     }
 
     fn containerExists(self: *Runtime, id: []const u8) Error!bool {

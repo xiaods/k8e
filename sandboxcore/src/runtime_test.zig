@@ -325,7 +325,7 @@ test "stop answers gone when runsc list confirms and drops sandbox files" {
     defer allocator.free(dir);
     // No `containers` marker: runsc list prints nothing, so kill +
     // delete are confirmed gone and the Actor-owned files are removed.
-    try std.testing.expectEqual(runtime.Runtime.StopOutcome.gone, try rt.stop("ac-000012"));
+    try std.testing.expectEqual(runtime.StopOutcome.gone, try rt.stop("ac-000012"));
 
     const calls = try fake.calls();
     defer {
@@ -363,7 +363,7 @@ test "stop answers present when the container still lists" {
     // the record-keeping caller must keep the Actor. stop answers
     // .present and leaves the Actor-owned files in place.
     try fake.failOn("kill");
-    try std.testing.expectEqual(runtime.Runtime.StopOutcome.present, try rt.stop("ac-000013"));
+    try std.testing.expectEqual(runtime.StopOutcome.present, try rt.stop("ac-000013"));
 
     var buf: [512]u8 = undefined;
     const dir_c = runtime.cstr(&buf, dir) orelse return error.BundleWriteFailed;
