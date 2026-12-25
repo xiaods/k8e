@@ -95,6 +95,19 @@ USER node
 # Copy the arch-matched static sandboxd binary from stage 1
 COPY --from=picker /sandboxd /sandboxd
 
+# The embedded workbench's bearer token (loopx workbench requires
+# LOOPX_WORKBENCH_TOKEN, >= 16 chars) is INJECTED AT RUNTIME, never
+# baked into the image: a build-arg value would land in the image
+# config, readable by everyone who can pull the image, and a baked
+# value would open the workbench of every sandbox built from it. The
+# token instead rides the OCI process env that the launcher writes into
+# the bundle's config.json (standalone: sandboxcore's createBundle from
+# K8E_SANDBOX_WORKBENCH_TOKEN; cluster: the k8e-sandbox-workbench
+# Secret) — sandboxd reads its own environ and forwards it to the
+# supervised workbench, so only each sandbox's PID 1 ever sees it.
+# Per-sandbox tokens are the cluster-GA hardening item; until then the
+# shared value must never appear in the image or the registry.
+
 EXPOSE 2024 8796
 
 # sandboxd is PID 1: handles zombie reaping and signal forwarding, and

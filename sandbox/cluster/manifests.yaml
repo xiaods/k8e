@@ -13,6 +13,13 @@
 #     below for air-gap). This is not the sandbox image (sandbox/`
 #     Dockerfile`): that image runs sandboxd as PID 1 inside gVisor Pods
 #     and must never hold the controller's ServiceAccount credentials.
+#   - a `k8e-sandbox-workbench` Secret (key `token`) in this namespace,
+#     carrying the SAME workbench token the sandbox launchers inject
+#     into the OCI process env. No Secret resource is shipped here on
+#     purpose: a missing Secret keeps the controller Pod from starting
+#     — a loud failure — instead of the silent 401s every /w/{id}/
+#     proxied request would otherwise get, and an apply must never
+#     overwrite an operator-provisioned token with a placeholder.
 #
 # The controller runs the SAME k8e-sandbox binary as standalone mode:
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
@@ -125,6 +132,17 @@ spec:
             # below is the alpha's ingress restriction.
             - name: K8E_SANDBOX_LISTEN_ADDR
               value: 0.0.0.0
+            # The /w/{id}/ workbench proxy's Bearer credential: the same
+            # token baked into the sandbox image (sandbox/Dockerfile's
+            # LOOPX_WORKBENCH_TOKEN build-arg). Alpha: one image-level
+            # shared token — the sandbox image registry must be private
+            # and the workbench port :8796 must stay pod-internal;
+            # per-pod tokens are the cluster-GA hardening item.
+            - name: K8E_SANDBOX_WORKBENCH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: k8e-sandbox-workbench
+                  key: token
           readinessProbe:
             httpGet:
               path: /healthz

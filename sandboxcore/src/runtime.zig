@@ -26,6 +26,11 @@
 
 const std = @import("std");
 
+/// The workbench token's minimum length: a K8E_SANDBOX_WORKBENCH_TOKEN
+/// shorter than this is treated as unset (no Bearer header on proxied
+/// /w/{id}/ requests) instead of trusted.
+const min_workbench_token_len = 16;
+
 /// Error surface for one runtime operation.
 pub const Error = error{
     /// Sandbox ids must be safe as a directory name and a runsc container
@@ -95,6 +100,17 @@ pub const Runtime = struct {
     /// Resolved runsc binary path (or "runsc" for PATH lookup).
     runsc: []const u8,
     timeout_ns: u64,
+    /// The sandbox image's workbench token (LOOPX_WORKBENCH_TOKEN): the
+    /// /w/{id}/ proxy presents it as the Bearer credential so the
+    /// embedded workbench accepts proxied requests. Read from the core
+    /// service's environment at init; null disables the header (a
+    /// workbench that trusts loopback still answers). Alpha model: one
+    /// image-level shared token — every sandbox built from the image
+    /// carries it, so a leak opens the workbench of every sandbox that
+    /// can reach :8796. The image registry must stay private and :8796
+    /// must stay pod-internal; per-sandbox tokens are the cluster-GA
+    /// hardening item.
+    workbench_token: ?[]const u8 = null,
     /// Every invocation is appended here for diagnostics and tests.
     calls: std.ArrayList(Call),
     /// Guards `calls` appends: the server shares one Runtime across
@@ -110,12 +126,21 @@ pub const Runtime = struct {
     ) !Runtime {
         const runsc = try resolveRunsc(allocator, runsc_override);
         errdefer allocator.free(runsc);
+        var workbench_token: ?[]const u8 = null;
+        if (std.c.getenv("K8E_SANDBOX_WORKBENCH_TOKEN")) |tok| {
+            const t = std.mem.sliceTo(tok, 0);
+            if (t.len >= min_workbench_token_len) workbench_token = try allocator.dupe(u8, t);
+        }
+        // The struct literal below can still fail (sandbox_root dupe,
+        // calls capacity): release the token on those paths too.
+        errdefer if (workbench_token) |tok| allocator.free(tok);
         return .{
             .allocator = allocator,
             .io = io,
             .sandbox_root = try allocator.dupe(u8, sandbox_root),
             .runsc = runsc,
             .timeout_ns = timeout_ns,
+            .workbench_token = workbench_token,
             .calls = try std.ArrayList(Call).initCapacity(allocator, 0),
         };
     }
@@ -130,6 +155,7 @@ pub const Runtime = struct {
         self.calls.deinit(self.allocator);
         self.allocator.free(self.sandbox_root);
         self.allocator.free(self.runsc);
+        if (self.workbench_token) |tok| self.allocator.free(tok);
     }
 
     fn resolveRunsc(allocator: std.mem.Allocator, override: ?[]const u8) ![]const u8 {
@@ -212,17 +238,43 @@ pub const Runtime = struct {
         // (Spike B's in-sandbox supervisor) is the init process. runsc
         // accepts a non-privileged bundle when the host cgroup is
         // delegated (Spike A prerequisites).
+        //
+        // The process env carries the workbench token: sandboxd reads
+        // LOOPX_WORKBENCH_TOKEN from its own environ and forwards it to
+        // the supervised workbench, so the /w/{id}/ proxy and the
+        // workbench share the credential WITHOUT it living in the image
+        // config (every image reader would see a build-arg value; the
+        // env reaches only this one sandbox's PID 1). The fixed entries
+        // mirror the image's own PATH/HOME/VIRTUAL_ENV.
+        const env_json = if (self.workbench_token) |tok| blk: {
+            // The token is 48-hex by construction; still, refuse to
+            // embed anything JSON-hostile rather than produce a config
+            // the runtime rejects at create time.
+            for (tok) |ch| {
+                if (ch == '"' or ch == '\\' or ch < 0x20) return error.BundleWriteFailed;
+            }
+            break :blk try std.fmt.allocPrint(self.allocator, ",\"env\":[\"LOOPX_WORKBENCH_TOKEN={s}\",\"PATH=/workspace/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\",\"HOME=/home/node\",\"VIRTUAL_ENV=/workspace/.venv\"]", .{tok});
+        } else try self.allocator.dupe(u8, "");
+        defer self.allocator.free(env_json);
         const config = try std.fmt.allocPrint(self.allocator,
-            \\{{"ociVersion":"1.0.2","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/usr/local/bin/sandboxd"],"cwd":"/"}},"root":{{"path":"rootfs"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"network"}}]}}}}
-        , .{});
+            \\{{"ociVersion":"1.0.2","process":{{"terminal":false,"user":{{"uid":0,"gid":0}},"args":["/usr/local/bin/sandboxd"],"cwd":"/"{s}}},"root":{{"path":"rootfs"}},"linux":{{"namespaces":[{{"type":"pid"}},{{"type":"network"}}]}}}}
+        , .{env_json});
         defer self.allocator.free(config);
         const config_path = try std.fmt.allocPrint(self.allocator, "{s}/config.json", .{bundle});
         defer self.allocator.free(config_path);
         var c_buf: [512]u8 = undefined;
         const config_c = cstr(&c_buf, config_path) orelse return error.BundleWriteFailed;
-        const fd = std.c.open(config_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
+        // 0o600, not 0o644: the config carries the workbench token when one
+        // is configured — owner read is enough (runsc and the tests read it
+        // back as the same user), so the credential must not be world-readable
+        // on the host.
+        const fd = std.c.open(config_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.BundleWriteFailed;
         defer _ = std.c.close(@intCast(fd));
+        // The open mode applies only at creation: a config.json left by an
+        // earlier build (e.g. the pre-fix 0o644 bundles) keeps its mode —
+        // force 0o600 before the token lands.
+        _ = std.c.fchmod(@intCast(fd), @as(std.c.mode_t, 0o600));
         var written: usize = 0;
         while (written < config.len) {
             const n = std.c.write(@intCast(fd), config.ptr + written, config.len - written);
@@ -350,8 +402,9 @@ pub const Runtime = struct {
         // curl writes the response body plus a "\n<code> <type>" suffix
         // to stdout (see --write-out below). A GET has no body (-X with
         // a body on GET is what the workbench rejects).
-        // 11 fixed entries + the optional --data-raw pair = 13 max.
-        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 13) catch return error.OutOfMemory;
+        // 11 fixed entries + the optional -H pair + the optional
+        // --data-raw pair = 15 max.
+        var argv = std.ArrayList([]const u8).initCapacity(self.allocator, 15) catch return error.OutOfMemory;
         defer argv.deinit(self.allocator);
         argv.appendAssumeCapacity("exec");
         argv.appendAssumeCapacity(id);
@@ -368,6 +421,23 @@ pub const Runtime = struct {
         argv.appendAssumeCapacity(write_out);
         argv.appendAssumeCapacity("-X");
         argv.appendAssumeCapacity(method);
+        // The embedded workbench's Bearer credential (the image ENV
+        // sets the same value). Alpha model: one image-level shared
+        // token — a leak opens the workbench of every sandbox that can
+        // reach :8796, so the image registry must stay private and
+        // :8796 must stay pod-internal (per-sandbox tokens are the
+        // cluster-GA item). Allocated at
+        // function scope: a block-scoped defer would free the header
+        // before the child exec reads it (0xAA in the argv log).
+        const wb_header: ?[]u8 = if (self.workbench_token) |tok|
+            try std.fmt.allocPrint(self.allocator, "Authorization: Bearer {s}", .{tok})
+        else
+            null;
+        defer if (wb_header) |h| self.allocator.free(h);
+        if (wb_header) |h| {
+            argv.appendAssumeCapacity("-H");
+            argv.appendAssumeCapacity(h);
+        }
         if (body.len > 0) {
             // --data-raw, not --data-binary: the latter interprets a
             // leading '@' as a file reference inside the sandbox, which

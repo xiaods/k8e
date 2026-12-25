@@ -310,6 +310,30 @@ apiserver/etcd/kubelet.
   conversation transport itself (browser WebSocket → workbench) remains
   open question 4 — this proxy is the HTTP plane the workbench UI and
   its API ride on.
+- Workbench token — **delivered 2026-12-23, runtime-injected** (the
+  `/w/{id}/` proxy's authentication, #712): the embedded workbench
+  requires a bearer token (LOOPX_WORKBENCH_TOKEN, >= 16 chars). The
+  token is injected at RUNTIME, never baked into the image: the
+  launcher writes it into the OCI process env (`config.json`'s `env` —
+  standalone `createBundle` from K8E_SANDBOX_WORKBENCH_TOKEN; cluster:
+  the k8e-sandbox-workbench Secret through the Pod env), sandboxd reads
+  its own environ (a /proc/self/environ scan — sandboxd links no libc)
+  and forwards it to the supervised workbench. The image config
+  carries no credential at all; inside a sandbox the value sits in
+  PID 1's environ (and the children PID 1 supervises).
+  Alpha model: ONE shared token — known limitations recorded: the
+  value reaches Actor-controlled code through the in-sandbox curl argv
+  (a curl-config-file follow-up only hides it from ps); the Worker API
+  boots Actors from caller-staged rootfs, and any launch-env delivery
+  reaches a caller-chosen PID 1, so a staged image's init receives the
+  shared token (only per-sandbox tokens close this); and rotating the
+  Worker's bearer does not propagate to running, warm or restored
+  Actors (no revocation — a partial rollout can serve new Actors while
+  receivers still enforce the prior value). The /w/{id}/ proxy also
+  does not yet authorize callers per Actor (needs an auth frame).
+  Per-sandbox tokens, Worker API authorization and a rotation story
+  are the cluster-GA hardening items.
+
 - Warm pool — **delivered 2026-12-21** (`sandboxcore/src/warm_pool.zig`,
   `POST /v1/warm-pool/claim|reconcile`): KIP-25's warm-pool semantics on
   the Actor store — pre-started running Actors (tenant-less, warm-marked)

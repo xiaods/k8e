@@ -8,6 +8,10 @@
 //! POSIX host.
 
 const std = @import("std");
+const builtin = @import("builtin");
+
+extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 const runtime = @import("runtime.zig");
 const fixtures = @import("test_fixtures.zig");
 
@@ -47,6 +51,113 @@ test "start invokes runsc create and start in the bundle directory" {
     defer allocator.free(config);
     try std.testing.expect(std.mem.indexOf(u8, config, "ociVersion") != null);
     try std.testing.expect(std.mem.indexOf(u8, config, "/usr/local/bin/sandboxd") != null);
+}
+
+test "createBundle embeds the workbench token in the process env" {
+    const base = try testBase(allocator, "wbenv");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    // NUL-terminated copy of the predecessor value: the restore below must
+    // pass setenv a stable C string, not the bytes of a frame-local optional.
+    var saved_copy: ?[:0]u8 = null;
+    if (saved) |sv| saved_copy = try allocator.dupeSentinel(u8, std.mem.sliceTo(sv, 0), 0);
+    // Declared before the restore defer so the copy frees after its last use.
+    defer if (saved_copy) |sc| allocator.free(sc);
+    _ = setenv(env_name, "{{SECRET_p0vteyjn}}", 1);
+    defer {
+        if (saved_copy) |sc| {
+            _ = setenv(env_name, sc.ptr, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/ac-000001/bundle/config.json", .{sb_root});
+    defer allocator.free(config_path);
+    const config = try fixtures.readFile(allocator, config_path, 8192);
+    defer allocator.free(config);
+    // The token rides the OCI process env — sandboxd's /proc scan finds
+    // it and forwards it to the workbench; the image config carries no
+    // credential at all.
+    try std.testing.expect(std.mem.indexOf(u8, config, "\"env\":[\"LOOPX_WORKBENCH_TOKEN={{SECRET_p0vteyjn}}\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, config, "\"HOME=/home/node\"") != null);
+    // The config carries the credential: owner-only mode, never world-readable.
+    try std.testing.expectEqual(@as(u32, 0o600), (try configMode(config_path)) & 0o777);
+}
+
+/// The permission bits of `path`. std.c.Stat/fstat are void on Linux (see
+/// images.zig isRegularFile): Linux goes through the statx syscall, other
+/// targets through libc fstat.
+fn configMode(path: []const u8) !u32 {
+    var p_buf: [512]u8 = undefined;
+    const p_c = runtime.cstr(&p_buf, path) orelse return error.BundleWriteFailed;
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(std.c.AT.FDCWD, p_c, 0, .{ .MODE = true }, &stx);
+        if (rc != 0) return error.BundleWriteFailed;
+        return @intCast(stx.mode);
+    }
+    const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (ffd < 0) return error.BundleWriteFailed;
+    defer _ = std.c.close(@intCast(ffd));
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(@intCast(ffd), &st) != 0) return error.BundleWriteFailed;
+    return @intCast(st.mode);
+}
+
+test "createBundle forces 0o600 on an existing config.json" {
+    const base = try testBase(allocator, "wbenv-existing");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The token env is process-global: set it before init, restore after —
+    // an allocated NUL-terminated copy of the inherited token, so a
+    // predecessor of any length restores exactly (the bundle test's shape).
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    var saved_copy: ?[:0]u8 = null;
+    if (saved) |sv| saved_copy = try allocator.dupeSentinel(u8, std.mem.sliceTo(sv, 0), 0);
+    defer if (saved_copy) |sc| allocator.free(sc);
+    _ = setenv(env_name, "test-workbench-token-0123456789", 1);
+    defer {
+        if (saved_copy) |sc| {
+            _ = setenv(env_name, sc.ptr, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/ac-000001/bundle/config.json", .{sb_root});
+    defer allocator.free(config_path);
+    // Simulate a bundle left by the pre-fix build (open mode 0o644, which
+    // open only applies at creation): rewrite must tighten it before the
+    // token lands, not just on freshly created files.
+    var p_buf: [512]u8 = undefined;
+    const p_c = runtime.cstr(&p_buf, config_path) orelse return error.BundleWriteFailed;
+    _ = std.c.chmod(p_c, @as(std.c.mode_t, 0o644));
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    try std.testing.expectEqual(@as(u32, 0o600), (try configMode(config_path)) & 0o777);
 }
 
 test "checkpoint passes the image path" {
@@ -490,4 +601,57 @@ test "workbenchRequest treats a nonzero curl exit as transport failure" {
     const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
     defer wb.deinit(allocator);
     try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+}
+
+test "workbenchRequest presents the workbench token as the Bearer credential" {
+    const base = try testBase(allocator, "wbtoken");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The token env is process-global: set it before init, restore after
+    // (the same shape the env-dependent tests in other files use).
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    // NUL-terminated copy of the predecessor value: the restore below must
+    // pass setenv a stable C string and must work for a predecessor of any
+    // length (a fixed buffer would silently skip the restore beyond its
+    // bound). Declared before the restore defer so the copy frees after its
+    // last use.
+    var saved_copy: ?[:0]u8 = null;
+    if (saved) |sv| saved_copy = try allocator.dupeSentinel(u8, std.mem.sliceTo(sv, 0), 0);
+    defer if (saved_copy) |sc| allocator.free(sc);
+    _ = setenv(env_name, "test-workbench-token-0123456789", 1);
+    defer {
+        if (saved_copy) |sc| {
+            _ = setenv(env_name, sc.ptr, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    try std.testing.expect(rt.workbench_token != null);
+
+    try fake.setContainers("ac-000001 4321 running\n");
+    const wb = try rt.workbenchRequest("ac-000001", "GET", "/", "");
+    defer wb.deinit(allocator);
+
+    // The curl argv carries the Authorization header. The recorded
+    // history redacts the whole curl argument list, so assert against
+    // the fake runsc's full argv log instead.
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| allocator.free(line);
+        allocator.free(calls);
+    }
+    var saw_header = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "Authorization: Bearer test-workbench-token-0123456789") != null) saw_header = true;
+    }
+    try std.testing.expect(saw_header);
 }

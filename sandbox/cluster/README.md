@@ -37,6 +37,44 @@ signal. The manifests are the install surface the wiring PR completes.
 
 ## Install
 
+The `/w/{id}/` workbench proxy authenticates to each sandbox's
+embedded workbench with a bearer token (KIP-35 D3). The token is
+**injected at runtime**, never baked into the image (a build-arg value
+would land in the image config, readable by everyone who can pull it).
+Alpha model: **one shared token** — the same value goes to the
+controller (as a Secret) and to every sandbox (as the OCI process env
+the launcher writes into the bundle). Per-pod tokens are the
+cluster-GA hardening item; until then the workbench port (:8796) must
+stay pod-internal.
+
+1. Generate a token (48 hex chars) and build the sandbox image — the
+   image itself carries **no** credential:
+
+   ```bash
+   TOKEN="$(openssl rand -hex 24)"   # or: od -An -N24 -tx1 /dev/urandom | tr -d ' \n'
+   docker build -f sandbox/Dockerfile -t <registry>/k8e-sandbox:<tag> .
+   docker push <registry>/k8e-sandbox:<tag>
+   ```
+
+2. Create the namespace and the Secret the controller Deployment reads
+   (`K8E_SANDBOX_WORKBENCH_TOKEN` ← the `token` key of
+   `k8e-sandbox-workbench`), **before** applying the manifests — the
+   namespace step is idempotent and the missing Secret keeps the
+   controller Pod from starting (a loud failure instead of silent 401s
+   on every proxied request):
+
+   ```bash
+   kubectl create namespace sandbox-matrix --dry-run=client -o yaml | kubectl apply -f -
+   kubectl create secret generic k8e-sandbox-workbench \
+     -n sandbox-matrix --from-literal=token="$TOKEN"
+   ```
+
+   No Secret resource is shipped in manifests.yaml on purpose: an
+   `apply` would otherwise overwrite an operator-provisioned token with
+   whatever the manifest carries.
+
+3. Apply the manifests:
+
 ```bash
 kubectl apply -f sandbox/cluster/manifests.yaml
 kubectl -n sandbox-matrix rollout status deploy/k8e-sandbox
@@ -81,6 +119,31 @@ wired yet is the service-side switch that hands Actor lifecycle
 operations to `ClusterRuntime` — the controller refuses a
 cluster-configured start until it is.
 
+## The workbench token
+
+The token is **injected at runtime**: the controller reads it from the
+`k8e-sandbox-workbench` Secret into `K8E_SANDBOX_WORKBENCH_TOKEN`
+(`kube.zig` config), and each sandbox's launcher writes it into the
+OCI process env (`config.json`'s `env` — standalone: `createBundle`;
+cluster: the Pod env). sandboxd reads its own environ and forwards it
+to the supervised workbench, so only each sandbox's PID 1 ever holds
+the value — the image config carries no credential at all.
+
+Alpha model: **one shared token**. Every sandbox gets the same
+credential, so a leak opens the workbench of every sandbox that can
+reach :8796, not just one. One mitigation holds in alpha:
+
+- :8796 stays **pod-internal** — never exposed through a Service or a
+  port mapping (the manifests do not expose it).
+
+Known alpha limitations (recorded in KIP-35): the shared value reaches
+Actor-controlled code through the in-sandbox curl argv (a follow-up
+moves it into a curl config file), any rootfs the Worker API boots
+receives the token in its launch env (a caller-staged image's init
+included), and rotating the Worker's bearer does not propagate to
+already-created Actors. Per-sandbox tokens, Worker API authorization
+and a rotation story are the cluster-GA hardening items.
+
 ## Alpha limitations
 
 - The service-side runtime switch is not wired: the controller fail-fasts
@@ -100,5 +163,13 @@ cluster-configured start until it is.
   one, keep the Service on a trusted network. Standalone keeps its
   loopback default (`K8E_SANDBOX_LISTEN_ADDR` overrides the bind
   address; the manifest sets `0.0.0.0` only inside the controller Pod).
+- One image-level shared workbench token (the `k8e-sandbox-workbench`
+  Secret / sandbox-image `LOOPX_WORKBENCH_TOKEN`): every sandbox built
+  from the image shares it, so the image registry must be private and
+  :8796 must stay pod-internal. The token also reaches the launch env
+  of any rootfs the Worker API boots (a caller-staged image's init
+  included) and does not rotate across already-created Actors.
+  Per-pod tokens, Worker API authorization and a rotation story are
+  the GA items.
 - exec rides the Pod network; a NetworkPolicy that blocks the
   controller's egress to sandbox Pods breaks exec.
