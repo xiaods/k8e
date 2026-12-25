@@ -76,7 +76,19 @@ fn createBundleThunk(ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerr
         self.client.image
     else
         rootfs;
-    const ip = try self.scheduleWithImage(id, image);
+    const ip = self.scheduleWithImage(id, image) catch |err| {
+        // scheduleWithImage creates the Pod before waiting for Running:
+        // a wait/reclaim failure can leave a Pod behind. The Backend
+        // owns rollback of its own create so the caller's
+        // .nothing_created rollback (which only removes local bundle
+        // files) stays valid. Delete and confirm absence within the
+        // wait budget; if absence cannot be confirmed, signal
+        // PodCleanupIncomplete so the caller retains Actor tracking.
+        self.delete(id) catch {};
+        const deadline = monotonicNow() +| self.wait_timeout_ns;
+        self.waitForRemoval(id, deadline) catch return error.PodCleanupIncomplete;
+        return err;
+    };
     self.allocator.free(ip);
 }
 
@@ -89,6 +101,13 @@ fn startThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
 fn stopThunk(ctx: *anyopaque, id: []const u8) anyerror!runtime.StopOutcome {
     const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
     try self.delete(id);
+    // A 200/202 only means Kubernetes accepted deletion, not that the
+    // Pod is gone: the shared stop contract answers .gone only once
+    // absence is confirmed (404). If the budget expires, return the
+    // error so callers retain tracking instead of dropping ownership
+    // while the Pod still exists.
+    const deadline = monotonicNow() +| self.wait_timeout_ns;
+    try self.waitForRemoval(id, deadline);
     return .gone;
 }
 
@@ -175,9 +194,16 @@ pub fn podIP(self: *ClusterRuntime, id: []const u8) ![]u8 {
     if (res.status != 200) return error.PodNotFound;
     const st = try kube.parsePodStatus(self.allocator, res.body);
     defer self.allocator.free(st.phase);
+    defer self.allocator.free(st.pod_ip);
+    defer self.allocator.free(st.deletion_timestamp);
     if (st.pod_ip.len == 0) return error.PodNotRunning;
     return try self.allocator.dupe(u8, st.pod_ip);
 }
+
+/// Caps a buffered workbench proxy response (matches httpio's request
+/// cap): a Pod that streams an unbounded body must not exhaust the
+/// controller's memory.
+const max_workbench_response_bytes: usize = 8 * 1024 * 1024;
 
 /// One HTTP request to the workbench on a Pod's IP (the cluster
 /// workbench proxy's transport — the core service reaches the Pod
@@ -194,27 +220,32 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
     defer threaded.deinit();
     var client = std.http.Client{ .allocator = allocator, .io = threaded.io() };
     defer client.deinit();
-    const url = try std.fmt.allocPrint(allocator, "http://{s}:8796{s}", .{ pod_ip, path });
+    const url = try podURL(allocator, pod_ip, 8796, path);
     defer allocator.free(url);
     const uri = try std.Uri.parse(url);
-    const m: std.http.Method = if (std.mem.eql(u8, method, "GET"))
-        .GET
-    else if (std.mem.eql(u8, method, "POST"))
-        .POST
-    else if (std.mem.eql(u8, method, "DELETE"))
-        .DELETE
+    // The proxy is transparent: forward every standard HTTP method so
+    // the workbench's own method handling (e.g. 405) is preserved
+    // instead of becoming a local 502.
+    const m = std.meta.stringToEnum(std.http.Method, method) orelse return error.UnsupportedMethod;
+    // The bearer token rides privileged_headers (std strips those when
+    // a redirect crosses domains) and redirect_behavior = .unhandled
+    // keeps 3xx responses for the caller without following them at all.
+    // Owned at function scope so the value outlives client.request and
+    // req.deinit() — a block-scoped defer would free it too early.
+    const auth: ?[]u8 = if (token.len > 0)
+        try std.fmt.allocPrint(allocator, "Bearer {s}", .{token})
     else
-        return error.UnsupportedMethod;
-    var extra: [1]std.http.Header = undefined;
-    var extra_len: usize = 0;
-    if (token.len > 0) {
-        const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{token});
-        defer allocator.free(auth);
-        extra[0] = .{ .name = "authorization", .value = auth };
-        extra_len = 1;
+        null;
+    defer if (auth) |a| allocator.free(a);
+    var privileged: [1]std.http.Header = undefined;
+    var privileged_len: usize = 0;
+    if (auth) |a| {
+        privileged[0] = .{ .name = "authorization", .value = a };
+        privileged_len = 1;
     }
     var req = try client.request(m, uri, .{
-        .extra_headers = extra[0..extra_len],
+        .privileged_headers = privileged[0..privileged_len],
+        .redirect_behavior = .unhandled,
         .headers = .{ .content_type = .{ .override = "application/json" } },
     });
     defer req.deinit();
@@ -240,13 +271,14 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
         // returning truncated bytes under the upstream status.
         const n = reader.readSliceShort(&chunk) catch return error.WorkbenchTransportFailed;
         if (n == 0) break;
+        if (out.items.len + n > max_workbench_response_bytes) return error.WorkbenchResponseTooLarge;
         try out.appendSlice(allocator, chunk[0..n]);
     }
     // The status line uses the shared phrase mapping: a bare numeric
     // code is a legal status line, but the standalone proxy answers
     // "200 OK" — both proxies must present one shape.
     var code_buf: [8]u8 = undefined;
-    const code = try std.fmt.bufPrint(&code_buf, "{d}", .{@backingInt(resp.head.status)});
+    const code = try std.fmt.bufPrint(&code_buf, "{d}", .{@intFromEnum(resp.head.status)});
     var status_alloc: ?[]u8 = null;
     errdefer if (status_alloc) |s| allocator.free(s);
     const status = try runtime.statusPhraseFromCode(allocator, code, &status_alloc);
@@ -264,6 +296,15 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
         .status_alloc = status_alloc,
         .content_type_alloc = content_type_alloc,
     };
+}
+
+/// Formats a Pod-network URL: an IPv6 Pod IP must be bracketed in the
+/// authority (RFC 3986); IPv4 addresses and hostnames must not be.
+fn podURL(allocator: std.mem.Allocator, pod_ip: []const u8, port: u16, path: []const u8) ![]u8 {
+    if (std.mem.indexOfScalar(u8, pod_ip, ':') != null) {
+        return std.fmt.allocPrint(allocator, "http://[{s}]:{d}{s}", .{ pod_ip, port, path });
+    }
+    return std.fmt.allocPrint(allocator, "http://{s}:{d}{s}", .{ pod_ip, port, path });
 }
 
 /// Monotonic nanoseconds (kube.monotonicNowNs — the same clock the
@@ -500,12 +541,7 @@ pub const ClusterRuntime = struct {
             .{ command_json, timeout_secs },
         );
         defer self.allocator.free(body);
-        // An IPv6 Pod IP must be bracketed in the URL (RFC 3986); IPv4
-        // addresses and hostnames must not be.
-        const path = if (std.mem.indexOfScalar(u8, pod_ip, ':') != null)
-            try std.fmt.allocPrint(self.allocator, "http://[{s}]:2024/exec", .{pod_ip})
-        else
-            try std.fmt.allocPrint(self.allocator, "http://{s}:2024/exec", .{pod_ip});
+        const path = try podURL(self.allocator, pod_ip, 2024, "/exec");
         defer self.allocator.free(path);
 
         // exec_transport.roundtrip's path is appended to the server URL;
@@ -1002,6 +1038,8 @@ test "backend createBundle schedules the Pod; start is a no-op; stop deletes" {
     try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
     try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
     try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, "{}");
+    // stop confirms absence (404) within the wait budget before .gone.
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 404, "{\"kind\":\"Status\"}");
 
     const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
     var fake_exec = FakeTransport.init(testing.allocator);
@@ -1114,4 +1152,81 @@ test "reconcile.collect reads a healthy cluster Actor as zero drift" {
     const report = try reconcile.collect(testing.allocator, &store, backend(&rt));
     defer report.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 0), report.items.len);
+}
+
+test "podURL brackets IPv6 Pod IPs and leaves IPv4 unbracketed" {
+    const v6 = try podURL(testing.allocator, "fd00::1", 8796, "/chat");
+    defer testing.allocator.free(v6);
+    try testing.expectEqualStrings("http://[fd00::1]:8796/chat", v6);
+    const v4 = try podURL(testing.allocator, "10.42.0.5", 8796, "/chat");
+    defer testing.allocator.free(v4);
+    try testing.expectEqualStrings("http://10.42.0.5:8796/chat", v4);
+}
+
+test "backend stop requires confirmed absence before answering gone" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 202, "{}");
+    // The Pod still lists: accepted deletion is not confirmed absence.
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    try testing.expectError(error.PodNotGone, backend(&rt).stop("sb-1"));
+}
+
+test "backend createBundle rolls back a Pod whose Running wait failed" {
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+
+    // Cleanup confirms 404: the caller's .nothing_created rollback is
+    // valid and the original wait error is returned.
+    {
+        var fake = FakeTransport.init(testing.allocator);
+        defer fake.deinit();
+        try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, PENDING_BODY);
+        try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, "{}");
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 404, "{\"kind\":\"Status\"}");
+
+        var fake_exec = FakeTransport.init(testing.allocator);
+        defer fake_exec.deinit();
+        var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+        defer rt.deinit();
+        rt.poll_ns = 0;
+
+        try testing.expectError(error.PodNotRunning, backend(&rt).createBundle("sb-1", "img"));
+        // The rollback deleted the Pod and polled for its absence
+        // (returning the original error, not PodCleanupIncomplete,
+        // proves the 404 was observed).
+        var saw_delete = false;
+        for (fake.calls.items) |call| {
+            if (std.mem.startsWith(u8, call, "DELETE ")) saw_delete = true;
+        }
+        try testing.expect(saw_delete);
+        try testing.expect(std.mem.startsWith(u8, fake.calls.items[fake.calls.items.len - 1], "GET "));
+    }
+
+    // Cleanup cannot confirm absence: signal PodCleanupIncomplete so
+    // api.zig/warm_pool retain Actor tracking rather than orphaning a
+    // surviving Pod.
+    {
+        var fake = FakeTransport.init(testing.allocator);
+        defer fake.deinit();
+        try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, PENDING_BODY);
+        try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, "{}");
+
+        var fake_exec = FakeTransport.init(testing.allocator);
+        defer fake_exec.deinit();
+        var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+        defer rt.deinit();
+        rt.poll_ns = 0;
+
+        try testing.expectError(error.PodCleanupIncomplete, backend(&rt).createBundle("sb-1", "img"));
+    }
 }

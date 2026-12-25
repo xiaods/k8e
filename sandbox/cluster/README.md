@@ -136,6 +136,21 @@ reach :8796, not just one. One mitigation holds in alpha:
 - :8796 stays **pod-internal** — never exposed through a Service or a
   port mapping (the manifests do not expose it).
 
+With the cluster Worker switch (`K8E_SANDBOX_KUBE_API`), the `/w/{id}/`
+proxy rides the Pod network: the controller uses plaintext HTTP to
+`<pod-ip>:8796` with the shared bearer in `Authorization`, and sets
+`privileged_headers` plus `.redirect_behavior = .unhandled` so redirects
+are neither followed nor leak the bearer to another host. The workbench
+port has no TLS; confidentiality on this new hop is provided **only at
+the network layer**: a CNI that enforces NetworkPolicy must restrict
+:8796 ingress to the controller Pod, Pod IPs must not be reachable from
+untrusted workloads, and :8796 must stay pod-internal. The shipped
+ingress NetworkPolicy filters only the controller's :7024, not this hop
+— omitting a Service for :8796 does not encrypt it. Without an enforcing
+CNI, any workload able to reach Pod IPs on :8796 can observe the bearer
+and workbench request data. TLS/mTLS on the workbench hop and per-pod
+tokens are cluster-GA items.
+
 Known alpha limitations (recorded in KIP-35): the shared value reaches
 Actor-controlled code through the in-sandbox curl argv (a follow-up
 moves it into a curl config file), any rootfs the Worker API boots
@@ -146,8 +161,9 @@ and a rotation story are the cluster-GA hardening items.
 
 ## Alpha limitations
 
-- The service-side runtime switch is not wired: the controller fail-fasts
-  with `ClusterModeNotWired` under cluster config (see Status above).
+- The service-side runtime switch (`K8E_SANDBOX_KUBE_API`) selects the
+  Pod backend; the controller → Pod IP:8796 workbench hop is plaintext
+  and relies on the network-layer restriction described above.
 - One replica, `strategy: Recreate` (no leader election; a rolling
   update must not run two controllers with separate state files).
 - No CRDs and no volume: the Actor registry lives in

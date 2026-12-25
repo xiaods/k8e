@@ -156,6 +156,13 @@ pub fn ensure(
         defer allocator.free(recovery_name);
         const rootfs = if (config.image.len > 0) config.image else rootfs_config.default_rootfs;
         backend.createBundle(scheduled.id, rootfs) catch |err| {
+            if (err == error.PodCleanupIncomplete) {
+                // A Pod may still exist: keep the reservation under the
+                // recovery marker — never claimable, never pool-reclaimed
+                // — so reconciliation can reclaim it.
+                _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
+                continue;
+            }
             // No container was created: remove partial bundle files
             // and the warming reservation (it must not linger as a
             // claimable-looking running record, and must not count

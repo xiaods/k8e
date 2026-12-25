@@ -797,8 +797,14 @@ fn createActor(
     // back: the Actor never exists with a sandbox that is not running.
     if (backend) |b| {
         const rootfs = if (req.image.len > 0) req.image else config.default_rootfs;
-        b.createBundle(scheduled.id, rootfs) catch |err|
-            return actorRuntimeFailed(allocator, store, backend, scheduled.id, err, "create bundle", .nothing_created);
+        b.createBundle(scheduled.id, rootfs) catch |err| {
+            // Cluster create can fail after scheduling a Pod: if its
+            // cleanup cannot confirm absence, keep the Actor tracked
+            // (.maybe_created) so reconciliation can reclaim the
+            // surviving Pod instead of orphaning it.
+            const effect: ContainerEffect = if (err == error.PodCleanupIncomplete) .maybe_created else .nothing_created;
+            return actorRuntimeFailed(allocator, store, backend, scheduled.id, err, "create bundle", effect);
+        };
         b.start(scheduled.id) catch |err|
             return actorRuntimeFailed(allocator, store, backend, scheduled.id, err, "start", .maybe_created);
     }

@@ -156,20 +156,26 @@ pub fn main() !void {
     defer if (!std.mem.eql(u8, cluster_image, "ghcr.io/xiaods/k8e-sandbox:latest")) allocator.free(cluster_image);
 
     var cluster_cfg: ?kube.Config = try kube.configFromEnv(allocator);
+    // ClusterRuntime (and the connection threads that receive its
+    // Backend) holds pointers to these transports for the entire
+    // serving lifetime: they must be owned by main, not the startup
+    // block below.
+    var http_transport: ?kube.HttpTransport = null;
+    var exec_transport: ?kube.HttpTransport = null;
     var rt_cluster: ?cluster_runtime.ClusterRuntime = null;
     if (cluster_cfg) |*cfg| {
         // The API-server transport (bearer = the mounted ServiceAccount
         // token, CA = the mounted cluster CA).
-        var http_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), cfg.*);
+        http_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), cfg.*);
         // The sandboxd transport: an empty server makes the path the
         // full URL (http://<pod-ip>:2024/exec).
         var sandboxd_cfg = cfg.*;
         sandboxd_cfg.server = try allocator.dupe(u8, "");
-        var exec_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), sandboxd_cfg);
+        exec_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), sandboxd_cfg);
         rt_cluster = cluster_runtime.ClusterRuntime.init(
             allocator,
-            http_transport.transport(),
-            exec_transport.transport(),
+            http_transport.?.transport(),
+            exec_transport.?.transport(),
             cfg.*,
             cluster_image,
             workbench_token,
