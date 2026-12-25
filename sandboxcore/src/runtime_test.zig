@@ -94,25 +94,70 @@ test "createBundle embeds the workbench token in the process env" {
     try std.testing.expect(std.mem.indexOf(u8, config, "\"env\":[\"LOOPX_WORKBENCH_TOKEN={{SECRET_p0vteyjn}}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, config, "\"HOME=/home/node\"") != null);
     // The config carries the credential: owner-only mode, never world-readable.
-    // std.c.Stat/fstat are void on Linux (see images.zig isRegularFile): Linux
-    // goes through the statx syscall, other targets through libc fstat.
+    try std.testing.expectEqual(@as(u32, 0o600), (try configMode(config_path)) & 0o777);
+}
+
+/// The permission bits of `path`. std.c.Stat/fstat are void on Linux (see
+/// images.zig isRegularFile): Linux goes through the statx syscall, other
+/// targets through libc fstat.
+fn configMode(path: []const u8) !u32 {
+    var p_buf: [512]u8 = undefined;
+    const p_c = runtime.cstr(&p_buf, path) orelse return error.BundleWriteFailed;
+    if (builtin.os.tag == .linux) {
+        var stx: std.os.linux.Statx = undefined;
+        const rc = std.os.linux.statx(std.c.AT.FDCWD, p_c, 0, .{ .MODE = true }, &stx);
+        if (rc != 0) return error.BundleWriteFailed;
+        return @intCast(stx.mode);
+    }
+    const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
+    if (ffd < 0) return error.BundleWriteFailed;
+    defer _ = std.c.close(@intCast(ffd));
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(@intCast(ffd), &st) != 0) return error.BundleWriteFailed;
+    return @intCast(st.mode);
+}
+
+test "createBundle forces 0o600 on an existing config.json" {
+    const base = try testBase(allocator, "wbenv-existing");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The token env is process-global: set it before init, restore after —
+    // an allocated NUL-terminated copy of the inherited token, so a
+    // predecessor of any length restores exactly (the bundle test's shape).
+    const env_name = "K8E_SANDBOX_WORKBENCH_TOKEN";
+    const saved = std.c.getenv(env_name);
+    var saved_copy: ?[:0]u8 = null;
+    if (saved) |sv| saved_copy = try allocator.dupeSentinel(u8, std.mem.sliceTo(sv, 0), 0);
+    defer if (saved_copy) |sc| allocator.free(sc);
+    _ = setenv(env_name, "test-workbench-token-0123456789", 1);
+    defer {
+        if (saved_copy) |sc| {
+            _ = setenv(env_name, sc.ptr, 1);
+        } else {
+            _ = unsetenv(env_name);
+        }
+    }
+
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    const config_path = try std.fmt.allocPrint(allocator, "{s}/ac-000001/bundle/config.json", .{sb_root});
+    defer allocator.free(config_path);
+    // Simulate a bundle left by the pre-fix build (open mode 0o644, which
+    // open only applies at creation): rewrite must tighten it before the
+    // token lands, not just on freshly created files.
     var p_buf: [512]u8 = undefined;
     const p_c = runtime.cstr(&p_buf, config_path) orelse return error.BundleWriteFailed;
-    const mode: u32 = blk: {
-        if (builtin.os.tag == .linux) {
-            var stx: std.os.linux.Statx = undefined;
-            const rc = std.os.linux.statx(std.c.AT.FDCWD, p_c, 0, .{ .MODE = true }, &stx);
-            try std.testing.expect(rc == 0);
-            break :blk @intCast(stx.mode);
-        }
-        const ffd = std.c.open(p_c, .{ .ACCMODE = .RDONLY }, @as(c_uint, 0));
-        try std.testing.expect(ffd >= 0);
-        defer _ = std.c.close(@intCast(ffd));
-        var st: std.c.Stat = undefined;
-        try std.testing.expect(std.c.fstat(@intCast(ffd), &st) == 0);
-        break :blk @intCast(st.mode);
-    };
-    try std.testing.expectEqual(@as(u32, 0o600), mode & 0o777);
+    _ = std.c.chmod(p_c, @as(std.c.mode_t, 0o644));
+    try rt.createBundle("ac-000001", "/opt/k8e-sandbox/images/default");
+    try std.testing.expectEqual(@as(u32, 0o600), (try configMode(config_path)) & 0o777);
 }
 
 test "checkpoint passes the image path" {

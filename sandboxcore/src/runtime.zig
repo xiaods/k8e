@@ -271,6 +271,10 @@ pub const Runtime = struct {
         const fd = std.c.open(config_c, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o600));
         if (fd < 0) return error.BundleWriteFailed;
         defer _ = std.c.close(@intCast(fd));
+        // The open mode applies only at creation: a config.json left by an
+        // earlier build (e.g. the pre-fix 0o644 bundles) keeps its mode —
+        // force 0o600 before the token lands.
+        _ = std.c.fchmod(@intCast(fd), @as(std.c.mode_t, 0o600));
         var written: usize = 0;
         while (written < config.len) {
             const n = std.c.write(@intCast(fd), config.ptr + written, config.len - written);
