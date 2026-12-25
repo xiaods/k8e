@@ -212,9 +212,10 @@ const max_workbench_response_bytes: usize = 8 * 1024 * 1024;
 /// included, via the shared status mapping) and the upstream
 /// Content-Type. Alpha boundary: the k8s API calls are deadline-bounded
 /// (the wait budget), but the pod-network HTTP read has no client-side
-/// deadline yet — std's HTTP client exposes none — so a Pod that
-/// accepts the connection but never answers can hold the connection
-/// thread (the GA item alongside per-sandbox tokens).
+/// deadline yet — std's HTTP client exposes none, and SO_RCVTIMEO on
+/// std.Io.Threaded hits a Zig 0.16 debug-mode errnoBug panic on EAGAIN
+/// — so a Pod that accepts the connection but never answers can hold
+/// the connection thread (the GA item alongside per-sandbox tokens).
 fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_ip: []const u8, method: []const u8, path: []const u8, body: []const u8) !runtime.WorkbenchResponse {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
