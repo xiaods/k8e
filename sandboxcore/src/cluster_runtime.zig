@@ -32,6 +32,7 @@
 const std = @import("std");
 const kube = @import("kube.zig");
 const runtime = @import("runtime.zig");
+const config = @import("config.zig");
 
 /// How many 409-driven create retries schedule() makes while a
 /// terminating Pod's name frees up.
@@ -42,10 +43,13 @@ const max_reclaim_attempts: usize = 3;
 /// The cluster view of the Worker seam: Pod lifecycle over the k8s API.
 /// createBundle schedules the Pod and waits for Running (the standalone
 /// pair createBundle+start collapses into one create-and-wait); start is
-/// a no-op after that. checkpoint/restore are gVisor host features the
-/// cluster path does not expose — Unsupported until the GA item lands
-/// (cluster Actors get delete + recreate). The workbench proxy rides
-/// the pod network (core → Pod IP:8796) instead of a runsc exec.
+/// a no-op after that. The rootfs argument is the image override: ""
+/// and the standalone staged default (config.default_rootfs) map to the
+/// configured cluster image (K8E_SANDBOX_IMAGE) — a host filesystem
+/// path is not a Pod image. checkpoint/restore are gVisor host features
+/// the cluster path does not expose — Unsupported until the GA item
+/// lands (cluster Actors get delete + recreate). The workbench proxy
+/// rides the pod network (core → Pod IP:8796) instead of a runsc exec.
 pub fn backend(self: *ClusterRuntime) runtime.Backend {
     return .{ .ctx = self, .vtable = &.{
         .createBundle = createBundleThunk,
@@ -61,7 +65,18 @@ pub fn backend(self: *ClusterRuntime) runtime.Backend {
 
 fn createBundleThunk(ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerror!void {
     const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
-    const ip = try self.scheduleWithImage(id, rootfs);
+    // The shared callers (api.zig, warm_pool.zig) default the rootfs
+    // argument to the standalone staged path (config.default_rootfs) or
+    // "" — both mean "the default image". On the cluster path that is
+    // the configured cluster image (K8E_SANDBOX_IMAGE), never a host
+    // filesystem path: a path as the Pod image pulls nothing, burns the
+    // whole wait budget before failing, and leaks the created Pod for
+    // reconcile to sweep. An explicit image override rides through.
+    const image = if (rootfs.len == 0 or std.mem.eql(u8, rootfs, config.default_rootfs))
+        self.client.image
+    else
+        rootfs;
+    const ip = try self.scheduleWithImage(id, image);
     self.allocator.free(ip);
 }
 
@@ -85,7 +100,10 @@ fn removeFilesThunk(ctx: *anyopaque, id: []const u8) void {
 
 fn listSandboxesThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]runtime.Container {
     const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
-    const res = try self.client.listPods(null);
+    // The same wait budget the lifecycle ops use: a hung API server
+    // must not hold the reconcile route thread forever.
+    const deadline = monotonicNow() +| self.wait_timeout_ns;
+    const res = try self.client.listPods(deadline);
     defer self.allocator.free(res.body);
     if (res.status != 200) return error.RunscFailed;
     const Parsed = struct {
@@ -98,18 +116,37 @@ fn listSandboxesThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]
         return error.RunscFailed;
     defer parsed.deinit();
     var rows = try std.ArrayList(runtime.Container).initCapacity(allocator, 0);
+    // A failed dupe or append must release the rows already built:
+    // rows.deinit frees only the backing array, and freeContainersAlloc
+    // is the success-path release.
+    errdefer for (rows.items) |built| {
+        allocator.free(built.id);
+        allocator.free(built.state);
+    };
     if (parsed.value.items) |items| {
         for (items) |item| {
             const name = if (item.metadata) |m| (m.name orelse "") else "";
             const phase = if (item.status) |st| (st.phase orelse "") else "";
             if (name.len == 0) continue;
-            try rows.append(allocator, .{
-                .id = try allocator.dupe(u8, name),
-                .state = try allocator.dupe(u8, phase),
-            });
+            const id_dup = try allocator.dupe(u8, name);
+            errdefer allocator.free(id_dup);
+            const state_dup = try stateWord(allocator, phase);
+            errdefer allocator.free(state_dup);
+            try rows.append(allocator, .{ .id = id_dup, .state = state_dup });
         }
     }
     return try rows.toOwnedSlice(allocator);
+}
+
+/// The Backend inventory shares runsc's status vocabulary: the
+/// reconcile classifier compares the state word against "running"
+/// (lowercase), so the Pod phase is normalized into the same shape
+/// ("Running" → "running") instead of leaking Kubernetes's capitalized
+/// phase names into the drift report.
+fn stateWord(allocator: std.mem.Allocator, phase: []const u8) ![]u8 {
+    const out = try allocator.dupe(u8, phase);
+    for (out) |*ch| ch.* = std.ascii.toLower(ch.*);
+    return out;
 }
 
 fn unsupportedThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
@@ -130,7 +167,10 @@ fn workbenchThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8,
 
 /// The Pod's IP for an existing Pod (the workbench proxy's address).
 pub fn podIP(self: *ClusterRuntime, id: []const u8) ![]u8 {
-    const res = try self.client.getPod(id, null);
+    // The wait budget bounds the resolve: a hung API server must not
+    // hold the workbench proxy thread forever.
+    const deadline = monotonicNow() +| self.wait_timeout_ns;
+    const res = try self.client.getPod(id, deadline);
     defer self.allocator.free(res.body);
     if (res.status != 200) return error.PodNotFound;
     const st = try kube.parsePodStatus(self.allocator, res.body);
@@ -141,7 +181,14 @@ pub fn podIP(self: *ClusterRuntime, id: []const u8) ![]u8 {
 
 /// One HTTP request to the workbench on a Pod's IP (the cluster
 /// workbench proxy's transport — the core service reaches the Pod
-/// network directly; no runsc exec involved).
+/// network directly; no runsc exec involved). The response mirrors the
+/// standalone proxy's contract: the upstream status line (phrase
+/// included, via the shared status mapping) and the upstream
+/// Content-Type. Alpha boundary: the k8s API calls are deadline-bounded
+/// (the wait budget), but the pod-network HTTP read has no client-side
+/// deadline yet — std's HTTP client exposes none — so a Pod that
+/// accepts the connection but never answers can hold the connection
+/// thread (the GA item alongside per-sandbox tokens).
 fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_ip: []const u8, method: []const u8, path: []const u8, body: []const u8) !runtime.WorkbenchResponse {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
@@ -185,16 +232,38 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
     var transfer_buf: [16384]u8 = undefined;
     const reader = resp.reader(&transfer_buf);
     var out = try std.ArrayList(u8).initCapacity(allocator, 0);
+    errdefer out.deinit(allocator);
     var chunk: [4096]u8 = undefined;
     while (true) {
-        const n = reader.readSliceShort(&chunk) catch break;
+        // A mid-body transport error is a failed proxy request, not a
+        // short body: propagate it (the route answers 502) instead of
+        // returning truncated bytes under the upstream status.
+        const n = reader.readSliceShort(&chunk) catch return error.WorkbenchTransportFailed;
         if (n == 0) break;
         try out.appendSlice(allocator, chunk[0..n]);
     }
-    // The numeric status alone is a valid HTTP status line; the phrase
-    // mapping (0.16's std has no Status.phrase) is the caller's concern.
-    const status = try std.fmt.allocPrint(allocator, "{d}", .{@intFromEnum(resp.head.status)});
-    return .{ .status = status, .body = try out.toOwnedSlice(allocator), .status_alloc = status };
+    // The status line uses the shared phrase mapping: a bare numeric
+    // code is a legal status line, but the standalone proxy answers
+    // "200 OK" — both proxies must present one shape.
+    var code_buf: [8]u8 = undefined;
+    const code = try std.fmt.bufPrint(&code_buf, "{d}", .{@backingInt(resp.head.status)});
+    var status_alloc: ?[]u8 = null;
+    errdefer if (status_alloc) |s| allocator.free(s);
+    const status = try runtime.statusPhraseFromCode(allocator, code, &status_alloc);
+    // The head's slices point into the receive buffer: copy the
+    // Content-Type before the response (and its buffers) goes away.
+    var content_type_alloc: ?[]u8 = null;
+    errdefer if (content_type_alloc) |c| allocator.free(c);
+    if (resp.head.content_type) |ct| {
+        if (ct.len > 0) content_type_alloc = try allocator.dupe(u8, ct);
+    }
+    return .{
+        .status = status,
+        .body = try out.toOwnedSlice(allocator),
+        .content_type = if (content_type_alloc) |c| c else "",
+        .status_alloc = status_alloc,
+        .content_type_alloc = content_type_alloc,
+    };
 }
 
 /// Monotonic nanoseconds (kube.monotonicNowNs — the same clock the
@@ -974,11 +1043,75 @@ test "backend listSandboxes maps Pod items to containers; sleep/wake refuse" {
     defer runtime.Runtime.freeContainersAlloc(testing.allocator, rows);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
     try std.testing.expectEqualStrings("sb-1", rows[0].id);
-    try std.testing.expectEqualStrings("Running", rows[0].state);
-    try std.testing.expectEqualStrings("Pending", rows[1].state);
+    // Pod phases are normalized into runsc's lowercase status
+    // vocabulary — the reconcile classifier compares against "running".
+    try std.testing.expectEqualStrings("running", rows[0].state);
+    try std.testing.expectEqualStrings("pending", rows[1].state);
 
     // checkpoint/restore are gVisor host features the cluster path
     // does not expose: a loud Unsupported, never a silent success.
     try std.testing.expectError(error.UnsupportedByCluster, b.checkpoint("sb-1"));
     try std.testing.expectError(error.UnsupportedByCluster, b.restore("sb-1"));
+}
+
+test "backend createBundle maps the standalone default rootfs to the cluster image" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "cluster-image", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    const b = backend(&rt);
+    // The shared callers default the rootfs argument to "" or the
+    // standalone staged path: both mean the configured cluster image
+    // (K8E_SANDBOX_IMAGE), never a host filesystem path as the Pod
+    // image.
+    try b.createBundle("sb-1", "");
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[0], "\"image\":\"cluster-image\"") != null);
+    // The create sequence replays its last canned responses: POST +
+    // the Running poll again.
+    try b.createBundle("sb-1", config.default_rootfs);
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[2], "\"image\":\"cluster-image\"") != null);
+    // An explicit image override rides through unchanged.
+    try b.createBundle("sb-1", "registry.example/agent:v1");
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[4], "\"image\":\"registry.example/agent:v1\"") != null);
+}
+
+test "reconcile.collect reads a healthy cluster Actor as zero drift" {
+    const reconcile = @import("reconcile.zig");
+    const state = @import("state.zig");
+
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[{"metadata":{"name":"ac-000001"},"status":{"phase":"Running"}}]}
+    );
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const worker_id = try store.createWorker(2, 0);
+    defer testing.allocator.free(worker_id);
+    const scheduled = try store.scheduleActor("t", "agent", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    // A running Actor whose Pod lists Running must read as matched:
+    // the Pod phase is normalized into runsc's lowercase status
+    // vocabulary, or every healthy cluster Actor reports as drift.
+    const report = try reconcile.collect(testing.allocator, &store, backend(&rt));
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), report.items.len);
 }

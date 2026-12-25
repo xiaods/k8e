@@ -115,12 +115,52 @@ pub const WorkbenchResponse = struct {
 
 pub const Container = struct { id: []const u8, state: []const u8 };
 
+/// Maps a numeric HTTP status code to its reason phrase — the shared
+/// WorkbenchResponse.status contract, so both workbench proxies
+/// (standalone runsc exec and cluster pod network) present the same
+/// status-line shape. Common codes map to their phrases as static
+/// strings; any other valid code keeps its numeric value (a bare code
+/// is a legal HTTP status line) in a caller-owned allocation.
+pub fn statusPhraseFromCode(allocator: std.mem.Allocator, code: []const u8, alloc_out: *?[]u8) ![]const u8 {
+    const known = [_]struct { code: []const u8, status: []const u8 }{
+        .{ .code = "100", .status = "100 Continue" },
+        .{ .code = "101", .status = "101 Switching Protocols" },
+        .{ .code = "200", .status = "200 OK" },
+        .{ .code = "201", .status = "201 Created" },
+        .{ .code = "202", .status = "202 Accepted" },
+        .{ .code = "204", .status = "204 No Content" },
+        .{ .code = "301", .status = "301 Moved Permanently" },
+        .{ .code = "302", .status = "302 Found" },
+        .{ .code = "400", .status = "400 Bad Request" },
+        .{ .code = "401", .status = "401 Unauthorized" },
+        .{ .code = "403", .status = "403 Forbidden" },
+        .{ .code = "404", .status = "404 Not Found" },
+        .{ .code = "405", .status = "405 Method Not Allowed" },
+        .{ .code = "409", .status = "409 Conflict" },
+        .{ .code = "422", .status = "422 Unprocessable Content" },
+        .{ .code = "429", .status = "429 Too Many Requests" },
+        .{ .code = "500", .status = "500 Internal Server Error" },
+        .{ .code = "502", .status = "502 Bad Gateway" },
+        .{ .code = "503", .status = "503 Service Unavailable" },
+    };
+    for (known) |entry| {
+        if (std.mem.eql(u8, code, entry.code)) return entry.status;
+    }
+    const owned = try std.fmt.allocPrint(allocator, "{s}", .{code});
+    alloc_out.* = owned;
+    return owned;
+}
+
 /// The Worker seam both runtimes implement (KIP-35 D4): the Actor
 /// lifecycle operations the core service performs, as a vtable so the
 /// routes, warm pool, and reconciliation drive either the standalone
 /// runsc driver (Runtime) or the cluster driver (ClusterRuntime)
 /// without knowing which one is attached. Types from Runtime
 /// (StopOutcome, Container, WorkbenchResponse) are the shared contract.
+/// The inventory's state words share runsc's vocabulary (lowercase:
+/// "running", "stopped", ...) — the cluster backend normalizes Pod
+/// phases into it, so reconciliation classifies both backends the same
+/// way.
 pub const Backend = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
@@ -614,36 +654,7 @@ pub const Runtime = struct {
     }
 
     fn statusFromCode(self: *Runtime, code: []const u8, alloc_out: *?[]u8) ![]const u8 {
-        // Common codes map to their reason phrases as static strings;
-        // any other valid code keeps its numeric value (a bare code is
-        // a legal HTTP status line) in a caller-owned allocation.
-        const known = [_]struct { code: []const u8, status: []const u8 }{
-            .{ .code = "100", .status = "100 Continue" },
-            .{ .code = "101", .status = "101 Switching Protocols" },
-            .{ .code = "200", .status = "200 OK" },
-            .{ .code = "201", .status = "201 Created" },
-            .{ .code = "202", .status = "202 Accepted" },
-            .{ .code = "204", .status = "204 No Content" },
-            .{ .code = "301", .status = "301 Moved Permanently" },
-            .{ .code = "302", .status = "302 Found" },
-            .{ .code = "400", .status = "400 Bad Request" },
-            .{ .code = "401", .status = "401 Unauthorized" },
-            .{ .code = "403", .status = "403 Forbidden" },
-            .{ .code = "404", .status = "404 Not Found" },
-            .{ .code = "405", .status = "405 Method Not Allowed" },
-            .{ .code = "409", .status = "409 Conflict" },
-            .{ .code = "422", .status = "422 Unprocessable Content" },
-            .{ .code = "429", .status = "429 Too Many Requests" },
-            .{ .code = "500", .status = "500 Internal Server Error" },
-            .{ .code = "502", .status = "502 Bad Gateway" },
-            .{ .code = "503", .status = "503 Service Unavailable" },
-        };
-        for (known) |entry| {
-            if (std.mem.eql(u8, code, entry.code)) return entry.status;
-        }
-        const owned = try std.fmt.allocPrint(self.allocator, "{s}", .{code});
-        alloc_out.* = owned;
-        return owned;
+        return statusPhraseFromCode(self.allocator, code, alloc_out);
     }
 
     /// runsc list — the Worker's sandbox inventory (used for
@@ -753,9 +764,9 @@ pub const Runtime = struct {
             errdefer allocator.free(id_dup);
             const state_dup = allocator.dupe(u8, state) catch return error.OutOfMemory;
             errdefer allocator.free(state_dup);
-            rows.append(self.allocator, .{ .id = id_dup, .state = state_dup }) catch return error.OutOfMemory;
+            rows.append(allocator, .{ .id = id_dup, .state = state_dup }) catch return error.OutOfMemory;
         }
-        return rows.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+        return rows.toOwnedSlice(allocator) catch return error.OutOfMemory;
     }
 
     /// Frees a listSandboxes inventory.
