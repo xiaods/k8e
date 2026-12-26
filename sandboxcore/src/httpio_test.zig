@@ -242,3 +242,18 @@ test "readRequest returns null for empty connection" {
     const req = try httpio.readRequest(allocator, rf.file.handle);
     try testing.expect(req == null);
 }
+
+test "formatResponseHeader accumulates the full HTTP head" {
+    var buf: [4096]u8 = undefined;
+
+    const plain = try httpio.formatResponseHeader(&buf, "200 OK", "application/json", 42, null, null);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 42\r\nConnection: close\r\n\r\n", plain);
+
+    const redirect = try httpio.formatResponseHeader(&buf, "302 Found", "text/html", 0, null, "/w/ac-1/chat");
+    try testing.expectEqualStrings("HTTP/1.1 302 Found\r\nContent-Type: text/html\r\nLocation: /w/ac-1/chat\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", redirect);
+
+    // HEAD keeps the upstream representation length even though the
+    // body sent on the wire is empty.
+    const head = try httpio.formatResponseHeader(&buf, "200 OK", "text/html", 0, 4096, null);
+    try testing.expectEqualStrings("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n", head);
+}

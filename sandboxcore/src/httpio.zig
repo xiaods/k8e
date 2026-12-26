@@ -19,6 +19,27 @@ const std = @import("std");
 /// takes small JSON payloads for now; raise when file transfer moves here.
 pub const maxRequestBodyBytes: usize = 8 * 1024 * 1024;
 
+/// Formats a complete HTTP/1.1 response head into `buf`, returning the
+/// exact slice written (every append accumulates onto the previous
+/// bytes). Put here — rather than next to main's raw-fd writeAll — so
+/// the header composition is host-portable and unit-testable.
+pub fn formatResponseHeader(
+    buf: []u8,
+    status: []const u8,
+    content_type: []const u8,
+    body_len: usize,
+    content_length: ?u64,
+    location: ?[]const u8,
+) ![]const u8 {
+    var used: usize = 0;
+    used += (try std.fmt.bufPrint(buf[used..], "HTTP/1.1 {s}\r\nContent-Type: {s}\r\n", .{ status, content_type })).len;
+    if (location) |loc| {
+        used += (try std.fmt.bufPrint(buf[used..], "Location: {s}\r\n", .{loc})).len;
+    }
+    used += (try std.fmt.bufPrint(buf[used..], "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{content_length orelse body_len})).len;
+    return buf[0..used];
+}
+
 pub const Error = error{
     ReadFailed,
     TooLarge,

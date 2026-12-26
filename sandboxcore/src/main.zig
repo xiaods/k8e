@@ -429,11 +429,7 @@ fn writeResponse(client_fd: i32, status: []const u8, content_type: []const u8, b
 
 fn writeResponseEx(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8, content_length: ?u64, location: ?[]const u8) !void {
     var header_buf: [4096]u8 = undefined;
-    var header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\n", .{ status, content_type }) catch return error.WriteFailed;
-    if (location) |loc| {
-        header = std.fmt.bufPrint(header_buf[header.len..], "Location: {s}\r\n", .{loc}) catch return error.WriteFailed;
-    }
-    header = std.fmt.bufPrint(header_buf[header.len..], "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{content_length orelse body.len}) catch return error.WriteFailed;
+    const header = httpio.formatResponseHeader(&header_buf, status, content_type, body.len, content_length, location) catch return error.WriteFailed;
     try writeAll(client_fd, header);
     try writeAll(client_fd, body);
 }
