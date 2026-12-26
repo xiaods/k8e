@@ -5,14 +5,13 @@ existing conformant Kubernetes cluster. D2 revision: **no embedded
 control plane** — the operator brings a cluster, the controller
 installs onto it.
 
-**Status:** the install surface is complete (kube client,
-ClusterRuntime, manifests, controller image), but the service-side
-runtime switch — `main.zig` selecting `ClusterRuntime` from
-`K8E_SANDBOX_KUBE_API` — is **not wired yet**. Until that lands, a
-cluster-configured controller exits with `ClusterModeNotWired` instead
-of silently running the standalone runtime inside a Pod: green
-readiness with no Kubernetes lifecycle behind it is exactly the wrong
-signal. The manifests are the install surface the wiring PR completes.
+**Status:** the install surface and the service-side runtime switch are
+complete: `main.zig` selects `ClusterRuntime` from `K8E_SANDBOX_KUBE_API`
+through the `runtime.Backend` seam, so Actor routes, warm pool,
+reconciliation and the workbench proxy drive Pod-per-Actor over the
+Kubernetes API. Unset → standalone runsc, unchanged; set → cluster Pod
+backend. Cluster mode alpha limitations (shared workbench token,
+plaintext Pod-network hop, no UID pinning) are documented below.
 
 ## Prerequisites
 
@@ -98,26 +97,26 @@ The install creates:
   pods labeled `k8e-sandbox/client: "true"` (same namespace) — see the
   auth limitation below
 
-Until the wiring lands, the controller Pod restarts with
-`ClusterModeNotWired` in its logs; that is the expected state, not a
-manifest bug.
+With `K8E_SANDBOX_KUBE_API` set, the controller Pod starts against the
+cluster and serves the fleet API; a restart loop with
+`ClusterModeNotWired` is no longer expected (check the API server
+connectivity, SA token/CA and RuntimeClass instead).
 
 ## How it differs from standalone
 
 | | standalone | cluster |
 |---|---|---|
-| sandbox isolation | runsc subprocess, direct | Pod per Actor, RuntimeClass gvisor (wired next) |
-| exec | runsc exec | sandboxd HTTP on the Pod IP (:2024) (wired next) |
+| sandbox isolation | runsc subprocess, direct | Pod per Actor, RuntimeClass gvisor |
+| exec | runsc exec | sandboxd HTTP on the Pod IP (:2024) |
 | sleep/wake | runsc checkpoint/restore | not in alpha (delete + recreate) |
+| workbench | in-sandbox curl to :8796 | HTTP to Pod IP:8796 (bearer in `privileged_headers`) |
 | config | env/flags, no cluster | `K8E_SANDBOX_KUBE_API` + SA token/CA |
 
-The client seam already understands the cluster env: `K8E_SANDBOX_KUBE_API`
-unset → `configFromEnv` returns null and the service runs standalone;
-set → the kube client is configured from the env plus the mounted
-ServiceAccount token and CA (see `kube.zig configFromEnv`). What is not
-wired yet is the service-side switch that hands Actor lifecycle
-operations to `ClusterRuntime` — the controller refuses a
-cluster-configured start until it is.
+`K8E_SANDBOX_KUBE_API` unset → `configFromEnv` returns null and the
+service runs standalone; set → the kube client is configured from the
+env plus the mounted ServiceAccount token and CA (`kube.zig
+configFromEnv`), and the service-side switch hands Actor lifecycle
+operations to `ClusterRuntime` through `runtime.Backend`.
 
 ## The workbench token
 
@@ -136,6 +135,21 @@ reach :8796, not just one. One mitigation holds in alpha:
 - :8796 stays **pod-internal** — never exposed through a Service or a
   port mapping (the manifests do not expose it).
 
+With the cluster Worker switch (`K8E_SANDBOX_KUBE_API`), the `/w/{id}/`
+proxy rides the Pod network: the controller uses plaintext HTTP to
+`<pod-ip>:8796` with the shared bearer in `Authorization`, and sets
+`privileged_headers` plus `.redirect_behavior = .unhandled` so redirects
+are neither followed nor leak the bearer to another host. The workbench
+port has no TLS; confidentiality on this new hop is provided **only at
+the network layer**: a CNI that enforces NetworkPolicy must restrict
+:8796 ingress to the controller Pod, Pod IPs must not be reachable from
+untrusted workloads, and :8796 must stay pod-internal. The shipped
+ingress NetworkPolicy filters only the controller's :7024, not this hop
+— omitting a Service for :8796 does not encrypt it. Without an enforcing
+CNI, any workload able to reach Pod IPs on :8796 can observe the bearer
+and workbench request data. TLS/mTLS on the workbench hop and per-pod
+tokens are cluster-GA items.
+
 Known alpha limitations (recorded in KIP-35): the shared value reaches
 Actor-controlled code through the in-sandbox curl argv (a follow-up
 moves it into a curl config file), any rootfs the Worker API boots
@@ -146,8 +160,9 @@ and a rotation story are the cluster-GA hardening items.
 
 ## Alpha limitations
 
-- The service-side runtime switch is not wired: the controller fail-fasts
-  with `ClusterModeNotWired` under cluster config (see Status above).
+- The service-side runtime switch (`K8E_SANDBOX_KUBE_API`) selects the
+  Pod backend; the controller → Pod IP:8796 workbench hop is plaintext
+  and relies on the network-layer restriction described above.
 - One replica, `strategy: Recreate` (no leader election; a rolling
   update must not run two controllers with separate state files).
 - No CRDs and no volume: the Actor registry lives in

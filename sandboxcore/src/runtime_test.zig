@@ -325,7 +325,7 @@ test "stop answers gone when runsc list confirms and drops sandbox files" {
     defer allocator.free(dir);
     // No `containers` marker: runsc list prints nothing, so kill +
     // delete are confirmed gone and the Actor-owned files are removed.
-    try std.testing.expectEqual(runtime.Runtime.StopOutcome.gone, try rt.stop("ac-000012"));
+    try std.testing.expectEqual(runtime.StopOutcome.gone, try rt.stop("ac-000012"));
 
     const calls = try fake.calls();
     defer {
@@ -363,7 +363,7 @@ test "stop answers present when the container still lists" {
     // the record-keeping caller must keep the Actor. stop answers
     // .present and leaves the Actor-owned files in place.
     try fake.failOn("kill");
-    try std.testing.expectEqual(runtime.Runtime.StopOutcome.present, try rt.stop("ac-000013"));
+    try std.testing.expectEqual(runtime.StopOutcome.present, try rt.stop("ac-000013"));
 
     var buf: [512]u8 = undefined;
     const dir_c = runtime.cstr(&buf, dir) orelse return error.BundleWriteFailed;
@@ -391,6 +391,36 @@ test "listSandboxes skips the runsc list header row" {
     try std.testing.expectEqual(@as(usize, 1), containers.len);
     try std.testing.expectEqualStrings("ac-000015", containers[0].id);
     try std.testing.expectEqualStrings("running", containers[0].state);
+}
+
+test "listSandboxesAlloc honors the caller's allocator" {
+    const base = try testBase(allocator, "list-caller-alloc");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    const sb_root = try std.fmt.allocPrint(allocator, "{s}/sandboxes", .{base});
+    defer allocator.free(sb_root);
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), sb_root, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    try fake.setContainers("ac-000016 4321 running\nac-000017 4322 stopped\n");
+    // A caller allocator distinct from the Runtime's: every row byte —
+    // the backing array and both strings — must come from it (the
+    // Backend vtable's inventory contract), and the release must use
+    // the same one. Mixing allocators here is allocation mismatch (UB),
+    // which the testing allocator catches as an invalid free/resize.
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const rows = try rt.listSandboxesAlloc(arena.allocator());
+    defer runtime.Runtime.freeContainersAlloc(arena.allocator(), rows);
+    try std.testing.expectEqual(@as(usize, 2), rows.len);
+    try std.testing.expectEqualStrings("ac-000016", rows[0].id);
+    try std.testing.expectEqualStrings("running", rows[0].state);
+    try std.testing.expectEqualStrings("ac-000017", rows[1].id);
+    try std.testing.expectEqualStrings("stopped", rows[1].state);
 }
 
 test "spawn failure is recorded with its own kind, not an exit code" {

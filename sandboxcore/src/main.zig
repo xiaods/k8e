@@ -31,6 +31,7 @@ const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const httpio = @import("httpio.zig");
 const state = @import("state.zig");
+const cluster_runtime = @import("cluster_runtime.zig");
 const kube = @import("kube.zig");
 
 /// syscallErrno decodes a raw std.os.linux syscall result into its errno,
@@ -51,7 +52,10 @@ fn syscallErrno(rc: anytype) ?std.posix.E {
     // through @enumFromInt.
     const Errno = std.posix.E;
     const Backing = @typeInfo(Errno).@"enum".tag_type;
-    return @fromBackingInt(@intCast(@as(Backing, @intCast(-signed))));
+    // @enumFromInt with an explicit @as on the backing type: portable
+    // across the two supported Zig versions (0.17 renamed the builtin
+    // that used to do this directly).
+    return @enumFromInt(@as(Backing, @intCast(-signed)));
 }
 
 /// parseIPv4 parses a dotted-quad address into the big-endian u32 the raw
@@ -124,18 +128,63 @@ pub fn main() !void {
     };
     defer store.deinit();
 
-    // Cluster configuration is honored by the client seam (kube.zig
-    // configFromEnv), but the service-side Worker switch — main selecting
-    // ClusterRuntime from K8E_SANDBOX_KUBE_API — is not wired yet (KIP-35
-    // D4 follow-up). A cluster-configured start must fail loudly here
-    // instead of silently running the standalone runtime inside the Pod:
-    // green readiness with no Kubernetes lifecycle behind it is exactly
-    // the wrong signal the cluster install must not send.
-    if (try kube.configFromEnv(allocator)) |cfg| {
-        var cluster_cfg = cfg;
-        std.log.err("K8E_SANDBOX_KUBE_API is set but cluster mode is not wired into this build; refusing to start the standalone runtime under a cluster configuration", .{});
-        cluster_cfg.deinit(allocator);
-        return error.ClusterModeNotWired;
+    // The service-side Worker switch (KIP-35 D4): K8E_SANDBOX_KUBE_API
+    // set → cluster mode (Pod-per-Actor over the k8s API); unset →
+    // standalone (runsc subprocesses). One seam, two backends — the
+    // routes, warm pool, and reconciliation drive either through
+    // runtime.Backend.
+    var threaded_rt = std.Io.Threaded.init(allocator, .{});
+    defer threaded_rt.deinit();
+
+    // The workbench credential the /w/{id}/ proxy presents (cluster:
+    // injected from the k8e-sandbox-workbench Secret; standalone: the
+    // operator's env — the same value the sandbox launchers inject).
+    var workbench_token: []const u8 = "";
+    if (std.c.getenv("K8E_SANDBOX_WORKBENCH_TOKEN")) |tok| {
+        const t = std.mem.sliceTo(tok, 0);
+        if (t.len >= 16) workbench_token = try allocator.dupe(u8, t);
+    }
+    defer if (workbench_token.len > 0) allocator.free(workbench_token);
+
+    // The sandbox image cluster Actors run (the standalone path stages
+    // rootfs tarballs through /v1/images instead).
+    var cluster_image: []const u8 = "ghcr.io/xiaods/k8e-sandbox:latest";
+    if (std.c.getenv("K8E_SANDBOX_IMAGE")) |img| {
+        const v = std.mem.sliceTo(img, 0);
+        if (v.len > 0) cluster_image = try allocator.dupe(u8, v);
+    }
+    defer if (!std.mem.eql(u8, cluster_image, "ghcr.io/xiaods/k8e-sandbox:latest")) allocator.free(cluster_image);
+
+    var cluster_cfg: ?kube.Config = try kube.configFromEnv(allocator);
+    // ClusterRuntime (and the connection threads that receive its
+    // Backend) holds pointers to these transports for the entire
+    // serving lifetime: they must be owned by main, not the startup
+    // block below.
+    var http_transport: ?kube.HttpTransport = null;
+    var exec_transport: ?kube.HttpTransport = null;
+    var rt_cluster: ?cluster_runtime.ClusterRuntime = null;
+    if (cluster_cfg) |*cfg| {
+        // The API-server transport (bearer = the mounted ServiceAccount
+        // token, CA = the mounted cluster CA).
+        http_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), cfg.*);
+        // The sandboxd transport: an empty server makes the path the
+        // full URL (http://<pod-ip>:2024/exec).
+        var sandboxd_cfg = cfg.*;
+        sandboxd_cfg.server = try allocator.dupe(u8, "");
+        exec_transport = kube.HttpTransport.init(allocator, threaded_rt.io(), sandboxd_cfg);
+        rt_cluster = cluster_runtime.ClusterRuntime.init(
+            allocator,
+            http_transport.?.transport(),
+            exec_transport.?.transport(),
+            cfg.*,
+            cluster_image,
+            workbench_token,
+            config.runsc_timeout_ns,
+        );
+        // The workbench credential the proxies present (the Secret's
+        // value — the launchers inject the same into each sandbox).
+        rt_cluster.?.workbench_token = workbench_token;
+        std.log.info("cluster worker runtime ready (api: {s}, namespace: {s}, image: {s})", .{ cfg.server, cfg.namespace, cluster_image });
     }
 
     // Standalone Worker runtime (KIP-35 Phase 1): drives the gVisor
@@ -143,8 +192,6 @@ pub fn main() !void {
     // is resolved lazily (flag/env/conventional install/PATH), so this
     // never fails short of allocation; Actor routes answer 502 when a
     // sandbox operation itself cannot run.
-    var threaded_rt = std.Io.Threaded.init(allocator, .{});
-    defer threaded_rt.deinit();
     var rt = runtime.Runtime.init(allocator, threaded_rt.io(), config.sandbox_root, null, config.runsc_timeout_ns) catch |err| {
         std.log.err("runtime init failed: {s}", .{@errorName(err)});
         return err;
@@ -220,7 +267,8 @@ pub fn main() !void {
             continue;
         }
         const client_fd_i32: i32 = @intCast(accepted);
-        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, &rt, &st, client_fd_i32 }) catch {
+        const active_backend: runtime.Backend = if (rt_cluster) |*c| cluster_runtime.backend(c) else rt.backend();
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, active_backend, &st, client_fd_i32 }) catch {
             _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
             continue;
         };
@@ -242,16 +290,16 @@ fn ignoreSigpipe() void {
     if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
 }
 
-fn handleConn(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, st: *images.Stager, client_fd: i32) void {
+fn handleConn(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, st: *images.Stager, client_fd: i32) void {
     defer _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd)));
-    handleRequest(allocator, store, rt, st, client_fd) catch |err| {
+    handleRequest(allocator, store, backend, st, client_fd) catch |err| {
         std.log.err("request error: {s}", .{@errorName(err)});
     };
 }
 
 const persist_failed_body = "{\"error\":\"state persist failed; mutation not committed\"}";
 
-fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime, st: *images.Stager, client_fd: i32) !void {
+fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, st: *images.Stager, client_fd: i32) !void {
     const maybe = httpio.readRequest(allocator, client_fd) catch |err| switch (err) {
         error.TooLarge => {
             try writeResponse(client_fd, "413 Payload Too Large", "application/json", "{\"error\":\"request too large\"}");
@@ -266,15 +314,16 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.routeWithQuery(allocator, store, rt, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs());
+    var resp = api.routeWithQuery(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs());
     defer {
         if (resp.owned) allocator.free(resp.body);
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
+        if (resp.owned_location) |l| allocator.free(l);
     }
 
     if (!resp.mutated) {
-        try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+        try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         return;
     }
 
@@ -287,7 +336,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime
     switch (persistStore(allocator, store)) {
         .committed, .current => {
             resp.releaseRollback(allocator);
-            try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+            try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         },
         .failed => {
             rollbackMutation(store, &resp);
@@ -375,8 +424,12 @@ fn writeAll(fd: i32, bytes: []const u8) !void {
 /// Kept out of httpio.zig so that module stays host-portable for tests
 /// (sandboxd is linux-only and writes via raw syscalls, same as here).
 fn writeResponse(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    return writeResponseEx(client_fd, status, content_type, body, null, null);
+}
+
+fn writeResponseEx(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8, content_length: ?u64, location: ?[]const u8) !void {
     var header_buf: [4096]u8 = undefined;
-    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
+    const header = httpio.formatResponseHeader(&header_buf, status, content_type, body.len, content_length, location) catch return error.WriteFailed;
     try writeAll(client_fd, header);
     try writeAll(client_fd, body);
 }

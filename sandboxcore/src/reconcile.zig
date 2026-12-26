@@ -75,14 +75,14 @@ fn freeDriftFields(allocator: std.mem.Allocator, item: Drift) void {
 /// Collects the drift between the store's Actor inventory and runsc's
 /// container list. Both authorities are read once each, so the report is
 /// a consistent pair of snapshots rather than a mid-flight interleaving.
-pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.Runtime) Error!Report {
+pub fn collect(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend) Error!Report {
     const actors = store.actorStatuses(allocator) catch return error.OutOfMemory;
     defer state.Store.freeActorStatuses(allocator, actors);
-    const containers = rt.listSandboxes() catch |err| switch (err) {
+    const containers = backend.listSandboxes(allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.RunscFailed,
     };
-    defer rt.freeContainers(containers);
+    defer runtime.Runtime.freeContainersAlloc(allocator, containers);
 
     var items = std.ArrayList(Drift).initCapacity(allocator, 0) catch return error.OutOfMemory;
     errdefer {
@@ -195,25 +195,34 @@ pub fn collect(allocator: std.mem.Allocator, store: *state.Store, rt: *runtime.R
 /// dropping a possibly-live container.
 ///
 /// Stopping is destructive, so each healable item's premise is
-/// re-verified against a fresh inventory snapshot before acting:
-/// collect's snapshot predates its runsc list, and a lifecycle
-/// transition landing in between (a create whose record append missed
-/// the snapshot but whose container made the list) would otherwise
-/// read as an orphan and kill a live, owned sandbox. Items whose
+/// re-verified under the Actor's lifecycle gate against a fresh status
+/// snapshot before acting: collect's snapshot predates its runsc list,
+/// and a lifecycle transition landing in between (a create whose record
+/// append missed the snapshot but whose container made the list, or a
+/// wake restoring a container under the gate) would otherwise read as an
+/// orphan/stale container and kill a live, owned sandbox. Items whose
 /// premise no longer holds stay unhealed with no runsc call issued.
-pub fn heal(rt: *runtime.Runtime, store: *state.Store, report: Report) Error!Report {
-    const fresh = store.actorStatuses(rt.allocator) catch return error.OutOfMemory;
-    defer state.Store.freeActorStatuses(rt.allocator, fresh);
+pub fn heal(backend: runtime.Backend, store: *state.Store, report: Report) Error!Report {
     var healed: usize = 0;
     var unhealed: usize = 0;
     for (report.items) |item| switch (item.kind) {
         .sandbox_missing, .sandbox_not_running => unhealed += 1,
         .unexpected_container, .orphan_container => {
-            if (!premiseHolds(fresh, item)) {
+            // Re-check the premise under the Actor's lifecycle gate:
+            // wake holds the same gate while restoring a container, so
+            // a stop between a pre-loop snapshot and the heal could
+            // kill a live restored sandbox. Taking a fresh status
+            // snapshot inside the gate for each item also closes the
+            // window created by earlier items' stops.
+            store.lockActor(item.container_id);
+            defer store.unlockActor(item.container_id);
+            const current = store.actorStatuses(store.allocator) catch return error.OutOfMemory;
+            defer state.Store.freeActorStatuses(store.allocator, current);
+            if (!premiseHolds(current, item)) {
                 unhealed += 1;
                 continue;
             }
-            const outcome = rt.stop(item.container_id) catch |err| switch (err) {
+            const outcome = backend.stop(item.container_id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
                     // runsc list failed mid-heal: cannot prove the
@@ -225,7 +234,7 @@ pub fn heal(rt: *runtime.Runtime, store: *state.Store, report: Report) Error!Rep
             };
             switch (outcome) {
                 .gone => {
-                    rt.removeSandboxFiles(item.container_id);
+                    backend.removeSandboxFiles(item.container_id);
                     healed += 1;
                 },
                 // The container still lists: the stop did not land, and
@@ -252,7 +261,7 @@ fn premiseHolds(fresh: []state.Store.ActorStatus, item: Drift) bool {
     };
 }
 
-fn findContainer(containers: []runtime.Runtime.Container, id: []const u8) ?*const runtime.Runtime.Container {
+fn findContainer(containers: []runtime.Container, id: []const u8) ?*const runtime.Container {
     for (containers) |*row| {
         if (std.mem.eql(u8, row.id, id)) return row;
     }

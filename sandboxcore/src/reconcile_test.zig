@@ -44,7 +44,7 @@ test "collect reports a running Actor whose sandbox is gone" {
     defer rt.deinit();
 
     // No containers marker: runsc list prints nothing.
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), report.items.len);
     try std.testing.expectEqual(reconcile.Kind.sandbox_missing, report.items[0].kind);
@@ -66,9 +66,9 @@ test "collect counts policy-needing drift as unhealed" {
     var rt = try runtimeFor(fake, base, &threaded);
     defer rt.deinit();
 
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
-    const healed = try reconcile.heal(&rt, &store, report);
+    const healed = try reconcile.heal(rt.backend(), &store, report);
     // healed reuses the items slice: deinit once, via report.
     try std.testing.expectEqual(@as(usize, 0), healed.healed);
     try std.testing.expectEqual(@as(usize, 1), healed.unhealed);
@@ -88,7 +88,7 @@ test "collect reports a running Actor whose container is not running" {
     defer rt.deinit();
 
     try fake.setContainers("ac-000001 4321 stopped\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), report.items.len);
     try std.testing.expectEqual(reconcile.Kind.sandbox_not_running, report.items[0].kind);
@@ -113,7 +113,7 @@ test "collect reports a container past a sleeping Actor" {
 
     // The post-checkpoint container still lists: stale.
     try fake.setContainers("ac-000001 4321 stopped\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), report.items.len);
     try std.testing.expectEqual(reconcile.Kind.unexpected_container, report.items[0].kind);
@@ -135,7 +135,7 @@ test "collect reports an orphan container" {
     // The Actor's container is accounted for; ac-999999 belongs to no
     // Actor at all.
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), report.items.len);
     try std.testing.expectEqual(reconcile.Kind.orphan_container, report.items[0].kind);
@@ -156,7 +156,7 @@ test "a matched state reports no drift" {
     defer rt.deinit();
 
     try fake.setContainers("ac-000001 4321 running\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), report.items.len);
 }
@@ -180,9 +180,9 @@ test "heal stops an orphan container and removes its files" {
     // drift is the orphan.
     try rt.createBundle("ac-999999", "/opt/k8e-sandbox/images/default");
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
-    const healed = try reconcile.heal(&rt, &store, report);
+    const healed = try reconcile.heal(rt.backend(), &store, report);
     try std.testing.expectEqual(@as(usize, 1), healed.healed);
     try std.testing.expectEqual(@as(usize, 0), healed.unhealed);
 
@@ -224,7 +224,7 @@ test "heal does not stop a container that became owned after collect" {
     // created-then-started interleaving (record appended after the
     // snapshot, container started before the list) reads as orphan.
     try fake.setContainers("ac-000001 4321 running\nac-000002 2222 running\n");
-    const report = try reconcile.collect(allocator, &store, &rt);
+    const report = try reconcile.collect(allocator, &store, rt.backend());
     defer report.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), report.items.len);
     try std.testing.expectEqual(reconcile.Kind.orphan_container, report.items[0].kind);
@@ -236,7 +236,7 @@ test "heal does not stop a container that became owned after collect" {
     defer allocator.free(scheduled.worker_id);
     try std.testing.expectEqualStrings("ac-000002", scheduled.id);
 
-    const healed = try reconcile.heal(&rt, &store, report);
+    const healed = try reconcile.heal(rt.backend(), &store, report);
     try std.testing.expectEqual(@as(usize, 0), healed.healed);
     try std.testing.expectEqual(@as(usize, 1), healed.unhealed);
 
@@ -264,7 +264,7 @@ test "a failing runsc list refuses to reconcile" {
     var rt = try runtimeFor(fake, base, &threaded);
     defer rt.deinit();
 
-    try std.testing.expectError(error.RunscFailed, reconcile.collect(allocator, &store, &rt));
+    try std.testing.expectError(error.RunscFailed, reconcile.collect(allocator, &store, rt.backend()));
 }
 
 test "POST /v1/reconcile heals through the route" {
@@ -282,7 +282,7 @@ test "POST /v1/reconcile heals through the route" {
 
     // One orphan to heal, plus the Actor's own container accounted for.
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const resp = api.route(allocator, &store, &rt, null, "POST", "/v1/reconcile", "", 0);
+    const resp = api.route(allocator, &store, rt.backend(), null, "POST", "/v1/reconcile", "", 0);
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"healed\":1") != null);
@@ -305,7 +305,7 @@ test "GET /v1/reconcile reports without healing" {
     defer rt.deinit();
 
     try fake.setContainers("ac-000001 4321 running\nac-999999 1111 running\n");
-    const resp = api.route(allocator, &store, &rt, null, "GET", "/v1/reconcile", "", 0);
+    const resp = api.route(allocator, &store, rt.backend(), null, "GET", "/v1/reconcile", "", 0);
     defer if (resp.owned) allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"healed\":0") != null);

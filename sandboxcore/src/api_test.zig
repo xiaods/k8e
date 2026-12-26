@@ -148,7 +148,7 @@ test "workbench proxy 404s an unknown Actor before invoking runsc" {
     var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), "/tmp/k8e-wb-404", "runsc", 10_000_000_000);
     defer rt.deinit();
 
-    var resp = api.route(testing.allocator, &h.store, &rt, null, "GET", "/w/ac-999999/", "", 0);
+    var resp = api.route(testing.allocator, &h.store, rt.backend(), null, "GET", "/w/ac-999999/", "", 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("404 Not Found", resp.status);
 }
@@ -171,7 +171,7 @@ test "workbench proxy refuses a tenantless warm Actor before invoking runsc" {
     defer testing.allocator.free(scheduled.id);
     defer testing.allocator.free(scheduled.worker_id);
 
-    var resp = api.route(testing.allocator, &store, &rt, null, "GET", "/w/ac-000001/", "", 0);
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/w/ac-000001/", "", 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("403 Forbidden", resp.status);
 }
@@ -194,7 +194,7 @@ test "workbench proxy passes through status, content type, query, and body" {
     defer testing.allocator.free(scheduled.id);
     defer testing.allocator.free(scheduled.worker_id);
 
-    var resp = api.routeWithQuery(testing.allocator, &store, &rt, null, "POST", "/w/ac-000001/chat", "hello-body", false, "next=/a?b=1", 0);
+    var resp = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "POST", "/w/ac-000001/chat", "hello-body", false, "next=/a?b=1", 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("202 Accepted", resp.status);
     try testing.expectEqualStrings("text/plain", resp.content_type);
@@ -672,7 +672,7 @@ test "POST /v1/warm-pool/claim binds a warm Actor" {
 
     // Warm the pool through the runtime (two running Actors).
     const cfg = warm_pool.Config{ .size = 2 };
-    _ = try warm_pool.ensure(testing.allocator, &store, &rt, cfg, 100);
+    _ = try warm_pool.ensure(testing.allocator, &store, rt.backend(), cfg, 100);
 
     const resp = api.route(testing.allocator, &store, null, null, "POST", "/v1/warm-pool/claim", "{\"tenantId\":\"tenant-a\",\"name\":\"agent-a\",\"image\":\"\"}", 200);
     defer if (resp.owned) testing.allocator.free(resp.body);
@@ -705,14 +705,14 @@ test "POST /v1/warm-pool/reconcile tops up and reports" {
     testing.allocator.free(wid);
 
     // Default size is 1: the pass starts one warm Actor.
-    const resp = api.route(testing.allocator, &store, &rt, null, "POST", "/v1/warm-pool/reconcile", "", 100);
+    const resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/warm-pool/reconcile", "", 100);
     defer if (resp.owned) testing.allocator.free(resp.body);
     try std.testing.expect(std.mem.eql(u8, resp.status, "200 OK"));
     try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"started\":1") != null);
     try std.testing.expect(resp.mutated);
 
     // A second pass is a no-op (the pool is at size).
-    const resp2 = api.route(testing.allocator, &store, &rt, null, "POST", "/v1/warm-pool/reconcile", "", 200);
+    const resp2 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/warm-pool/reconcile", "", 200);
     defer if (resp2.owned) testing.allocator.free(resp2.body);
     try std.testing.expect(std.mem.indexOf(u8, resp2.body, "\"started\":0") != null);
 }

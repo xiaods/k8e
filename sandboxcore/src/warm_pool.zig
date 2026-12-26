@@ -97,7 +97,7 @@ pub fn isReservedName(name: []const u8) bool {
 pub fn ensure(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: *runtime.Runtime,
+    backend: runtime.Backend,
     config: Config,
     now_secs: i64,
 ) Error!usize {
@@ -143,39 +143,46 @@ pub fn ensure(
         // a running container under the warming marker forever
         // (invisible to claim, count, and reclaim alike).
         const ready_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ warm_prefix, now_secs }) catch {
-            rt.removeSandboxFiles(scheduled.id);
+            backend.removeSandboxFiles(scheduled.id);
             _ = store.deleteActor(scheduled.id) catch {};
             return error.OutOfMemory;
         };
         defer allocator.free(ready_name);
         const recovery_name = std.fmt.allocPrint(allocator, "{s}{d}", .{ recovery_prefix, now_secs }) catch {
-            rt.removeSandboxFiles(scheduled.id);
+            backend.removeSandboxFiles(scheduled.id);
             _ = store.deleteActor(scheduled.id) catch {};
             return error.OutOfMemory;
         };
         defer allocator.free(recovery_name);
         const rootfs = if (config.image.len > 0) config.image else rootfs_config.default_rootfs;
-        rt.createBundle(scheduled.id, rootfs) catch |err| {
+        backend.createBundle(scheduled.id, rootfs) catch |err| {
+            if (err == error.PodCleanupIncomplete) {
+                // A Pod may still exist: keep the reservation under the
+                // recovery marker — never claimable, never pool-reclaimed
+                // — so reconciliation can reclaim it.
+                _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
+                continue;
+            }
             // No container was created: remove partial bundle files
             // and the warming reservation (it must not linger as a
             // claimable-looking running record, and must not count
             // toward the pool target), then keep topping up — a bad
             // image fails every Actor the same way and the shortfall
             // reports it. OOM still cleans up before propagating.
-            rt.removeSandboxFiles(scheduled.id);
+            backend.removeSandboxFiles(scheduled.id);
             _ = store.deleteActor(scheduled.id) catch {};
             if (err == error.OutOfMemory) return error.OutOfMemory;
             continue;
         };
-        rt.start(scheduled.id) catch |err| {
+        backend.start(scheduled.id) catch |err| {
             // The container may exist: only release the scheduling
             // slot once its absence is confirmed gone. If it cannot
             // be confirmed, keep the record tracked for Worker
             // reconciliation under the recovery marker — never
             // claimable, never pool-reclaimed.
-            const gone = (rt.stop(scheduled.id) catch null) == .gone;
+            const gone = (backend.stop(scheduled.id) catch null) == .gone;
             if (gone) {
-                rt.removeSandboxFiles(scheduled.id);
+                backend.removeSandboxFiles(scheduled.id);
                 _ = store.deleteActor(scheduled.id) catch {};
             } else {
                 _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
@@ -190,9 +197,9 @@ pub fn ensure(
         // once gone, else retain under the recovery marker) so a
         // running Actor is never stranded under the warming marker.
         if (!(store.bindActor(scheduled.id, "", ready_name, now_secs) catch false)) {
-            const gone = (rt.stop(scheduled.id) catch null) == .gone;
+            const gone = (backend.stop(scheduled.id) catch null) == .gone;
             if (gone) {
-                rt.removeSandboxFiles(scheduled.id);
+                backend.removeSandboxFiles(scheduled.id);
                 _ = store.deleteActor(scheduled.id) catch {};
             } else {
                 _ = store.bindActor(scheduled.id, "", recovery_name, now_secs) catch {};
@@ -275,7 +282,7 @@ pub fn claim(store: *state.Store, tenant_id: []const u8, name: []const u8, now_s
 pub fn reclaim(
     allocator: std.mem.Allocator,
     store: *state.Store,
-    rt: *runtime.Runtime,
+    backend: runtime.Backend,
     config: Config,
     now_secs: i64,
 ) Error!usize {
@@ -299,12 +306,12 @@ pub fn reclaim(
         defer state.freeActorFields(store.allocator, cur);
         if (!std.mem.eql(u8, cur.status, state.actor_running) or !isWarm(cur.tenant_id, cur.name)) continue;
         if (now_secs - cur.last_transition_at < config.idle_ttl_secs) continue;
-        const outcome = rt.stop(row.id) catch |err| switch (err) {
+        const outcome = backend.stop(row.id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => continue, // unverified: keep the Actor for the next pass
         };
         if (outcome == .present) continue; // still live: keep tracking
-        rt.removeSandboxFiles(row.id);
+        backend.removeSandboxFiles(row.id);
         _ = store.deleteActor(row.id) catch continue;
         reclaimed += 1;
     }

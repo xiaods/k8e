@@ -34,7 +34,7 @@ test "ensure tops the pool up to size with running warm Actors" {
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
     defer rt.deinit();
 
-    const started = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    const started = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
     try std.testing.expectEqual(pool_config.size, started);
 
     // Every pool Actor is running, tenant-less and warm-marked.
@@ -74,8 +74,8 @@ test "ensure is idempotent at size" {
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
     defer rt.deinit();
 
-    _ = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
-    const second = try warm_pool.ensure(allocator, &store, &rt, pool_config, 200);
+    _ = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
+    const second = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 200);
     try std.testing.expectEqual(@as(usize, 0), second);
 }
 
@@ -91,7 +91,7 @@ test "claim binds the oldest warm Actor to the tenant" {
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
     defer rt.deinit();
 
-    _ = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    _ = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
 
     const claimed = (try warm_pool.claim(&store, "tenant-a", "agent-a", 200)).?;
     defer allocator.free(claimed);
@@ -127,13 +127,13 @@ test "reclaim drops warm Actors past the TTL" {
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
     defer rt.deinit();
 
-    _ = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    _ = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
 
     // Nothing is idle past the TTL yet (aged 0 < 900).
-    try std.testing.expectEqual(@as(usize, 0), try warm_pool.reclaim(allocator, &store, &rt, pool_config, 200));
+    try std.testing.expectEqual(@as(usize, 0), try warm_pool.reclaim(allocator, &store, rt.backend(), pool_config, 200));
 
     // Past the TTL: both warm Actors go (stop + file removal + delete).
-    const reclaimed = try warm_pool.reclaim(allocator, &store, &rt, pool_config, 100 + pool_config.idle_ttl_secs + 1);
+    const reclaimed = try warm_pool.reclaim(allocator, &store, rt.backend(), pool_config, 100 + pool_config.idle_ttl_secs + 1);
     try std.testing.expectEqual(@as(usize, 2), reclaimed);
     try std.testing.expectEqual(@as(usize, 0), try warm_pool.countForTest(&store));
 
@@ -162,13 +162,13 @@ test "a claimed Actor is never reclaimed" {
     var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
     defer rt.deinit();
 
-    _ = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    _ = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
     const claimed = (try warm_pool.claim(&store, "tenant-a", "agent-a", 200)).?;
     defer allocator.free(claimed);
 
     // Way past the TTL: only the pool's remaining warm Actor goes; the
     // claimed session stays.
-    const reclaimed = try warm_pool.reclaim(allocator, &store, &rt, pool_config, 100 + pool_config.idle_ttl_secs + 1);
+    const reclaimed = try warm_pool.reclaim(allocator, &store, rt.backend(), pool_config, 100 + pool_config.idle_ttl_secs + 1);
     try std.testing.expectEqual(@as(usize, 1), reclaimed);
     try std.testing.expectEqual(state.ActorState.running, store.actorState(claimed));
 }
@@ -202,7 +202,7 @@ test "failed warm start rolls back without leaving a claimable record" {
     // no container, so each reservation is removed entirely: nothing
     // started, nothing claimable, no record left behind.
     try fake.failOn("start");
-    const started = try warm_pool.ensure(allocator, &store, &rt, pool_config, 100);
+    const started = try warm_pool.ensure(allocator, &store, rt.backend(), pool_config, 100);
     try std.testing.expectEqual(@as(usize, 0), started);
     try std.testing.expectEqual(@as(usize, 0), try warm_pool.countForTest(&store));
     try std.testing.expect((try warm_pool.claim(&store, "t", "n", 200)) == null);
@@ -231,7 +231,7 @@ test "allocation failure around startup never strands a warming Actor" {
         defer rt.deinit();
 
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
-        const started = warm_pool.ensure(failing.allocator(), &store, &rt, pool_config, 100) catch |err| blk: {
+        const started = warm_pool.ensure(failing.allocator(), &store, rt.backend(), pool_config, 100) catch |err| blk: {
             try std.testing.expectEqual(error.OutOfMemory, err);
             break :blk null;
         };
