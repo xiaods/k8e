@@ -31,14 +31,38 @@ const thread_count: u32 = 4;
 const background_actors: usize = 1000;
 const workers: u32 = 2;
 const worker_capacity: u32 = 100_000;
-const ramp_target: usize = 10_000;
+const ramp_target: usize = 50_000;
 const ramp_step: usize = 500;
+
+/// Per-thread totals, updated with atomics (no shared mutable state: the
+/// per-op sample approach proved unreliable under contention).
+/// Histogram buckets in nanoseconds (upper bounds). Suspend/resume
+/// latency is pillar 2's sub-second target, so the resolution is dense
+/// below 1 ms and coarse above it.
+const hist_buckets = [_]u64{
+    25_000,    50_000,    100_000,   250_000,
+    500_000,   750_000,   1_000_000, 1_500_000,
+    2_000_000, 3_000_000, 5_000_000, 10_000_000,
+};
+const hist_len = hist_buckets.len + 1; // +1 for the overflow bucket
 
 /// Per-thread totals, updated with atomics (no shared mutable state: the
 /// per-op sample approach proved unreliable under contention).
 const ThreadStats = struct {
     lifecycles: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     mutations: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// sleep/wake latency histograms (nanosecond buckets above): the
+    /// pillar-2 distribution, not just the average.
+    sleep_hist: [hist_len]std.atomic.Value(u64) = blk: {
+        var init: [hist_len]std.atomic.Value(u64) = undefined;
+        for (&init) |*b| b.* = std.atomic.Value(u64).init(0);
+        break :blk init;
+    },
+    wake_hist: [hist_len]std.atomic.Value(u64) = blk: {
+        var init: [hist_len]std.atomic.Value(u64) = undefined;
+        for (&init) |*b| b.* = std.atomic.Value(u64).init(0);
+        break :blk init;
+    },
     /// Total nanoseconds spent inside store mutations (schedule + sleep +
     /// wake + delete, including drain deletes), excluding snapshot renders.
     mutate_nanos: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -123,12 +147,21 @@ pub fn main() !void {
     var total_mutations: u64 = 0;
     var total_mutate_nanos: u64 = 0;
     var total_snapshot_nanos: u64 = 0;
+    // Loop-initialized: the array-repeat operator's spacing rules
+    // differ between the two supported Zig versions (the repo's gates
+    // use the same shape).
+    var total_sleep_hist: [hist_len]u64 = undefined;
+    var total_wake_hist: [hist_len]u64 = undefined;
+    for (&total_sleep_hist) |*b| b.* = 0;
+    for (&total_wake_hist) |*b| b.* = 0;
     var longest_worker_ns: u64 = 0;
     for (&stats) |*s| {
         total_lifecycles += s.lifecycles.load(.monotonic);
         total_mutations += s.mutations.load(.monotonic);
         total_mutate_nanos += s.mutate_nanos.load(.monotonic);
         total_snapshot_nanos += s.snapshot_nanos.load(.monotonic);
+        for (&total_sleep_hist, &s.sleep_hist) |*t, *h| t.* += h.load(.monotonic);
+        for (&total_wake_hist, &s.wake_hist) |*t, *h| t.* += h.load(.monotonic);
         longest_worker_ns = @max(longest_worker_ns, s.elapsed_nanos);
     }
     // Rates divide by the longest worker span (start through its final
@@ -141,6 +174,11 @@ pub fn main() !void {
     std.debug.print("  store mutations      : {d:>10}  ({d:.0}/s)\n", .{ total_mutations, @as(f64, @floatFromInt(total_mutations)) / wall_secs });
     std.debug.print("  avg mutation latency : {d:>10.4} ms\n", .{@as(f64, @floatFromInt(total_mutate_nanos)) / @as(f64, @floatFromInt(total_mutations)) / 1e6});
     std.debug.print("  avg snapshot latency : {d:>10.4} ms  (per mutation, O(store size))\n", .{@as(f64, @floatFromInt(total_snapshot_nanos)) / @as(f64, @floatFromInt(total_mutations)) / 1e6});
+    // The pillar-2 distribution: the store-side suspend/resume latency
+    // (the runsc checkpoint/restore itself is Spike C's measurement).
+    std.debug.print("\nsuspend/resume latency (store-side; runsc itself measured in Spike C):\n", .{});
+    printHist("  sleep P50/P95/P99", &total_sleep_hist);
+    printHist("  wake  P50/P95/P99", &total_wake_hist);
 
     // ── Phase B: growth ramp with snapshot cost curve ──
     std.debug.print("\n-- Phase B: growth ramp (snapshot cost vs store size) --\n", .{});
@@ -168,6 +206,55 @@ pub fn main() !void {
     std.debug.print("  ramp total: {d} creates in {d:.2}s ({d:.0} creates/s incl. snapshots)\n", .{ created, ramp_ns / 1e9, @as(f64, @floatFromInt(created)) / (ramp_ns / 1e9) });
 
     std.debug.print("\nBaseline note: every mutation pays a full-state JSON render (O(store\nsize)); the dedicated control plane (pillar 3) replaces this with an\nincremental, high-churn path. These numbers are the baseline.\n", .{});
+}
+
+/// Prints a histogram's P50/P95/P99 in milliseconds.
+fn printHist(label: []const u8, hist: *const [hist_len]u64) void {
+    var total: u64 = 0;
+    for (hist) |c| total += c;
+    if (total == 0) {
+        std.debug.print("{s}: (no samples)\n", .{label});
+        return;
+    }
+    var p50: f64 = 0;
+    var p95: f64 = 0;
+    var p99: f64 = 0;
+    var cumulative: u64 = 0;
+    var seen_p50 = false;
+    var seen_p95 = false;
+    for (hist, 0..) |c, i| {
+        if (c == 0) continue;
+        cumulative += c;
+        const upper_ms: f64 = if (i < hist_buckets.len)
+            @as(f64, @floatFromInt(hist_buckets[i])) / 1e6
+        else
+            @as(f64, @floatFromInt(hist_buckets[hist_buckets.len - 1])) / 1e6 * 2.0;
+        if (!seen_p50 and cumulative * 100 >= total * 50) {
+            p50 = upper_ms;
+            seen_p50 = true;
+        }
+        if (!seen_p95 and cumulative * 100 >= total * 95) {
+            p95 = upper_ms;
+            seen_p95 = true;
+        }
+        if (cumulative * 100 >= total * 99) {
+            p99 = upper_ms;
+            break;
+        }
+    }
+    std.debug.print("{s}: {d:>7.3} / {d:>7.3} / {d:>7.3} ms  ({d} samples)\n", .{ label, p50, p95, p99, total });
+}
+
+/// Records one latency sample into the histogram (nanosecond buckets).
+fn recordLatency(hist: *[hist_len]std.atomic.Value(u64), nanos: u64) void {
+    var bucket: usize = hist_buckets.len; // overflow by default
+    for (hist_buckets, 0..) |bound, i| {
+        if (nanos <= bound) {
+            bucket = i;
+            break;
+        }
+    }
+    _ = hist[bucket].fetchAdd(1, .monotonic);
 }
 
 /// Renders one snapshot, timing it into snapshot_nanos. Returns false
@@ -275,6 +362,7 @@ fn lifecycleLoop(io: std.Io, store: *state.Store, stats: *ThreadStats, seed: u64
             return;
         };
         t1 = std.Io.Timestamp.now(io, .awake);
+        recordLatency(&stats.sleep_hist, @intCast(t1.nanoseconds - t0.nanoseconds));
         _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
         _ = stats.mutations.fetchAdd(1, .monotonic);
         if (!snapshotTimed(io, store, stats)) {
@@ -288,6 +376,8 @@ fn lifecycleLoop(io: std.Io, store: *state.Store, stats: *ThreadStats, seed: u64
             failWorker(io, store, stats, &ids, pending);
             return;
         };
+        t1 = std.Io.Timestamp.now(io, .awake);
+        recordLatency(&stats.wake_hist, @intCast(t1.nanoseconds - t0.nanoseconds));
         t1 = std.Io.Timestamp.now(io, .awake);
         _ = stats.mutate_nanos.fetchAdd(@intCast(t1.nanoseconds - t0.nanoseconds), .monotonic);
         _ = stats.mutations.fetchAdd(1, .monotonic);

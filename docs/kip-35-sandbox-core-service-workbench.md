@@ -310,6 +310,21 @@ apiserver/etcd/kubelet.
   conversation transport itself (browser WebSocket → workbench) remains
   open question 4 — this proxy is the HTTP plane the workbench UI and
   its API ride on.
+- Stress benchmark extended — **delivered 2026-12-26** (pillar 2/3
+  data): the control-plane stress run now reports the suspend/resume
+  latency DISTRIBUTION (P50/P95/P99 histograms, not just the average)
+  and the growth ramp reaches 50k Actors. Numbers (macOS arm64,
+  ReleaseFast, 4 threads, 10s): Phase A 1039 lifecycles/s (4155
+  mutations/s), sleep P50/P95/P99 = 0.5/1.5/2.0 ms, wake identical —
+  the store-side suspend/resume cost is ~three orders of magnitude
+  below pillar 2's sub-second target (that target is runsc
+  checkpoint/restore itself, measured in Spike C; this proves the
+  control plane does not add a visible tax). Phase B: the snapshot
+  render scales linearly — 1.5 ms @ 10k Actors, 7.2 ms @ 50k (7.7 MB),
+  ~8.4k creates/s including snapshots at 50k. The O(store-size)
+  snapshot remains the pillar-3 motivator: at 50k Actors every mutation
+  pays a 7 ms render, which is exactly the dedicated-plane case.
+
 - Workbench token — **delivered 2026-12-23, runtime-injected** (the
   `/w/{id}/` proxy's authentication, #712): the embedded workbench
   requires a bearer token (LOOPX_WORKBENCH_TOKEN, >= 16 chars). The
