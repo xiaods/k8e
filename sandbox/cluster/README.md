@@ -5,14 +5,13 @@ existing conformant Kubernetes cluster. D2 revision: **no embedded
 control plane** — the operator brings a cluster, the controller
 installs onto it.
 
-**Status:** the install surface is complete (kube client,
-ClusterRuntime, manifests, controller image), but the service-side
-runtime switch — `main.zig` selecting `ClusterRuntime` from
-`K8E_SANDBOX_KUBE_API` — is **not wired yet**. Until that lands, a
-cluster-configured controller exits with `ClusterModeNotWired` instead
-of silently running the standalone runtime inside a Pod: green
-readiness with no Kubernetes lifecycle behind it is exactly the wrong
-signal. The manifests are the install surface the wiring PR completes.
+**Status:** the install surface and the service-side runtime switch are
+complete: `main.zig` selects `ClusterRuntime` from `K8E_SANDBOX_KUBE_API`
+through the `runtime.Backend` seam, so Actor routes, warm pool,
+reconciliation and the workbench proxy drive Pod-per-Actor over the
+Kubernetes API. Unset → standalone runsc, unchanged; set → cluster Pod
+backend. Cluster mode alpha limitations (shared workbench token,
+plaintext Pod-network hop, no UID pinning) are documented below.
 
 ## Prerequisites
 
@@ -98,26 +97,26 @@ The install creates:
   pods labeled `k8e-sandbox/client: "true"` (same namespace) — see the
   auth limitation below
 
-Until the wiring lands, the controller Pod restarts with
-`ClusterModeNotWired` in its logs; that is the expected state, not a
-manifest bug.
+With `K8E_SANDBOX_KUBE_API` set, the controller Pod starts against the
+cluster and serves the fleet API; a restart loop with
+`ClusterModeNotWired` is no longer expected (check the API server
+connectivity, SA token/CA and RuntimeClass instead).
 
 ## How it differs from standalone
 
 | | standalone | cluster |
 |---|---|---|
-| sandbox isolation | runsc subprocess, direct | Pod per Actor, RuntimeClass gvisor (wired next) |
-| exec | runsc exec | sandboxd HTTP on the Pod IP (:2024) (wired next) |
+| sandbox isolation | runsc subprocess, direct | Pod per Actor, RuntimeClass gvisor |
+| exec | runsc exec | sandboxd HTTP on the Pod IP (:2024) |
 | sleep/wake | runsc checkpoint/restore | not in alpha (delete + recreate) |
+| workbench | in-sandbox curl to :8796 | HTTP to Pod IP:8796 (bearer in `privileged_headers`) |
 | config | env/flags, no cluster | `K8E_SANDBOX_KUBE_API` + SA token/CA |
 
-The client seam already understands the cluster env: `K8E_SANDBOX_KUBE_API`
-unset → `configFromEnv` returns null and the service runs standalone;
-set → the kube client is configured from the env plus the mounted
-ServiceAccount token and CA (see `kube.zig configFromEnv`). What is not
-wired yet is the service-side switch that hands Actor lifecycle
-operations to `ClusterRuntime` — the controller refuses a
-cluster-configured start until it is.
+`K8E_SANDBOX_KUBE_API` unset → `configFromEnv` returns null and the
+service runs standalone; set → the kube client is configured from the
+env plus the mounted ServiceAccount token and CA (`kube.zig
+configFromEnv`), and the service-side switch hands Actor lifecycle
+operations to `ClusterRuntime` through `runtime.Backend`.
 
 ## The workbench token
 

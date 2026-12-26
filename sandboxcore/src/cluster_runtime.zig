@@ -81,11 +81,12 @@ fn createBundleThunk(ctx: *anyopaque, id: []const u8, rootfs: []const u8) anyerr
         // a wait/reclaim failure can leave a Pod behind. The Backend
         // owns rollback of its own create so the caller's
         // .nothing_created rollback (which only removes local bundle
-        // files) stays valid. Delete and confirm absence within the
-        // wait budget; if absence cannot be confirmed, signal
-        // PodCleanupIncomplete so the caller retains Actor tracking.
-        self.delete(id) catch {};
+        // files) stays valid. One wait budget covers both the DELETE
+        // round trip and the removal wait; if absence cannot be
+        // confirmed, signal PodCleanupIncomplete so the caller retains
+        // Actor tracking.
         const deadline = monotonicNow() +| self.wait_timeout_ns;
+        self.deleteWithDeadline(id, deadline) catch {};
         self.waitForRemoval(id, deadline) catch return error.PodCleanupIncomplete;
         return err;
     };
@@ -100,13 +101,14 @@ fn startThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
 
 fn stopThunk(ctx: *anyopaque, id: []const u8) anyerror!runtime.StopOutcome {
     const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
-    try self.delete(id);
     // A 200/202 only means Kubernetes accepted deletion, not that the
     // Pod is gone: the shared stop contract answers .gone only once
-    // absence is confirmed (404). If the budget expires, return the
-    // error so callers retain tracking instead of dropping ownership
-    // while the Pod still exists.
+    // absence is confirmed (404). One wait budget covers both the
+    // DELETE round trip and the removal wait; if it expires, return
+    // the error so callers retain tracking instead of dropping
+    // ownership while the Pod still exists.
     const deadline = monotonicNow() +| self.wait_timeout_ns;
+    try self.deleteWithDeadline(id, deadline);
     try self.waitForRemoval(id, deadline);
     return .gone;
 }
@@ -181,7 +183,34 @@ fn workbenchThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8,
     // plain HTTP request to <ip>:8796 with the shared bearer.
     const ip = try podIP(self, id);
     defer self.allocator.free(ip);
-    return workbenchOverPodNetwork(self.allocator, self.workbench_token, ip, method, path, body);
+    var resp = try workbenchOverPodNetwork(self.allocator, self.workbench_token, ip, method, path, body);
+    errdefer resp.deinit(self.allocator);
+    if (resp.location) |loc| {
+        const rewritten = try proxyLocation(self.allocator, id, ip, loc);
+        errdefer self.allocator.free(rewritten);
+        self.allocator.free(loc);
+        resp.location = rewritten;
+    }
+    return resp;
+}
+
+/// Rewrites a Pod workbench's Location to the /w/{id}/ proxy surface:
+/// an absolute URL to the Pod's own :8796 becomes a proxy-relative
+/// path, and an absolute path is prefixed with /w/{id}. Cross-origin
+/// destinations stay as-is so the client sees the upstream target
+/// (the bearer is never forwarded on redirects).
+fn proxyLocation(allocator: std.mem.Allocator, id: []const u8, pod_ip: []const u8, location: []const u8) ![]u8 {
+    const origin = try podURL(allocator, pod_ip, 8796, "");
+    defer allocator.free(origin);
+    var target = location;
+    if (std.mem.startsWith(u8, target, origin)) {
+        target = target[origin.len..];
+        if (target.len == 0) target = "/";
+    }
+    if (target[0] == '/') {
+        return std.fmt.allocPrint(allocator, "/w/{s}{s}", .{ id, target });
+    }
+    return allocator.dupe(u8, location);
 }
 
 /// The Pod's IP for an existing Pod (the workbench proxy's address).
@@ -261,6 +290,20 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
     }
     var redirect_buf: [2048]u8 = undefined;
     var resp = try req.receiveHead(&redirect_buf);
+    // resp.reader() calls invalidateStrings() on resp.head, clearing
+    // content_type and location to undefined: copy both (and capture
+    // the HEAD Content-Length) before reading the body.
+    var content_type_alloc: ?[]u8 = null;
+    errdefer if (content_type_alloc) |c| allocator.free(c);
+    if (resp.head.content_type) |ct| {
+        if (ct.len > 0) content_type_alloc = try allocator.dupe(u8, ct);
+    }
+    var location_alloc: ?[]u8 = null;
+    errdefer if (location_alloc) |l| allocator.free(l);
+    if (resp.head.location) |loc| {
+        if (loc.len > 0) location_alloc = try allocator.dupe(u8, loc);
+    }
+    const head_content_length = if (m == .HEAD) resp.head.content_length else null;
     var transfer_buf: [16384]u8 = undefined;
     const reader = resp.reader(&transfer_buf);
     var out = try std.ArrayList(u8).initCapacity(allocator, 0);
@@ -283,19 +326,14 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
     var status_alloc: ?[]u8 = null;
     errdefer if (status_alloc) |s| allocator.free(s);
     const status = try runtime.statusPhraseFromCode(allocator, code, &status_alloc);
-    // The head's slices point into the receive buffer: copy the
-    // Content-Type before the response (and its buffers) goes away.
-    var content_type_alloc: ?[]u8 = null;
-    errdefer if (content_type_alloc) |c| allocator.free(c);
-    if (resp.head.content_type) |ct| {
-        if (ct.len > 0) content_type_alloc = try allocator.dupe(u8, ct);
-    }
     return .{
         .status = status,
         .body = try out.toOwnedSlice(allocator),
         .content_type = if (content_type_alloc) |c| c else "",
         .status_alloc = status_alloc,
         .content_type_alloc = content_type_alloc,
+        .content_length = head_content_length,
+        .location = location_alloc,
     };
 }
 
@@ -566,7 +604,17 @@ pub const ClusterRuntime = struct {
     /// the object is finalizing asynchronously — the Pod is going away
     /// either way.
     pub fn delete(self: *ClusterRuntime, id: []const u8) !void {
-        const res = try self.client.deletePod(id, null);
+        return self.deleteRoundtrip(id, null);
+    }
+
+    /// Bounded delete for Backend cleanup: the same deadline covers
+    /// the DELETE round trip and the subsequent removal wait.
+    fn deleteWithDeadline(self: *ClusterRuntime, id: []const u8, deadline: u64) !void {
+        return self.deleteRoundtrip(id, deadline);
+    }
+
+    fn deleteRoundtrip(self: *ClusterRuntime, id: []const u8, deadline_ns: ?u64) !void {
+        const res = try self.client.deletePod(id, deadline_ns);
         defer self.allocator.free(res.body);
         switch (res.status) {
             200, 202, 404 => {}, // deleted, accepted, or already gone
@@ -1162,6 +1210,24 @@ test "podURL brackets IPv6 Pod IPs and leaves IPv4 unbracketed" {
     const v4 = try podURL(testing.allocator, "10.42.0.5", 8796, "/chat");
     defer testing.allocator.free(v4);
     try testing.expectEqualStrings("http://10.42.0.5:8796/chat", v4);
+}
+
+test "proxyLocation rewrites Pod workbench redirects to the /w/{id}/ surface" {
+    const v4 = try proxyLocation(testing.allocator, "ac-1", "10.42.0.5", "http://10.42.0.5:8796/chat?x=1");
+    defer testing.allocator.free(v4);
+    try testing.expectEqualStrings("/w/ac-1/chat?x=1", v4);
+
+    const v6 = try proxyLocation(testing.allocator, "ac-1", "fd00::1", "http://[fd00::1]:8796/");
+    defer testing.allocator.free(v6);
+    try testing.expectEqualStrings("/w/ac-1/", v6);
+
+    const path = try proxyLocation(testing.allocator, "ac-1", "10.42.0.5", "/chat");
+    defer testing.allocator.free(path);
+    try testing.expectEqualStrings("/w/ac-1/chat", path);
+
+    const external = try proxyLocation(testing.allocator, "ac-1", "10.42.0.5", "https://elsewhere.example/x");
+    defer testing.allocator.free(external);
+    try testing.expectEqualStrings("https://elsewhere.example/x", external);
 }
 
 test "backend stop requires confirmed absence before answering gone" {

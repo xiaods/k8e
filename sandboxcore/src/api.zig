@@ -73,6 +73,11 @@ pub const Response = struct {
     /// them alongside an owned body.
     owned_status: ?[]u8 = null,
     owned_content_type: ?[]u8 = null,
+    /// Upstream Content-Length for HEAD (body is empty, representation
+    /// length is meaningful); null for ordinary responses.
+    content_length: ?u64 = null,
+    /// Proxy-relative Location for 3xx responses (caller-owned).
+    owned_location: ?[]u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -635,6 +640,8 @@ pub fn routeWithQuery(
         resp.owned = true;
         resp.owned_status = wb.status_alloc;
         resp.owned_content_type = wb.content_type_alloc;
+        resp.owned_location = wb.location;
+        resp.content_length = wb.content_length;
         if (wb.content_type.len > 0) resp.content_type = wb.content_type;
         return resp;
     }

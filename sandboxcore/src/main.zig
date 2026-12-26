@@ -319,10 +319,11 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
         if (resp.owned) allocator.free(resp.body);
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
+        if (resp.owned_location) |l| allocator.free(l);
     }
 
     if (!resp.mutated) {
-        try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+        try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         return;
     }
 
@@ -335,7 +336,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
     switch (persistStore(allocator, store)) {
         .committed, .current => {
             resp.releaseRollback(allocator);
-            try writeResponse(client_fd, resp.status, resp.content_type, resp.body);
+            try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         },
         .failed => {
             rollbackMutation(store, &resp);
@@ -423,8 +424,16 @@ fn writeAll(fd: i32, bytes: []const u8) !void {
 /// Kept out of httpio.zig so that module stays host-portable for tests
 /// (sandboxd is linux-only and writes via raw syscalls, same as here).
 fn writeResponse(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8) !void {
+    return writeResponseEx(client_fd, status, content_type, body, null, null);
+}
+
+fn writeResponseEx(client_fd: i32, status: []const u8, content_type: []const u8, body: []const u8, content_length: ?u64, location: ?[]const u8) !void {
     var header_buf: [4096]u8 = undefined;
-    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ status, content_type, body.len });
+    var header = std.fmt.bufPrint(&header_buf, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\n", .{ status, content_type }) catch return error.WriteFailed;
+    if (location) |loc| {
+        header = std.fmt.bufPrint(header_buf[header.len..], "Location: {s}\r\n", .{loc}) catch return error.WriteFailed;
+    }
+    header = std.fmt.bufPrint(header_buf[header.len..], "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{content_length orelse body.len}) catch return error.WriteFailed;
     try writeAll(client_fd, header);
     try writeAll(client_fd, body);
 }

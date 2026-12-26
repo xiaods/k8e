@@ -105,11 +105,18 @@ pub const WorkbenchResponse = struct {
     /// Response, whose owner frees them).
     status_alloc: ?[]u8 = null,
     content_type_alloc: ?[]u8 = null,
+    /// Upstream Content-Length for HEAD responses (the body is empty,
+    /// but the representation length is meaningful); null otherwise.
+    content_length: ?u64 = null,
+    /// Redirect destination, already rewritten as a proxy path when
+    /// set; caller-owned and transferred to the HTTP Response.
+    location: ?[]u8 = null,
 
     pub fn deinit(self: WorkbenchResponse, allocator: std.mem.Allocator) void {
         allocator.free(self.body);
         if (self.status_alloc) |s| allocator.free(s);
         if (self.content_type_alloc) |c| allocator.free(c);
+        if (self.location) |l| allocator.free(l);
     }
 };
 
