@@ -508,6 +508,33 @@ pub fn routeWithQuery(
         if (std.mem.endsWith(u8, sub, "/wake") and std.mem.eql(u8, method, "POST")) {
             return wakeActor(allocator, store, backend, sub[0 .. sub.len - "/wake".len], now_secs);
         }
+        // Task assignment (KIP-35 Phase 1): the ledger records the goal,
+        // then the /w/{id}/ proxy attempts delivery to the embedded
+        // workbench. The ledger is the core service's record; the
+        // workbench's goal state is the execution source of truth.
+        if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "POST")) {
+            return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs);
+        }
+        if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "GET")) {
+            if (store.actorState(sub[0 .. sub.len - "/tasks".len]) == .missing) return notFound(allocator);
+            const list = store.tasksForActorJSON(allocator, sub[0 .. sub.len - "/tasks".len]) catch return oom();
+            return json("200 OK", list);
+        }
+        if (std.mem.indexOfScalar(u8, sub, '/') != null) {
+            // /v1/actors/<id>/tasks/<taskId>: a single task's record.
+            const slash = std.mem.indexOfScalar(u8, sub, '/').?;
+            const actor_id = sub[0..slash];
+            const rest = sub[slash + 1 ..];
+            if (std.mem.eql(u8, rest, "tasks")) return notFound(allocator);
+            if (std.mem.startsWith(u8, rest, "tasks/")) {
+                const task_id = rest["tasks/".len..];
+                if (std.mem.indexOfScalar(u8, task_id, '/') != null) return notFound(allocator);
+                if (store.actorState(actor_id) == .missing) return notFound(allocator);
+                if (store.getTaskJSON(allocator, task_id) catch return oom()) |record| return json("200 OK", record);
+                return notFound(allocator);
+            }
+            return notFound(allocator);
+        }
         if (std.mem.indexOfScalar(u8, sub, '/') != null) return notFound(allocator);
         if (std.mem.eql(u8, method, "GET")) {
             if (store.getActorJSON(allocator, sub) catch return oom()) |record| return json("200 OK", record);
@@ -840,6 +867,78 @@ fn createActor(
         };
         return resp;
     };
+    var resp = json("201 Created", record);
+    resp.mutated = true;
+    return resp;
+}
+
+/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
+/// attempts delivery through the workbench proxy (a fixed seam path —
+/// the workbench's goal API is loopx's to evolve; the ledger is the
+/// core service's contract). The ledger records `dispatched` before the
+/// attempt and `accepted`/`failed` after it, so a proxy failure is
+/// visible without losing the assignment.
+fn createTaskRoute(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    actor_id: []const u8,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    if (store.actorState(actor_id) == .missing) return notFound(allocator);
+    const Parsed = struct { goalText: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.goalText.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "goalText is required");
+    }
+    // Only a running Actor can take work: a sleeping Actor's workbench
+    // is not reachable (the sandbox is stopped).
+    if (store.actorState(actor_id) != .running) {
+        return errorResponse(allocator, "409 Conflict", "actor is not running; wake it before assigning work");
+    }
+    // The returned Task's fields are store-owned (the ledger holds
+    // them; store.deinit frees them) — the route must not free them.
+    const task = store.createTask(actor_id, parsed.value.goalText, now_secs) catch |err| switch (err) {
+        error.UnknownActor => return notFound(allocator),
+        error.OutOfMemory => return oom(),
+    };
+    _ = task.id;
+
+    // Delivery attempt through the proxy. The workbench's goal-draft
+    // seam is the alpha's fixed path; a transport failure marks the
+    // task failed (the ledger keeps it — retry is a new POST).
+    if (backend) |b| {
+        const fwd_body = std.fmt.allocPrint(allocator, "{{\"goalText\":\"{s}\"}}", .{parsed.value.goalText}) catch return oom();
+        defer allocator.free(fwd_body);
+        const wb_path = std.fmt.allocPrint(allocator, "/api/loopx/goal-draft", .{}) catch return oom();
+        defer allocator.free(wb_path);
+        const wb = b.workbenchRequest(allocator, actor_id, "POST", wb_path, fwd_body) catch {
+            _ = store.setTaskStatus(task.id, state.task_failed, now_secs) catch {};
+            var resp = errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed");
+            resp.mutated = true;
+            return resp;
+        };
+        defer wb.deinit(allocator);
+        if (wb.status.len >= 3 and std.mem.startsWith(u8, wb.status, "2")) {
+            _ = store.setTaskStatus(task.id, state.task_accepted, now_secs) catch {};
+        } else {
+            // The workbench answered but not with success: the ledger
+            // keeps the task as failed, and the caller sees the delivery
+            // failure (retry is a new POST).
+            _ = store.setTaskStatus(task.id, state.task_failed, now_secs) catch {};
+            const failed_record = (store.getTaskJSON(allocator, task.id) catch return oom()) orelse return oom();
+            var resp = errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed");
+            resp.mutated = true;
+            allocator.free(failed_record);
+            return resp;
+        }
+    }
+
+    const record = (store.getTaskJSON(allocator, task.id) catch return oom()) orelse return oom();
     var resp = json("201 Created", record);
     resp.mutated = true;
     return resp;

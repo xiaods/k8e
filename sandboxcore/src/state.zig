@@ -97,6 +97,37 @@ const WorkerJSON = struct {
     createdAt: i64 = 0,
 };
 
+/// A task assignment (KIP-35 Phase 1): one goal handed to an Actor's
+/// embedded workbench. The ledger is the core service's record; the
+/// workbench's own goal state is the source of truth for execution —
+/// the ledger's status tracks what the core service last observed
+/// through the /w/{id}/ proxy.
+pub const Task = struct {
+    id: []const u8,
+    actor_id: []const u8,
+    goal_text: []const u8,
+    /// dispatched (forwarded to the workbench) / accepted (workbench
+    /// acknowledged) / failed (the proxy could not deliver it). The
+    /// workbench's execution state (running/verified) is observed, not
+    /// owned, by this ledger.
+    status: []const u8,
+    created_at: i64,
+    updated_at: i64,
+};
+
+pub const task_dispatched = "dispatched";
+pub const task_accepted = "accepted";
+pub const task_failed = "failed";
+
+const TaskJSON = struct {
+    id: []const u8,
+    actorId: []const u8,
+    goalText: []const u8,
+    status: []const u8,
+    createdAt: i64 = 0,
+    updatedAt: i64 = 0,
+};
+
 const ActorJSON = struct {
     id: []const u8,
     workerId: []const u8 = "",
@@ -112,9 +143,11 @@ const StateJSON = struct {
     nextId: u64 = 1,
     nextWorkerId: u64 = 1,
     nextActorId: u64 = 1,
+    nextTaskId: u64 = 1,
     sandboxes: []RecordJSON = &.{},
     workers: []WorkerJSON = &.{},
     actors: []ActorJSON = &.{},
+    tasks: []TaskJSON = &.{},
 };
 
 /// StoreLock is a blocking lock over std.atomic.Mutex: spin on tryLock,
@@ -184,6 +217,34 @@ pub fn freeWorkerFields(allocator: std.mem.Allocator, rec: Worker) void {
 }
 
 /// freeActorFields releases the six owned strings of an Actor.
+pub fn freeTaskFields(allocator: std.mem.Allocator, rec: Task) void {
+    allocator.free(rec.id);
+    allocator.free(rec.actor_id);
+    allocator.free(rec.goal_text);
+    allocator.free(rec.status);
+}
+
+/// Appends one Task's JSON (the Actor-scoped list rendering).
+fn appendTaskJSON(out: *std.array_list.Managed(u8), rec: Task) !void {
+    var c_buf: [32]u8 = undefined;
+    const created = std.fmt.bufPrint(&c_buf, "{d}", .{rec.created_at}) catch unreachable;
+    var u_buf: [32]u8 = undefined;
+    const updated = std.fmt.bufPrint(&u_buf, "{d}", .{rec.updated_at}) catch unreachable;
+    try out.appendSlice("{\"id\":\"");
+    try appendEscapedJSON(out, rec.id);
+    try out.appendSlice("\",\"actorId\":\"");
+    try appendEscapedJSON(out, rec.actor_id);
+    try out.appendSlice("\",\"goalText\":\"");
+    try appendEscapedJSON(out, rec.goal_text);
+    try out.appendSlice("\",\"status\":\"");
+    try appendEscapedJSON(out, rec.status);
+    try out.appendSlice("\",\"createdAt\":");
+    try out.appendSlice(created);
+    try out.appendSlice(",\"updatedAt\":");
+    try out.appendSlice(updated);
+    try out.appendSlice("}");
+}
+
 pub fn freeActorFields(allocator: std.mem.Allocator, rec: Actor) void {
     allocator.free(rec.id);
     allocator.free(rec.worker_id);
@@ -245,9 +306,11 @@ pub const Store = struct {
     sandboxes: std.array_list.Managed(Sandbox),
     workers: std.array_list.Managed(Worker),
     actors: std.array_list.Managed(Actor),
+    tasks: std.array_list.Managed(Task),
     next_id: u64 = 1,
     next_worker_id: u64 = 1,
     next_actor_id: u64 = 1,
+    next_task_id: u64 = 1,
     // Monotonic count of in-memory mutations (create/delete/restore),
     // incremented inside the `mutex` critical section of each. beginSnapshot
     // stamps every snapshot with the count it reflects; the publisher only
@@ -271,6 +334,9 @@ pub const Store = struct {
             .sandboxes = std.array_list.Managed(Sandbox).init(allocator),
             .workers = std.array_list.Managed(Worker).init(allocator),
             .actors = std.array_list.Managed(Actor).init(allocator),
+            .tasks = std.array_list.Managed(Task).init(allocator),
+            .next_actor_id = 1,
+            .next_task_id = 1,
             // gates default to @splat(.{}) (each stripe StoreLock's own
             // .unlocked default).
         };
@@ -279,6 +345,8 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         for (self.sandboxes.items) |rec| freeRecordFields(self.allocator, rec);
         self.sandboxes.deinit();
+        for (self.tasks.items) |rec| freeTaskFields(self.allocator, rec);
+        self.tasks.deinit();
         for (self.workers.items) |rec| freeWorkerFields(self.allocator, rec);
         self.workers.deinit();
         for (self.actors.items) |rec| freeActorFields(self.allocator, rec);
@@ -1061,6 +1129,10 @@ pub const Store = struct {
         try out.appendSlice(next_w);
         try out.appendSlice(",\"nextActorId\":");
         try out.appendSlice(next_a);
+        var nt_buf: [32]u8 = undefined;
+        const next_t = std.fmt.bufPrint(&nt_buf, "{d}", .{self.next_task_id}) catch unreachable;
+        try out.appendSlice(",\"nextTaskId\":");
+        try out.appendSlice(next_t);
         try out.appendSlice(",\"sandboxes\":[");
         for (self.sandboxes.items, 0..) |rec, i| {
             if (i > 0) try out.append(',');
@@ -1076,8 +1148,98 @@ pub const Store = struct {
             if (i > 0) try out.append(',');
             try appendActorJSON(&out, rec);
         }
+        try out.appendSlice("],\"tasks\":[");
+        for (self.tasks.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendTaskJSON(&out, rec);
+        }
         try out.appendSlice("]}");
         return out.toOwnedSlice();
+    }
+
+    /// createTask records one task assignment against an Actor. The
+    /// Actor must exist; the task starts as `dispatched` (the caller
+    /// upgrades it after the proxy attempt). Caller frees with
+    /// freeTaskFields.
+    pub fn createTask(self: *Store, actor_id: []const u8, goal_text: []const u8, now_secs: i64) !Task {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var exists = false;
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, actor_id)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) return error.UnknownActor;
+        const id = try std.fmt.allocPrint(self.allocator, "tk-{d}", .{self.next_task_id});
+        errdefer self.allocator.free(id);
+        const owned = Task{
+            .id = id,
+            .actor_id = try self.allocator.dupe(u8, actor_id),
+            .goal_text = try self.allocator.dupe(u8, goal_text),
+            .status = try self.allocator.dupe(u8, task_dispatched),
+            .created_at = now_secs,
+            .updated_at = now_secs,
+        };
+        errdefer freeTaskFields(self.allocator, owned);
+        try self.tasks.append(owned);
+        self.next_task_id += 1;
+        self.mutations += 1;
+        return owned;
+    }
+
+    /// setTaskStatus updates one task's status (the proxy's dispatch
+    /// outcome or an observed workbench state). False when unknown.
+    pub fn setTaskStatus(self: *Store, id: []const u8, status: []const u8, now_secs: i64) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.tasks.items) |*rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                if (std.mem.eql(u8, rec.status, status)) return true;
+                const dup = try self.allocator.dupe(u8, status);
+                self.allocator.free(rec.status);
+                rec.status = dup;
+                rec.updated_at = now_secs;
+                self.mutations += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// tasksForActorJSON renders one Actor's task list (newest last).
+    /// Caller frees.
+    pub fn tasksForActorJSON(self: *Store, allocator: std.mem.Allocator, actor_id: []const u8) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var out = std.array_list.Managed(u8).init(allocator);
+        errdefer out.deinit();
+        try out.appendSlice("[");
+        var first = true;
+        for (self.tasks.items) |rec| {
+            if (!std.mem.eql(u8, rec.actor_id, actor_id)) continue;
+            if (!first) try out.append(',');
+            first = false;
+            try appendTaskJSON(&out, rec);
+        }
+        try out.appendSlice("]");
+        return out.toOwnedSlice();
+    }
+
+    /// getTaskJSON renders one task. Caller frees; null when unknown.
+    pub fn getTaskJSON(self: *Store, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.tasks.items) |rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                var out = std.array_list.Managed(u8).init(allocator);
+                errdefer out.deinit();
+                try appendTaskJSON(&out, rec);
+                return try out.toOwnedSlice();
+            }
+        }
+        return null;
     }
 
     /// fromJSON rebuilds a store from persisted state bytes. The store takes
@@ -1164,6 +1326,34 @@ pub const Store = struct {
             min_next_a = @max(min_next_a, sequentialIdSuccessor(rec.id, "ac-") orelse 1);
         }
         store.next_actor_id = @max(@max(1, parsed.value.nextActorId), min_next_a);
+
+        var min_next_t: u64 = 1;
+        for (parsed.value.tasks) |rec| {
+            const owned = blk: {
+                const id_dup = try store.allocator.dupe(u8, rec.id);
+                errdefer store.allocator.free(id_dup);
+                const actor_dup = try store.allocator.dupe(u8, rec.actorId);
+                errdefer store.allocator.free(actor_dup);
+                const goal_dup = try store.allocator.dupe(u8, rec.goalText);
+                errdefer store.allocator.free(goal_dup);
+                const status_dup = try store.allocator.dupe(u8, rec.status);
+                errdefer store.allocator.free(status_dup);
+                break :blk Task{
+                    .id = id_dup,
+                    .actor_id = actor_dup,
+                    .goal_text = goal_dup,
+                    .status = status_dup,
+                    .created_at = rec.createdAt,
+                    .updated_at = rec.updatedAt,
+                };
+            };
+            store.tasks.append(owned) catch |err| {
+                freeTaskFields(store.allocator, owned);
+                return err;
+            };
+            min_next_t = @max(min_next_t, sequentialIdSuccessor(rec.id, "tk-") orelse 1);
+        }
+        store.next_task_id = @max(@max(1, parsed.value.nextTaskId), min_next_t);
         return store;
     }
 };
