@@ -460,11 +460,14 @@ fn writeStateFile(dir: []const u8, bytes: []const u8) !void {
 
     var tmp_buf: [512]u8 = undefined;
     const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}/state.json.tmp", .{dir}, 0);
+    // The state snapshot now contains task goal text: keep it private to
+    // the service user (0600) so other local principals cannot read goals
+    // even if they can traverse the state directory.
     const fd_raw = std.os.linux.open(tmp_path, std.os.linux.O{
         .CREAT = true,
         .ACCMODE = .WRONLY,
         .TRUNC = true,
-    }, 0o644);
+    }, 0o600);
     if (syscallErrno(fd_raw) != null) return error.OpenFailed;
     const fd: i32 = @intCast(fd_raw);
     defer _ = std.os.linux.close(fd);
@@ -533,8 +536,8 @@ fn makeDirs(dir: []const u8) !void {
     while (i < dir.len) : (i += 1) {
         if (dir[i] != '/') continue;
         const prefix = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir[0..i]}, 0);
-        _ = std.os.linux.mkdir(prefix, 0o755);
+        _ = std.os.linux.mkdir(prefix, 0o700);
     }
     const full = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir}, 0);
-    _ = std.os.linux.mkdir(full, 0o755);
+    _ = std.os.linux.mkdir(full, 0o700);
 }

@@ -374,6 +374,12 @@ test "task assignment: durable ledger before delivery, and accepted outcome is i
     try testing.expectEqualStrings("500 Internal Server Error", refused.status);
     try testing.expect(refused.mutated);
     try testing.expect(refused.delivered_task_id == null);
+    // The undelivered record is marked failed, not indistinguishable from
+    // an interrupted `dispatched` delivery.
+    var undelivered = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&undelivered);
+    try testing.expectEqualStrings("200 OK", undelivered.status);
+    try testing.expect(std.mem.indexOf(u8, undelivered.body, "\"status\":\"failed\"") != null);
 
     // With persistence available, the goal is delivered and the response
     // carries the task id so a final persist failure can warn the caller.

@@ -738,3 +738,27 @@ test "setPreparedTaskStatus installs a caller buffer without allocating" {
     defer testing.allocator.free(orphan);
     try testing.expect(!store.setPreparedTaskStatus("tk-999999", orphan, 4));
 }
+
+test "deleteActor reclaims its task records and keeps other Actors' tasks" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(2, 0);
+    testing.allocator.free(wid);
+    const a = try store.scheduleActor("t", "a", 0);
+    defer testing.allocator.free(a.id);
+    defer testing.allocator.free(a.worker_id);
+    const b = try store.scheduleActor("t", "b", 0);
+    defer testing.allocator.free(b.id);
+    defer testing.allocator.free(b.worker_id);
+    const t1 = try store.createTask(a.id, "goal-a", 1);
+    const t2 = try store.createTask(b.id, "goal-b", 2);
+    _ = t1.id;
+    _ = t2.id;
+
+    try testing.expect(try store.deleteActor(a.id));
+    try testing.expectEqual(@as(usize, 1), store.tasks.items.len);
+    try testing.expectEqualStrings(b.id, store.tasks.items[0].actor_id);
+    const list = try store.tasksForActorJSON(testing.allocator, a.id);
+    defer testing.allocator.free(list);
+    try testing.expectEqualStrings("[]", list);
+}

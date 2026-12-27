@@ -997,14 +997,6 @@ fn createTaskRoute(
     // seam is the alpha's fixed path; a transport failure marks the
     // task failed (the ledger keeps it — retry is a new POST).
     if (backend) |b| {
-        // Make the `dispatched` ledger record durable BEFORE the
-        // irreversible workbench delivery: a persist failure must not
-        // leave a goal delivered with no recoverable record.
-        if (persist) |p| {
-            if (!p(allocator, store)) {
-                return mutated(errorResponse(allocator, "500 Internal Server Error", "state persist failed; task not delivered"));
-            }
-        }
         // Prepare both terminal-status buffers and the post-acceptance
         // warning body before delivery so no allocation can fail after
         // the workbench has acted on the goal. The store takes ownership
@@ -1017,6 +1009,18 @@ fn createTaskRoute(
         var failed_used = false;
         defer if (!failed_used) allocator.free(failed_buf);
         accepted_warning = std.fmt.allocPrint(allocator, "{{\"error\":\"workbench accepted the goal; task response could not be completed; do not resubmit\",\"taskId\":\"{s}\"}}", .{task.id}) catch return mutated(oom());
+
+        // Make the `dispatched` ledger record durable BEFORE the
+        // irreversible workbench delivery: a persist failure must not
+        // leave a goal delivered with no recoverable record. Mark the
+        // record `failed` when the gate refuses delivery, so a later
+        // snapshot cannot publish an unsent task as `dispatched`.
+        if (persist) |p| {
+            if (!p(allocator, store)) {
+                if (store.setPreparedTaskStatus(task.id, failed_buf, now_secs)) failed_used = true;
+                return mutated(errorResponse(allocator, "500 Internal Server Error", "state persist failed; task not delivered"));
+            }
+        }
 
         // Serialize the decoded goal, never interpolate it raw between
         // JSON quotes: quotes, backslashes and newlines must reach the

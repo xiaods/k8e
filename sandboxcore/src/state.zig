@@ -901,6 +901,18 @@ pub const Store = struct {
             if (std.mem.eql(u8, rec.id, id)) {
                 _ = self.actors.orderedRemove(i);
                 freeActorFields(self.allocator, rec);
+                // Tasks belong to the Actor's assignment history: reclaim
+                // them with the Actor so deleted Actors cannot grow the
+                // shared snapshot without bound.
+                var ti: usize = 0;
+                while (ti < self.tasks.items.len) {
+                    if (std.mem.eql(u8, self.tasks.items[ti].actor_id, id)) {
+                        freeTaskFields(self.allocator, self.tasks.items[ti]);
+                        _ = self.tasks.orderedRemove(ti);
+                    } else {
+                        ti += 1;
+                    }
+                }
                 self.mutations += 1;
                 return true;
             }
