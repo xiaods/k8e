@@ -633,6 +633,26 @@ test "workbenchRequest treats a nonzero curl exit as transport failure" {
     try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
 }
 
+test "workbenchRequestObserved reports 200 even when curl exits nonzero" {
+    const base = try testBase(allocator, "wb-exit-observed");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Curl wrote a 200 status line but exited 18 (truncated body).
+    try fake.setExecStdout("partial\n200 text/plain");
+    try fake.setExitCode(18);
+    var observed: u16 = 0;
+    const wb = try rt.backend().workbenchRequestObserved(allocator, "ac-000001", "POST", "/api/loopx/goal-draft", "{}", &observed);
+    defer wb.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), observed);
+    try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+}
+
 test "workbenchRequestObserved keeps a parsed 200 when response buffering fails" {
     const base = try testBase(allocator, "wb-observed");
     defer allocator.free(base);

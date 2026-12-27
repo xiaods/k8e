@@ -398,6 +398,8 @@ test "task assignment: durable ledger before delivery, and accepted outcome is i
 }
 
 const ObservedAcceptBackend = struct {
+    fail: bool = true,
+
     fn backend(self: *ObservedAcceptBackend) runtime.Backend {
         return .{ .ctx = self, .vtable = &.{
             .createBundle = failCreateBundle,
@@ -428,18 +430,21 @@ const ObservedAcceptBackend = struct {
         return error.Unsupported;
     }
     fn observedWb(
-        _: *anyopaque,
-        _: std.mem.Allocator,
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
         _: []const u8,
         _: []const u8,
         _: []const u8,
         _: []const u8,
         observed: ?*u16,
     ) anyerror!runtime.WorkbenchResponse {
+        const self: *ObservedAcceptBackend = @ptrCast(@alignCast(ctx));
         // The workbench accepted the goal (200), but copying its
-        // Content-Type or body failed afterwards.
+        // Content-Type or body failed afterwards (or curl exited nonzero
+        // with a 200 status line, leaving the local 502 fallback).
         if (observed) |o| o.* = 200;
-        return error.OutOfMemory;
+        if (self.fail) return error.OutOfMemory;
+        return .{ .status = "502 Bad Gateway", .body = try allocator.dupe(u8, "partial") };
     }
 };
 
@@ -460,6 +465,29 @@ test "task assignment: observed 200 with a buffering failure is not recorded as 
     try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
     try testing.expect(std.mem.indexOf(u8, resp.body, "do not resubmit") != null);
     try testing.expect(std.mem.indexOf(u8, resp.body, "tk-1") != null);
+
+    var one = api.route(testing.allocator, &store, custom.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"accepted\"") != null);
+}
+
+test "task assignment: observed 200 with a 502 fallback status is not recorded as failed" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    var custom = ObservedAcceptBackend{ .fail = false };
+
+    var resp = api.route(testing.allocator, &store, custom.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+    try testing.expect(resp.mutated);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "do not resubmit") != null);
 
     var one = api.route(testing.allocator, &store, custom.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
     defer freeResp(&one);

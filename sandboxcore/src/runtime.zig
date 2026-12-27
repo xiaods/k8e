@@ -649,27 +649,30 @@ pub const Runtime = struct {
         // allocations transfers to the caller with the response.
         errdefer if (status_alloc) |s| self.allocator.free(s);
         errdefer if (content_type_alloc) |c| self.allocator.free(c);
-        // A nonzero curl exit is a transport failure: never accept a
-        // (possibly partial) body's suffix as a successful status.
-        // Completed HTTP error responses exit 0 under curl (no --fail),
-        // so their status codes still pass through below.
-        if (result.exit_code == 0) {
-            if (std.mem.lastIndexOfScalar(u8, result.stdout, '\n')) |split| {
-                const suffix = std.mem.trim(u8, result.stdout[split + 1 ..], " \r\n");
-                const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
-                const code = suffix[0..space];
-                if (validHttpCode(code)) {
-                    // Record the observed status BEFORE the fallible copies
-                    // below: a buffering failure must not look like a failed
-                    // delivery to the caller.
-                    if (observed_code) |o| o.* = std.fmt.parseInt(u16, code, 10) catch 0;
-                    body_slice = result.stdout[0..split];
-                    status = try self.statusFromCode(code, &status_alloc);
-                    const ct = std.mem.trim(u8, suffix[space..], " \r\n");
-                    if (ct.len > 0) {
-                        content_type_alloc = try self.allocator.dupe(u8, ct);
-                        content_type = content_type_alloc.?;
-                    }
+        const suffix_split = std.mem.lastIndexOfScalar(u8, result.stdout, '\n');
+        const suffix = if (suffix_split) |split|
+            std.mem.trim(u8, result.stdout[split + 1 ..], " \r\n")
+        else
+            "";
+        const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
+        const code = suffix[0..space];
+        const valid_code = validHttpCode(code);
+        // Curl can exit nonzero (e.g. 18 on a truncated body) after the
+        // workbench already sent a 200 status line. Record any valid status
+        // before the exit-code gate and before the fallible copies below,
+        // so a buffering/transport error is not mistaken for a failed
+        // delivery; body and status-phrase handling stay behind the gate.
+        if (observed_code) |o| {
+            o.* = if (valid_code) (std.fmt.parseInt(u16, code, 10) catch 0) else 0;
+        }
+        if (result.exit_code == 0 and valid_code) {
+            if (suffix_split) |split| {
+                body_slice = result.stdout[0..split];
+                status = try self.statusFromCode(code, &status_alloc);
+                const ct = std.mem.trim(u8, suffix[space..], " \r\n");
+                if (ct.len > 0) {
+                    content_type_alloc = try self.allocator.dupe(u8, ct);
+                    content_type = content_type_alloc.?;
                 }
             }
         }

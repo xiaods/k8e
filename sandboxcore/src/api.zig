@@ -1042,13 +1042,18 @@ fn createTaskRoute(
             return mutated(errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed"));
         };
         defer wb.deinit(allocator);
-        if (wb.status.len >= 3 and std.mem.startsWith(u8, wb.status, "2")) {
-            if (!store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) {
+        const status_is_2xx = wb.status.len >= 3 and std.mem.startsWith(u8, wb.status, "2");
+        // A nonzero curl exit or a post-head cluster failure can leave
+        // wb.status at the local "502 Bad Gateway" fallback even though a
+        // 2xx status line was observed. Never record that as failed.
+        if (status_is_2xx or (observed_code >= 200 and observed_code < 300)) {
+            const recorded = store.setPreparedTaskStatus(task.id, accepted_buf, now_secs);
+            if (recorded) accepted_used = true;
+            if (!status_is_2xx or !recorded) {
                 const warn = accepted_warning.?;
                 accepted_warning = null;
                 return acceptedWarningResponse(warn, task.id);
             }
-            accepted_used = true;
         } else {
             // The workbench answered but not with success: the ledger
             // keeps the task as failed, and the caller sees the delivery
