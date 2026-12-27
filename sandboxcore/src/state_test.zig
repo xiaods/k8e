@@ -659,6 +659,15 @@ test "fromJSON rejects duplicate ids and running Actors without a Worker" {
     ;
     try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, dup_actor));
 
+    // Duplicate Task ids: same rejection.
+    const dup_task =
+        \\{"nextId":1,"tasks":[
+        \\{"id":"tk-1","actorId":"ac-000001","goalText":"a","status":"dispatched","createdAt":1,"updatedAt":1},
+        \\{"id":"tk-1","actorId":"ac-000001","goalText":"b","status":"dispatched","createdAt":2,"updatedAt":2}
+        \\]}
+    ;
+    try testing.expectError(error.MalformedState, state.Store.fromJSON(testing.allocator, dup_task));
+
     // A running Actor must reference a restored Worker, otherwise it
     // reports running while consuming no slot anywhere.
     const orphan_running =
@@ -687,4 +696,21 @@ test "fromJSON rejects duplicate ids and running Actors without a Worker" {
     var restored2 = try state.Store.fromJSON(testing.allocator, oversized);
     defer restored2.deinit();
     try testing.expectEqual(@as(usize, 1), restored2.workers.items.len);
+}
+
+test "createTask rejects a nonexistent Actor and an exhausted id counter" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    try testing.expectError(error.UnknownActor, store.createTask("ac-000001", "goal", 1));
+
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    store.next_task_id = std.math.maxInt(u64);
+    try testing.expectError(error.Overflow, store.createTask(scheduled.id, "goal", 1));
+    try testing.expectEqual(@as(usize, 0), store.tasks.items.len);
+    try testing.expectEqual(std.math.maxInt(u64), store.next_task_id);
 }

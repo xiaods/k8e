@@ -1172,19 +1172,34 @@ pub const Store = struct {
             }
         }
         if (!exists) return error.UnknownActor;
+        const next_id = try std.math.add(u64, self.next_task_id, 1);
         const id = try std.fmt.allocPrint(self.allocator, "tk-{d}", .{self.next_task_id});
-        errdefer self.allocator.free(id);
-        const owned = Task{
-            .id = id,
-            .actor_id = try self.allocator.dupe(u8, actor_id),
-            .goal_text = try self.allocator.dupe(u8, goal_text),
-            .status = try self.allocator.dupe(u8, task_dispatched),
-            .created_at = now_secs,
-            .updated_at = now_secs,
+        defer self.allocator.free(id);
+        // Duplicate the fields with a scoped errdefer each: a failure in a
+        // later copy must release the earlier ones, which the record-level
+        // cleanup below cannot reach yet. Once the record is built the
+        // record-level errdefer is its sole cleanup owner until append.
+        const owned = blk: {
+            const id_dup = try self.allocator.dupe(u8, id);
+            errdefer self.allocator.free(id_dup);
+            const actor_dup = try self.allocator.dupe(u8, actor_id);
+            errdefer self.allocator.free(actor_dup);
+            const goal_dup = try self.allocator.dupe(u8, goal_text);
+            errdefer self.allocator.free(goal_dup);
+            const status_dup = try self.allocator.dupe(u8, task_dispatched);
+            errdefer self.allocator.free(status_dup);
+            break :blk Task{
+                .id = id_dup,
+                .actor_id = actor_dup,
+                .goal_text = goal_dup,
+                .status = status_dup,
+                .created_at = now_secs,
+                .updated_at = now_secs,
+            };
         };
         errdefer freeTaskFields(self.allocator, owned);
         try self.tasks.append(owned);
-        self.next_task_id += 1;
+        self.next_task_id = next_id;
         self.mutations += 1;
         return owned;
     }
@@ -1227,17 +1242,18 @@ pub const Store = struct {
         return out.toOwnedSlice();
     }
 
-    /// getTaskJSON renders one task. Caller frees; null when unknown.
-    pub fn getTaskJSON(self: *Store, allocator: std.mem.Allocator, id: []const u8) !?[]u8 {
+    /// getTaskJSON renders one task of `actor_id`. Caller frees; null when
+    /// unknown or when the task belongs to a different Actor.
+    pub fn getTaskJSON(self: *Store, allocator: std.mem.Allocator, actor_id: []const u8, id: []const u8) !?[]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();
         for (self.tasks.items) |rec| {
-            if (std.mem.eql(u8, rec.id, id)) {
-                var out = std.array_list.Managed(u8).init(allocator);
-                errdefer out.deinit();
-                try appendTaskJSON(&out, rec);
-                return try out.toOwnedSlice();
-            }
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            if (!std.mem.eql(u8, rec.actor_id, actor_id)) return null;
+            var out = std.array_list.Managed(u8).init(allocator);
+            errdefer out.deinit();
+            try appendTaskJSON(&out, rec);
+            return try out.toOwnedSlice();
         }
         return null;
     }
@@ -1327,8 +1343,12 @@ pub const Store = struct {
         }
         store.next_actor_id = @max(@max(1, parsed.value.nextActorId), min_next_a);
 
+        var task_ids = std.StringHashMap(void).init(store.allocator);
+        defer task_ids.deinit();
         var min_next_t: u64 = 1;
         for (parsed.value.tasks) |rec| {
+            const gop = try task_ids.getOrPut(rec.id);
+            if (gop.found_existing) return error.MalformedState;
             const owned = blk: {
                 const id_dup = try store.allocator.dupe(u8, rec.id);
                 errdefer store.allocator.free(id_dup);
@@ -1437,7 +1457,7 @@ fn appendRecordJSON(out: *std.array_list.Managed(u8), rec: Sandbox) !void {
 
 /// appendEscapedJSON appends `s` as the inside of a JSON string literal
 /// (quotes, backslashes, and control characters escaped).
-fn appendEscapedJSON(out: *std.array_list.Managed(u8), s: []const u8) !void {
+pub fn appendEscapedJSON(out: *std.array_list.Managed(u8), s: []const u8) !void {
     var num_buf: [8]u8 = undefined;
     for (s) |c| {
         switch (c) {

@@ -198,6 +198,7 @@ test "task assignment: the ledger records the goal and the proxy delivers it" {
     var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship the release\"}", 100);
     defer freeResp(&resp);
     try testing.expectEqualStrings("201 Created", resp.status);
+    try testing.expect(resp.mutated);
     try testing.expect(std.mem.indexOf(u8, resp.body, "\"status\":\"accepted\"") != null);
     try testing.expect(std.mem.indexOf(u8, resp.body, "ship the release") != null);
 
@@ -249,6 +250,7 @@ test "task assignment: a failed delivery marks the task failed, the ledger keeps
     var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"x\"}", 100);
     defer freeResp(&resp);
     try testing.expectEqualStrings("502 Bad Gateway", resp.status);
+    try testing.expect(resp.mutated);
 
     // The ledger keeps the failed task (retry is a new POST).
     var list = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks", "", 100);
@@ -264,6 +266,79 @@ test "task assignment: 404 for an unknown Actor, 409 for a sleeping one" {
     var resp = api.route(testing.allocator, &h.store, null, null, "POST", "/v1/actors/ac-999999/tasks", "{\"goalText\":\"x\"}", 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("404 Not Found", resp.status);
+}
+
+test "task assignment: tenant boundary, actor ownership, method check, and goal escaping" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-boundary");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(3, 0);
+    testing.allocator.free(wid);
+
+    // A tenantless warm-pool Actor cannot receive work before a claim binds.
+    const warm = try store.scheduleActor("", "warm", 0);
+    defer testing.allocator.free(warm.id);
+    defer testing.allocator.free(warm.worker_id);
+    var forbidden = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"x\"}", 100);
+    defer freeResp(&forbidden);
+    try testing.expectEqualStrings("403 Forbidden", forbidden.status);
+    try testing.expect(!forbidden.mutated);
+
+    // A sleeping Actor rejects work with 409 before any task is created.
+    const sleeper = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(sleeper.id);
+    defer testing.allocator.free(sleeper.worker_id);
+    var slept = api.route(testing.allocator, &store, null, null, "POST", "/v1/actors/ac-000002/sleep", "", 100);
+    defer freeResp(&slept);
+    try testing.expectEqualStrings("200 OK", slept.status);
+    var conflict = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000002/tasks", "{\"goalText\":\"x\"}", 100);
+    defer freeResp(&conflict);
+    try testing.expectEqualStrings("409 Conflict", conflict.status);
+    try testing.expect(!conflict.mutated);
+
+    // An assigned Actor takes a goal containing quotes and a backslash.
+    const assigned = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(assigned.id);
+    defer testing.allocator.free(assigned.worker_id);
+    var created = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000003/tasks", "{\"goalText\":\"a\\\"b\\\\c\"}", 100);
+    defer freeResp(&created);
+    try testing.expectEqualStrings("201 Created", created.status);
+    try testing.expect(created.mutated);
+    const ParsedTask = struct { goalText: []const u8 = "" };
+    const parsed_created = try std.json.parseFromSlice(ParsedTask, testing.allocator, created.body, .{ .ignore_unknown_fields = true });
+    defer parsed_created.deinit();
+    try testing.expectEqualStrings("a\"b\\c", parsed_created.value.goalText);
+
+    // The outbound body JSON-escapes the stored goal (same string).
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    var saw_escaped = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "{\"goalText\":\"a\\\"b\\\\c\"}") != null) saw_escaped = true;
+    }
+    try testing.expect(saw_escaped);
+
+    // Unsupported methods cannot read a task; another Actor cannot either.
+    var wrong_method = api.route(testing.allocator, &store, rt.backend(), null, "DELETE", "/v1/actors/ac-000003/tasks/tk-1", "", 100);
+    defer freeResp(&wrong_method);
+    try testing.expectEqualStrings("405 Method Not Allowed", wrong_method.status);
+    var other_actor = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&other_actor);
+    try testing.expectEqualStrings("404 Not Found", other_actor.status);
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000003/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
 }
 
 test "workbench proxy passes through status, content type, query, and body" {
