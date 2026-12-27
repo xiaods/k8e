@@ -60,6 +60,7 @@ pub fn backend(self: *ClusterRuntime) runtime.Backend {
         .checkpoint = unsupportedThunk,
         .restore = unsupportedThunk,
         .workbenchRequest = workbenchThunk,
+        .workbenchRequestObserved = workbenchObservedThunk,
     } };
 }
 
@@ -174,6 +175,11 @@ fn unsupportedThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
     _ = ctx;
     _ = id;
     return error.UnsupportedByCluster;
+}
+
+fn workbenchObservedThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) anyerror!runtime.WorkbenchResponse {
+    if (observed_code) |o| o.* = 0;
+    return workbenchThunk(ctx, allocator, id, method, path, body);
 }
 
 fn workbenchThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!runtime.WorkbenchResponse {

@@ -181,6 +181,11 @@ pub const Backend = struct {
         checkpoint: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
         restore: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
         workbenchRequest: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse,
+        /// Same as workbenchRequest, plus an out-parameter that records the
+        /// upstream HTTP status as soon as it is parsed — even if copying the
+        /// status phrase, Content-Type or body fails afterwards. 0 when no
+        /// valid status was observed.
+        workbenchRequestObserved: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) anyerror!WorkbenchResponse,
     };
 
     pub fn createBundle(self: Backend, id: []const u8, rootfs: []const u8) !void {
@@ -205,7 +210,10 @@ pub const Backend = struct {
         return self.vtable.restore(self.ctx, id);
     }
     pub fn workbenchRequest(self: Backend, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) !WorkbenchResponse {
-        return self.vtable.workbenchRequest(self.ctx, allocator, id, method, path, body);
+        return self.workbenchRequestObserved(allocator, id, method, path, body, null);
+    }
+    pub fn workbenchRequestObserved(self: Backend, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) !WorkbenchResponse {
+        return self.vtable.workbenchRequestObserved(self.ctx, allocator, id, method, path, body, observed_code);
     }
 };
 
@@ -289,6 +297,7 @@ pub const Runtime = struct {
             .checkpoint = checkpointThunk,
             .restore = restoreThunk,
             .workbenchRequest = workbenchRequestThunk,
+            .workbenchRequestObserved = workbenchRequestObservedThunk,
         } };
     }
 
@@ -321,9 +330,12 @@ pub const Runtime = struct {
         return self.restore(id);
     }
     fn workbenchRequestThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse {
-        _ = allocator;
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        return self.workbenchRequest(id, method, path, body);
+        return self.workbenchRequestObserved(allocator, id, method, path, body, null);
+    }
+    fn workbenchRequestObservedThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) anyerror!WorkbenchResponse {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.workbenchRequestObserved(allocator, id, method, path, body, observed_code);
     }
 
     fn resolveRunsc(allocator: std.mem.Allocator, override: ?[]const u8) ![]const u8 {
@@ -546,6 +558,24 @@ pub const Runtime = struct {
         path: []const u8,
         body: []const u8,
     ) !WorkbenchResponse {
+        return self.workbenchRequestObserved(self.allocator, id, method, path, body, null);
+    }
+
+    /// Same as workbenchRequest, but reports the parsed upstream HTTP code
+    /// through `observed_code` before any response-buffer allocation: a
+    /// later OutOfMemory copying status, Content-Type or body must not erase
+    /// the fact that the workbench already answered (and may have accepted).
+    pub fn workbenchRequestObserved(
+        self: *Runtime,
+        allocator: std.mem.Allocator,
+        id: []const u8,
+        method: []const u8,
+        path: []const u8,
+        body: []const u8,
+        observed_code: ?*u16,
+    ) !WorkbenchResponse {
+        _ = allocator;
+        if (observed_code) |o| o.* = 0;
         // curl writes the response body plus a "\n<code> <type>" suffix
         // to stdout (see --write-out below). A GET has no body (-X with
         // a body on GET is what the workbench rejects).
@@ -629,6 +659,10 @@ pub const Runtime = struct {
                 const space = std.mem.indexOfScalar(u8, suffix, ' ') orelse suffix.len;
                 const code = suffix[0..space];
                 if (validHttpCode(code)) {
+                    // Record the observed status BEFORE the fallible copies
+                    // below: a buffering failure must not look like a failed
+                    // delivery to the caller.
+                    if (observed_code) |o| o.* = std.fmt.parseInt(u16, code, 10) catch 0;
                     body_slice = result.stdout[0..split];
                     status = try self.statusFromCode(code, &status_alloc);
                     const ct = std.mem.trim(u8, suffix[space..], " \r\n");

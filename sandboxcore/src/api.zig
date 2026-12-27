@@ -80,10 +80,11 @@ pub const Response = struct {
     owned_location: ?[]u8 = null,
     /// Set when a route performed an irreversible external side effect
     /// (the workbench accepted a goal) before main.handleRequest's final
-    /// snapshot. Caller-owned; main reports an explicit warning rather than
-    /// a generic 500 if that final persist fails, and never rolls back the
-    /// ledger record for a goal already accepted.
-    delivered_task_id: ?[]u8 = null,
+    /// snapshot. Borrowed from the store's task record (tasks are never
+    /// deleted); main reports an explicit warning rather than a generic 500
+    /// if that final persist fails, and never rolls back the ledger record
+    /// for a goal already accepted.
+    delivered_task_id: ?[]const u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -927,6 +928,16 @@ fn mutated(resp: Response) Response {
     return r;
 }
 
+/// Response for a goal the workbench already accepted but whose ledger
+/// response could not be completed. Identifies the task and warns against
+/// resubmission; `body` is caller-owned and transfers to the Response.
+fn acceptedWarningResponse(body: []u8, task_id: []const u8) Response {
+    var resp = json("500 Internal Server Error", body);
+    resp.mutated = true;
+    resp.delivered_task_id = task_id;
+    return resp;
+}
+
 /// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
 /// attempts delivery through the workbench proxy (a fixed seam path —
 /// the workbench's goal API is loopx's to evolve; the ledger is the
@@ -976,6 +987,11 @@ fn createTaskRoute(
         error.OutOfMemory => return oom(),
     };
     _ = task.id;
+    // Prepared before delivery: if the workbench accepts the goal, every
+    // subsequent error exit can identify the task and warn against
+    // resubmission without allocating.
+    var accepted_warning: ?[]u8 = null;
+    defer if (accepted_warning) |w| allocator.free(w);
 
     // Delivery attempt through the proxy. The workbench's goal-draft
     // seam is the alpha's fixed path; a transport failure marks the
@@ -989,16 +1005,18 @@ fn createTaskRoute(
                 return mutated(errorResponse(allocator, "500 Internal Server Error", "state persist failed; task not delivered"));
             }
         }
-        // Prepare both terminal-status buffers before delivery so no
-        // allocation can fail after the workbench has acted on the goal.
-        // The store takes ownership of the installed buffer (rec.status
-        // is freed on later updates and store.deinit).
+        // Prepare both terminal-status buffers and the post-acceptance
+        // warning body before delivery so no allocation can fail after
+        // the workbench has acted on the goal. The store takes ownership
+        // of the installed status buffer (rec.status is freed on later
+        // updates and store.deinit).
         const accepted_buf = allocator.dupe(u8, state.task_accepted) catch return mutated(oom());
         var accepted_used = false;
         defer if (!accepted_used) allocator.free(accepted_buf);
         const failed_buf = allocator.dupe(u8, state.task_failed) catch return mutated(oom());
         var failed_used = false;
         defer if (!failed_used) allocator.free(failed_buf);
+        accepted_warning = std.fmt.allocPrint(allocator, "{{\"error\":\"workbench accepted the goal; task response could not be completed; do not resubmit\",\"taskId\":\"{s}\"}}", .{task.id}) catch return mutated(oom());
 
         // Serialize the decoded goal, never interpolate it raw between
         // JSON quotes: quotes, backslashes and newlines must reach the
@@ -1009,14 +1027,27 @@ fn createTaskRoute(
         state.appendEscapedJSON(&fwd, parsed.value.goalText) catch return mutated(oom());
         fwd.appendSlice("\"}") catch return mutated(oom());
         const wb_path = "/api/loopx/goal-draft";
-        const wb = b.workbenchRequest(allocator, actor_id, "POST", wb_path, fwd.items) catch {
+        var observed_code: u16 = 0;
+        const wb = b.workbenchRequestObserved(allocator, actor_id, "POST", wb_path, fwd.items, &observed_code) catch {
+            if (observed_code >= 200 and observed_code < 300) {
+                // The workbench accepted the goal; only copying its
+                // response failed. Do not record a confirmed failure.
+                if (store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) accepted_used = true;
+                const warn = accepted_warning.?;
+                accepted_warning = null;
+                return acceptedWarningResponse(warn, task.id);
+            }
             if (!store.setPreparedTaskStatus(task.id, failed_buf, now_secs)) return mutated(oom());
             failed_used = true;
             return mutated(errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed"));
         };
         defer wb.deinit(allocator);
         if (wb.status.len >= 3 and std.mem.startsWith(u8, wb.status, "2")) {
-            if (!store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) return mutated(oom());
+            if (!store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) {
+                const warn = accepted_warning.?;
+                accepted_warning = null;
+                return acceptedWarningResponse(warn, task.id);
+            }
             accepted_used = true;
         } else {
             // The workbench answered but not with success: the ledger
@@ -1028,18 +1059,20 @@ fn createTaskRoute(
         }
     }
 
-    const record = (store.getTaskJSON(allocator, actor_id, task.id) catch return mutated(oom())) orelse return mutated(oom());
+    const maybe_record = store.getTaskJSON(allocator, actor_id, task.id) catch null;
+    const record = maybe_record orelse {
+        if (accepted_warning) |warn| {
+            accepted_warning = null;
+            return acceptedWarningResponse(warn, task.id);
+        }
+        return mutated(oom());
+    };
     var resp = json("201 Created", record);
     resp.mutated = true;
     // The workbench has accepted this goal; main.handleRequest must keep
     // the ledger record and warn against resubmission if its final
     // snapshot fails.
-    if (backend != null) {
-        resp.delivered_task_id = allocator.dupe(u8, task.id) catch {
-            allocator.free(record);
-            return mutated(oom());
-        };
-    }
+    if (backend != null) resp.delivered_task_id = task.id;
     return resp;
 }
 

@@ -22,7 +22,6 @@ fn freeResp(resp: *api.Response) void {
     if (resp.owned) testing.allocator.free(resp.body);
     if (resp.owned_status) |s| testing.allocator.free(s);
     if (resp.owned_content_type) |c| testing.allocator.free(c);
-    if (resp.delivered_task_id) |id| testing.allocator.free(id);
     resp.releaseRollback(testing.allocator);
 }
 
@@ -396,6 +395,76 @@ test "task assignment: durable ledger before delivery, and accepted outcome is i
         if (std.mem.indexOf(u8, line, "api/loopx/goal-draft") != null) goal_drafts += 1;
     }
     try testing.expectEqual(@as(usize, 1), goal_drafts);
+}
+
+const ObservedAcceptBackend = struct {
+    fn backend(self: *ObservedAcceptBackend) runtime.Backend {
+        return .{ .ctx = self, .vtable = &.{
+            .createBundle = failCreateBundle,
+            .start = failStart,
+            .stop = failStop,
+            .removeSandboxFiles = noop,
+            .listSandboxes = failList,
+            .checkpoint = failStart,
+            .restore = failStart,
+            .workbenchRequest = failWb,
+            .workbenchRequestObserved = observedWb,
+        } };
+    }
+    fn failCreateBundle(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.Unsupported;
+    }
+    fn failStart(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.Unsupported;
+    }
+    fn failStop(_: *anyopaque, _: []const u8) anyerror!runtime.StopOutcome {
+        return error.Unsupported;
+    }
+    fn noop(_: *anyopaque, _: []const u8) void {}
+    fn failList(_: *anyopaque, _: std.mem.Allocator) anyerror![]runtime.Container {
+        return error.Unsupported;
+    }
+    fn failWb(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!runtime.WorkbenchResponse {
+        return error.Unsupported;
+    }
+    fn observedWb(
+        _: *anyopaque,
+        _: std.mem.Allocator,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        observed: ?*u16,
+    ) anyerror!runtime.WorkbenchResponse {
+        // The workbench accepted the goal (200), but copying its
+        // Content-Type or body failed afterwards.
+        if (observed) |o| o.* = 200;
+        return error.OutOfMemory;
+    }
+};
+
+test "task assignment: observed 200 with a buffering failure is not recorded as failed" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    var custom = ObservedAcceptBackend{};
+
+    var resp = api.route(testing.allocator, &store, custom.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+    try testing.expect(resp.mutated);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "do not resubmit") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "tk-1") != null);
+
+    var one = api.route(testing.allocator, &store, custom.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"accepted\"") != null);
 }
 
 test "workbench proxy passes through status, content type, query, and body" {

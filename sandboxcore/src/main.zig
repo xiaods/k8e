@@ -320,7 +320,6 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
         if (resp.owned_location) |l| allocator.free(l);
-        if (resp.delivered_task_id) |id| allocator.free(id);
     }
 
     if (!resp.mutated) {
@@ -346,7 +345,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
                 // that delivers the same goal twice. Name the task and warn
                 // explicitly against resubmission.
                 var msg_buf: [512]u8 = undefined;
-                const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"state persist failed after workbench accepted the goal; task ledger is not durable; do not resubmit\",\"taskId\":\"{s}\"}}", .{task_id}) catch "{\"error\":\"state persist failed after workbench accepted the goal; do not resubmit\"}";
+                const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"state persist failed after workbench accepted the goal; accepted status is not durable and the task may appear as dispatched after restart; do not resubmit\",\"taskId\":\"{s}\"}}", .{task_id}) catch "{\"error\":\"state persist failed after workbench accepted the goal; accepted status is not durable; do not resubmit\"}";
                 try writeResponse(client_fd, "500 Internal Server Error", "application/json", msg);
                 return;
             }
