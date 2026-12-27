@@ -314,12 +314,13 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.routeWithQuery(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs());
+    var resp = api.routeWithPersist(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs(), persistForRoute);
     defer {
         if (resp.owned) allocator.free(resp.body);
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
         if (resp.owned_location) |l| allocator.free(l);
+        if (resp.delivered_task_id) |id| allocator.free(id);
     }
 
     if (!resp.mutated) {
@@ -339,10 +340,25 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
             try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         },
         .failed => {
+            if (resp.delivered_task_id) |task_id| {
+                // The workbench already accepted this goal: rolling back the
+                // ledger would hide it, and a generic 500 invites a retry
+                // that delivers the same goal twice. Name the task and warn
+                // explicitly against resubmission.
+                var msg_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"state persist failed after workbench accepted the goal; task ledger is not durable; do not resubmit\",\"taskId\":\"{s}\"}}", .{task_id}) catch "{\"error\":\"state persist failed after workbench accepted the goal; do not resubmit\"}";
+                try writeResponse(client_fd, "500 Internal Server Error", "application/json", msg);
+                return;
+            }
             rollbackMutation(store, &resp);
             try writeResponse(client_fd, "500 Internal Server Error", "application/json", persist_failed_body);
         },
     }
+}
+
+/// Thin adapter from main's PersistResult to api's boolean pre-delivery gate.
+fn persistForRoute(allocator: std.mem.Allocator, store: *state.Store) bool {
+    return persistStore(allocator, store) != .failed;
 }
 
 /// rollbackMutation undoes the in-memory mutation of a response whose

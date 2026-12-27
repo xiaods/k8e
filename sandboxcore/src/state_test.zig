@@ -714,3 +714,27 @@ test "createTask rejects a nonexistent Actor and an exhausted id counter" {
     try testing.expectEqual(@as(usize, 0), store.tasks.items.len);
     try testing.expectEqual(std.math.maxInt(u64), store.next_task_id);
 }
+
+test "setPreparedTaskStatus installs a caller buffer without allocating" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    const task = try store.createTask(scheduled.id, "goal", 1);
+
+    const buf = try testing.allocator.dupe(u8, "accepted");
+    try testing.expect(store.setPreparedTaskStatus(task.id, buf, 2));
+    const rendered = (try store.getTaskJSON(testing.allocator, scheduled.id, task.id)).?;
+    defer testing.allocator.free(rendered);
+    try testing.expect(std.mem.indexOf(u8, rendered, "\"status\":\"accepted\"") != null);
+    // A later status update frees the installed buffer as store-owned.
+    try testing.expect(try store.setTaskStatus(task.id, "failed", 3));
+
+    // Unknown task id: ownership stays with the caller.
+    const orphan = try testing.allocator.dupe(u8, "accepted");
+    defer testing.allocator.free(orphan);
+    try testing.expect(!store.setPreparedTaskStatus("tk-999999", orphan, 4));
+}

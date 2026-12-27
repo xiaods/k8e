@@ -22,6 +22,7 @@ fn freeResp(resp: *api.Response) void {
     if (resp.owned) testing.allocator.free(resp.body);
     if (resp.owned_status) |s| testing.allocator.free(s);
     if (resp.owned_content_type) |c| testing.allocator.free(c);
+    if (resp.delivered_task_id) |id| testing.allocator.free(id);
     resp.releaseRollback(testing.allocator);
 }
 
@@ -339,6 +340,62 @@ test "task assignment: tenant boundary, actor ownership, method check, and goal 
     var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000003/tasks/tk-1", "", 100);
     defer freeResp(&one);
     try testing.expectEqualStrings("200 OK", one.status);
+}
+
+fn persistRejected(_: std.mem.Allocator, _: *state.Store) bool {
+    return false;
+}
+
+fn persistAccepted(_: std.mem.Allocator, _: *state.Store) bool {
+    return true;
+}
+
+test "task assignment: durable ledger before delivery, and accepted outcome is identifiable" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-persist");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    // A failed pre-delivery snapshot stops the route before the workbench
+    // is invoked, while still reporting the created ledger mutation.
+    var refused = api.routeWithPersist(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", false, "", 100, persistRejected);
+    defer freeResp(&refused);
+    try testing.expectEqualStrings("500 Internal Server Error", refused.status);
+    try testing.expect(refused.mutated);
+    try testing.expect(refused.delivered_task_id == null);
+
+    // With persistence available, the goal is delivered and the response
+    // carries the task id so a final persist failure can warn the caller.
+    var delivered = api.routeWithPersist(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", false, "", 100, persistAccepted);
+    defer freeResp(&delivered);
+    try testing.expectEqualStrings("201 Created", delivered.status);
+    try testing.expect(delivered.mutated);
+    try testing.expectEqualStrings("tk-2", delivered.delivered_task_id.?);
+
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    // Only the accepted call reached the workbench goal-draft seam (the
+    // persisted-failure call never invoked runsc exec).
+    var goal_drafts: usize = 0;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "api/loopx/goal-draft") != null) goal_drafts += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), goal_drafts);
 }
 
 test "workbench proxy passes through status, content type, query, and body" {

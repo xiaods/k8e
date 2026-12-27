@@ -1223,6 +1223,25 @@ pub const Store = struct {
         return false;
     }
 
+    /// setPreparedTaskStatus installs a caller-allocated status buffer on
+    /// one task without allocating under the store lock. Returns true when
+    /// ownership of `status` transferred to the store; false when the task
+    /// is unknown or already has that status (the caller keeps `status`).
+    pub fn setPreparedTaskStatus(self: *Store, id: []const u8, status: []u8, now_secs: i64) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.tasks.items) |*rec| {
+            if (!std.mem.eql(u8, rec.id, id)) continue;
+            if (std.mem.eql(u8, rec.status, status)) return false;
+            self.allocator.free(rec.status);
+            rec.status = status;
+            rec.updated_at = now_secs;
+            self.mutations += 1;
+            return true;
+        }
+        return false;
+    }
+
     /// tasksForActorJSON renders one Actor's task list (newest last).
     /// Caller frees.
     pub fn tasksForActorJSON(self: *Store, allocator: std.mem.Allocator, actor_id: []const u8) ![]u8 {

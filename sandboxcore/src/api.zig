@@ -78,6 +78,12 @@ pub const Response = struct {
     content_length: ?u64 = null,
     /// Proxy-relative Location for 3xx responses (caller-owned).
     owned_location: ?[]u8 = null,
+    /// Set when a route performed an irreversible external side effect
+    /// (the workbench accepted a goal) before main.handleRequest's final
+    /// snapshot. Caller-owned; main reports an explicit warning rather than
+    /// a generic 500 if that final persist fails, and never rolls back the
+    /// ledger record for a goal already accepted.
+    delivered_task_id: ?[]u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -375,6 +381,29 @@ pub fn routeWithOrigin(
     return routeWithQuery(allocator, store, backend, st, method, path, body, origin_present, "", now_secs);
 }
 
+/// Optional pre-delivery persistence gate: main passes its snapshot
+/// publisher so a route with an irreversible external side effect (a goal
+/// accepted by the workbench) can make its ledger record durable before
+/// invoking that effect. Returns true when durable or already current.
+pub const PersistFn = *const fn (std.mem.Allocator, *state.Store) bool;
+
+/// routeWithQuery plus an optional pre-delivery persistence gate.
+pub fn routeWithPersist(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin_present: bool,
+    query: []const u8,
+    now_secs: i64,
+    persist: ?PersistFn,
+) Response {
+    return routeWithQueryImpl(allocator, store, backend, st, method, path, body, origin_present, query, now_secs, persist);
+}
+
 /// routeWithOrigin plus the parsed query string ("" when the request
 /// target carried none): the workbench proxy forwards it, every other
 /// route matches on the path alone as before.
@@ -389,6 +418,22 @@ pub fn routeWithQuery(
     origin_present: bool,
     query: []const u8,
     now_secs: i64,
+) Response {
+    return routeWithQueryImpl(allocator, store, backend, st, method, path, body, origin_present, query, now_secs, null);
+}
+
+fn routeWithQueryImpl(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    st: ?*images.Stager,
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    origin_present: bool,
+    query: []const u8,
+    now_secs: i64,
+    persist: ?PersistFn,
 ) Response {
     if (std.mem.eql(u8, path, "/healthz") and std.mem.eql(u8, method, "GET")) {
         const health = std.fmt.allocPrint(
@@ -513,7 +558,7 @@ pub fn routeWithQuery(
         // workbench. The ledger is the core service's record; the
         // workbench's goal state is the execution source of truth.
         if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "POST")) {
-            return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs);
+            return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs, persist);
         }
         if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "GET")) {
             if (store.actorState(sub[0 .. sub.len - "/tasks".len]) == .missing) return notFound(allocator);
@@ -895,6 +940,7 @@ fn createTaskRoute(
     actor_id: []const u8,
     body: []const u8,
     now_secs: i64,
+    persist: ?PersistFn,
 ) Response {
     if (store.actorState(actor_id) == .missing) return notFound(allocator);
     // One lifecycle operation per Actor at a time (see the /w/ route):
@@ -935,6 +981,25 @@ fn createTaskRoute(
     // seam is the alpha's fixed path; a transport failure marks the
     // task failed (the ledger keeps it — retry is a new POST).
     if (backend) |b| {
+        // Make the `dispatched` ledger record durable BEFORE the
+        // irreversible workbench delivery: a persist failure must not
+        // leave a goal delivered with no recoverable record.
+        if (persist) |p| {
+            if (!p(allocator, store)) {
+                return mutated(errorResponse(allocator, "500 Internal Server Error", "state persist failed; task not delivered"));
+            }
+        }
+        // Prepare both terminal-status buffers before delivery so no
+        // allocation can fail after the workbench has acted on the goal.
+        // The store takes ownership of the installed buffer (rec.status
+        // is freed on later updates and store.deinit).
+        const accepted_buf = allocator.dupe(u8, state.task_accepted) catch return mutated(oom());
+        var accepted_used = false;
+        defer if (!accepted_used) allocator.free(accepted_buf);
+        const failed_buf = allocator.dupe(u8, state.task_failed) catch return mutated(oom());
+        var failed_used = false;
+        defer if (!failed_used) allocator.free(failed_buf);
+
         // Serialize the decoded goal, never interpolate it raw between
         // JSON quotes: quotes, backslashes and newlines must reach the
         // workbench as the same string.
@@ -945,23 +1010,20 @@ fn createTaskRoute(
         fwd.appendSlice("\"}") catch return mutated(oom());
         const wb_path = "/api/loopx/goal-draft";
         const wb = b.workbenchRequest(allocator, actor_id, "POST", wb_path, fwd.items) catch {
-            // If the status cannot be recorded, the ledger stays
-            // `dispatched` (a recoverable state) and the response must
-            // not claim a recorded terminal outcome.
-            _ = store.setTaskStatus(task.id, state.task_failed, now_secs) catch
-                return mutated(errorResponse(allocator, "500 Internal Server Error", "workbench delivery failed; task status could not be recorded"));
+            if (!store.setPreparedTaskStatus(task.id, failed_buf, now_secs)) return mutated(oom());
+            failed_used = true;
             return mutated(errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed"));
         };
         defer wb.deinit(allocator);
         if (wb.status.len >= 3 and std.mem.startsWith(u8, wb.status, "2")) {
-            _ = store.setTaskStatus(task.id, state.task_accepted, now_secs) catch
-                return mutated(errorResponse(allocator, "500 Internal Server Error", "workbench accepted the goal; task status could not be recorded"));
+            if (!store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) return mutated(oom());
+            accepted_used = true;
         } else {
             // The workbench answered but not with success: the ledger
             // keeps the task as failed, and the caller sees the delivery
             // failure (retry is a new POST).
-            _ = store.setTaskStatus(task.id, state.task_failed, now_secs) catch
-                return mutated(errorResponse(allocator, "500 Internal Server Error", "workbench delivery failed; task status could not be recorded"));
+            if (!store.setPreparedTaskStatus(task.id, failed_buf, now_secs)) return mutated(oom());
+            failed_used = true;
             return mutated(errorResponse(allocator, "502 Bad Gateway", "workbench delivery failed; the task is recorded as failed"));
         }
     }
@@ -969,6 +1031,15 @@ fn createTaskRoute(
     const record = (store.getTaskJSON(allocator, actor_id, task.id) catch return mutated(oom())) orelse return mutated(oom());
     var resp = json("201 Created", record);
     resp.mutated = true;
+    // The workbench has accepted this goal; main.handleRequest must keep
+    // the ledger record and warn against resubmission if its final
+    // snapshot fails.
+    if (backend != null) {
+        resp.delivered_task_id = allocator.dupe(u8, task.id) catch {
+            allocator.free(record);
+            return mutated(oom());
+        };
+    }
     return resp;
 }
 
