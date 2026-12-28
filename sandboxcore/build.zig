@@ -31,6 +31,25 @@ pub fn build(b: *std.Build) void {
         core_step.dependOn(&install.step);
     }
 
+    // A native build of the same core service (macOS/Linux hosts): the
+    // cluster-mode gate runs it against a fake API server without
+    // needing a Linux musl toolchain — sandboxcore is cross-platform,
+    // only runsc (the standalone driver) is Linux-only.
+    const native_core_mod = b.createModule(.{
+        .root_source_file = b.path("src/main.zig"),
+        .target = b.resolveTargetQuery(.{}),
+        .optimize = .ReleaseSafe,
+        .link_libc = true,
+    });
+    const native_core = b.addExecutable(.{
+        .name = "k8e-sandbox-native",
+        .root_module = native_core_mod,
+    });
+    const native_install = b.addInstallArtifact(native_core, .{
+        .dest_dir = .{ .override = .{ .custom = "../../bin" } },
+    });
+    b.step("sandboxcore-native", "Build a native k8e-sandbox core service").dependOn(&native_install.step);
+
     b.default_step = core_step;
 
     // Tests (native target only)
