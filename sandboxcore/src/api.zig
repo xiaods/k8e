@@ -80,11 +80,11 @@ pub const Response = struct {
     owned_location: ?[]u8 = null,
     /// Set when a route performed an irreversible external side effect
     /// (the workbench accepted a goal) before main.handleRequest's final
-    /// snapshot. Borrowed from the store's task record (tasks are never
-    /// deleted); main reports an explicit warning rather than a generic 500
-    /// if that final persist fails, and never rolls back the ledger record
-    /// for a goal already accepted.
-    delivered_task_id: ?[]const u8 = null,
+    /// snapshot. Caller-owned copy (the store may delete the task record
+    /// concurrently); main reports an explicit warning rather than a generic
+    /// 500 if that final persist fails, and never rolls back the ledger
+    /// record for a goal already accepted.
+    delivered_task_id: ?[]u8 = null,
 
     /// Frees the rollback payload (if any) and resets it to .none.
     /// Call main.zig's rollback path instead when undoing: it consumes
@@ -931,11 +931,18 @@ fn mutated(resp: Response) Response {
 /// Response for a goal the workbench already accepted but whose ledger
 /// response could not be completed. Identifies the task and warns against
 /// resubmission; `body` is caller-owned and transfers to the Response.
-fn acceptedWarningResponse(body: []u8, task_id: []const u8) Response {
+fn acceptedWarningResponse(body: []u8, task_id: []u8) Response {
     var resp = json("500 Internal Server Error", body);
     resp.mutated = true;
     resp.delivered_task_id = task_id;
     return resp;
+}
+
+/// Transfers ownership of the prepared task-id copy out of its local slot.
+fn takeDeliveredId(slot: *?[]u8) []u8 {
+    const id = slot.*.?;
+    slot.* = null;
+    return id;
 }
 
 /// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
@@ -992,6 +999,10 @@ fn createTaskRoute(
     // resubmission without allocating.
     var accepted_warning: ?[]u8 = null;
     defer if (accepted_warning) |w| allocator.free(w);
+    // Own a copy of the task id: deleteActor can reclaim the task record
+    // once the lifecycle gate is released, before main finishes writing.
+    var delivered_id: ?[]u8 = null;
+    defer if (delivered_id) |id| allocator.free(id);
 
     // Delivery attempt through the proxy. The workbench's goal-draft
     // seam is the alpha's fixed path; a transport failure marks the
@@ -1009,6 +1020,7 @@ fn createTaskRoute(
         var failed_used = false;
         defer if (!failed_used) allocator.free(failed_buf);
         accepted_warning = std.fmt.allocPrint(allocator, "{{\"error\":\"workbench accepted the goal; task response could not be completed; do not resubmit\",\"taskId\":\"{s}\"}}", .{task.id}) catch return mutated(oom());
+        delivered_id = allocator.dupe(u8, task.id) catch return mutated(oom());
 
         // Make the `dispatched` ledger record durable BEFORE the
         // irreversible workbench delivery: a persist failure must not
@@ -1039,7 +1051,7 @@ fn createTaskRoute(
                 if (store.setPreparedTaskStatus(task.id, accepted_buf, now_secs)) accepted_used = true;
                 const warn = accepted_warning.?;
                 accepted_warning = null;
-                return acceptedWarningResponse(warn, task.id);
+                return acceptedWarningResponse(warn, takeDeliveredId(&delivered_id));
             }
             if (!store.setPreparedTaskStatus(task.id, failed_buf, now_secs)) return mutated(oom());
             failed_used = true;
@@ -1056,7 +1068,7 @@ fn createTaskRoute(
             if (!status_is_2xx or !recorded) {
                 const warn = accepted_warning.?;
                 accepted_warning = null;
-                return acceptedWarningResponse(warn, task.id);
+                return acceptedWarningResponse(warn, takeDeliveredId(&delivered_id));
             }
         } else {
             // The workbench answered but not with success: the ledger
@@ -1072,7 +1084,7 @@ fn createTaskRoute(
     const record = maybe_record orelse {
         if (accepted_warning) |warn| {
             accepted_warning = null;
-            return acceptedWarningResponse(warn, task.id);
+            return acceptedWarningResponse(warn, takeDeliveredId(&delivered_id));
         }
         return mutated(oom());
     };
@@ -1081,7 +1093,7 @@ fn createTaskRoute(
     // The workbench has accepted this goal; main.handleRequest must keep
     // the ledger record and warn against resubmission if its final
     // snapshot fails.
-    if (backend != null) resp.delivered_task_id = task.id;
+    if (backend != null) resp.delivered_task_id = takeDeliveredId(&delivered_id);
     return resp;
 }
 

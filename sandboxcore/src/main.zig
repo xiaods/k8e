@@ -320,6 +320,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
         if (resp.owned_location) |l| allocator.free(l);
+        if (resp.delivered_task_id) |id| allocator.free(id);
     }
 
     if (!resp.mutated) {

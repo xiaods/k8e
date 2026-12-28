@@ -22,6 +22,7 @@ fn freeResp(resp: *api.Response) void {
     if (resp.owned) testing.allocator.free(resp.body);
     if (resp.owned_status) |s| testing.allocator.free(s);
     if (resp.owned_content_type) |c| testing.allocator.free(c);
+    if (resp.delivered_task_id) |id| testing.allocator.free(id);
     resp.releaseRollback(testing.allocator);
 }
 
@@ -499,6 +500,35 @@ test "task assignment: observed 200 with a 502 fallback status is not recorded a
     defer freeResp(&one);
     try testing.expectEqualStrings("200 OK", one.status);
     try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"accepted\"") != null);
+}
+
+test "task assignment: delivered_task_id outlives its Actor's task record" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-id-ownership");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("201 Created", resp.status);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+
+    // Once the lifecycle gate is released, deleteActor reclaims the task
+    // record; the response must still own a valid task id to report.
+    try testing.expect(try store.deleteActor("ac-000001"));
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
 }
 
 test "workbench proxy passes through status, content type, query, and body" {
