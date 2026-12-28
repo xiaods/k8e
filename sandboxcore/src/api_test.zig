@@ -22,6 +22,7 @@ fn freeResp(resp: *api.Response) void {
     if (resp.owned) testing.allocator.free(resp.body);
     if (resp.owned_status) |s| testing.allocator.free(s);
     if (resp.owned_content_type) |c| testing.allocator.free(c);
+    if (resp.delivered_task_id) |id| testing.allocator.free(id);
     resp.releaseRollback(testing.allocator);
 }
 
@@ -174,6 +175,360 @@ test "workbench proxy refuses a tenantless warm Actor before invoking runsc" {
     var resp = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/w/ac-000001/", "", 0);
     defer freeResp(&resp);
     try testing.expectEqualStrings("403 Forbidden", resp.status);
+}
+
+test "task assignment: the ledger records the goal and the proxy delivers it" {
+    const base = try fixtures.testBase(testing.allocator, "tasks");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    // The workbench answers 200 on the goal-draft seam.
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship the release\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("201 Created", resp.status);
+    try testing.expect(resp.mutated);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"status\":\"accepted\"") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "ship the release") != null);
+
+    // The list shows the task; the single-task GET finds it.
+    var list = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks", "", 100);
+    defer freeResp(&list);
+    try testing.expectEqualStrings("200 OK", list.status);
+    try testing.expect(std.mem.indexOf(u8, list.body, "tk-1") != null);
+
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"actorId\":\"ac-000001\"") != null);
+
+    // The delivery rode the workbench proxy's exec path (the goal-draft
+    // seam with the goal text in the body).
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    var saw_goal_draft = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "api/loopx/goal-draft") != null and
+            std.mem.indexOf(u8, line, "ship the release") != null) saw_goal_draft = true;
+    }
+    try testing.expect(saw_goal_draft);
+}
+
+test "task assignment: a failed delivery marks the task failed, the ledger keeps it" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-fail");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    // The proxy reaches the sandbox but the workbench 503s.
+    try fake.setExecStdout("nope\n503 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"x\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("502 Bad Gateway", resp.status);
+    try testing.expect(resp.mutated);
+
+    // The ledger keeps the failed task (retry is a new POST).
+    var list = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks", "", 100);
+    defer freeResp(&list);
+    try testing.expectEqualStrings("200 OK", list.status);
+    try testing.expect(std.mem.indexOf(u8, list.body, "\"status\":\"failed\"") != null);
+}
+
+test "task assignment: 404 for an unknown Actor, 409 for a sleeping one" {
+    var h = Harness.init();
+    defer h.deinit();
+
+    var resp = api.route(testing.allocator, &h.store, null, null, "POST", "/v1/actors/ac-999999/tasks", "{\"goalText\":\"x\"}", 0);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("404 Not Found", resp.status);
+}
+
+test "task assignment: tenant boundary, actor ownership, method check, and goal escaping" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-boundary");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(3, 0);
+    testing.allocator.free(wid);
+
+    // A tenantless warm-pool Actor cannot receive work before a claim binds.
+    const warm = try store.scheduleActor("", "warm", 0);
+    defer testing.allocator.free(warm.id);
+    defer testing.allocator.free(warm.worker_id);
+    var forbidden = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"x\"}", 100);
+    defer freeResp(&forbidden);
+    try testing.expectEqualStrings("403 Forbidden", forbidden.status);
+    try testing.expect(!forbidden.mutated);
+
+    // A sleeping Actor rejects work with 409 before any task is created.
+    const sleeper = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(sleeper.id);
+    defer testing.allocator.free(sleeper.worker_id);
+    var slept = api.route(testing.allocator, &store, null, null, "POST", "/v1/actors/ac-000002/sleep", "", 100);
+    defer freeResp(&slept);
+    try testing.expectEqualStrings("200 OK", slept.status);
+    var conflict = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000002/tasks", "{\"goalText\":\"x\"}", 100);
+    defer freeResp(&conflict);
+    try testing.expectEqualStrings("409 Conflict", conflict.status);
+    try testing.expect(!conflict.mutated);
+
+    // An assigned Actor takes a goal containing quotes and a backslash.
+    const assigned = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(assigned.id);
+    defer testing.allocator.free(assigned.worker_id);
+    var created = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000003/tasks", "{\"goalText\":\"a\\\"b\\\\c\"}", 100);
+    defer freeResp(&created);
+    try testing.expectEqualStrings("201 Created", created.status);
+    try testing.expect(created.mutated);
+    const ParsedTask = struct { goalText: []const u8 = "" };
+    const parsed_created = try std.json.parseFromSlice(ParsedTask, testing.allocator, created.body, .{ .ignore_unknown_fields = true });
+    defer parsed_created.deinit();
+    try testing.expectEqualStrings("a\"b\\c", parsed_created.value.goalText);
+
+    // The outbound body JSON-escapes the stored goal (same string).
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    var saw_escaped = false;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "{\"goalText\":\"a\\\"b\\\\c\"}") != null) saw_escaped = true;
+    }
+    try testing.expect(saw_escaped);
+
+    // Unsupported methods cannot read a task; another Actor cannot either.
+    var wrong_method = api.route(testing.allocator, &store, rt.backend(), null, "DELETE", "/v1/actors/ac-000003/tasks/tk-1", "", 100);
+    defer freeResp(&wrong_method);
+    try testing.expectEqualStrings("405 Method Not Allowed", wrong_method.status);
+    var other_actor = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&other_actor);
+    try testing.expectEqualStrings("404 Not Found", other_actor.status);
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000003/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+}
+
+fn persistRejected(_: std.mem.Allocator, _: *state.Store) bool {
+    return false;
+}
+
+fn persistAccepted(_: std.mem.Allocator, _: *state.Store) bool {
+    return true;
+}
+
+test "task assignment: durable ledger before delivery, and accepted outcome is identifiable" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-persist");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    // A failed pre-delivery snapshot stops the route before the workbench
+    // is invoked, while still reporting the created ledger mutation.
+    var refused = api.routeWithPersist(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", false, "", 100, persistRejected);
+    defer freeResp(&refused);
+    try testing.expectEqualStrings("500 Internal Server Error", refused.status);
+    try testing.expect(refused.mutated);
+    try testing.expect(refused.delivered_task_id == null);
+    // The undelivered record is marked failed, not indistinguishable from
+    // an interrupted `dispatched` delivery.
+    var undelivered = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&undelivered);
+    try testing.expectEqualStrings("200 OK", undelivered.status);
+    try testing.expect(std.mem.indexOf(u8, undelivered.body, "\"status\":\"failed\"") != null);
+
+    // With persistence available, the goal is delivered and the response
+    // carries the task id so a final persist failure can warn the caller.
+    var delivered = api.routeWithPersist(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", false, "", 100, persistAccepted);
+    defer freeResp(&delivered);
+    try testing.expectEqualStrings("201 Created", delivered.status);
+    try testing.expect(delivered.mutated);
+    try testing.expectEqualStrings("tk-2", delivered.delivered_task_id.?);
+
+    const calls = try fake.calls();
+    defer {
+        for (calls) |line| testing.allocator.free(line);
+        testing.allocator.free(calls);
+    }
+    // Only the accepted call reached the workbench goal-draft seam (the
+    // persisted-failure call never invoked runsc exec).
+    var goal_drafts: usize = 0;
+    for (calls) |line| {
+        if (std.mem.indexOf(u8, line, "api/loopx/goal-draft") != null) goal_drafts += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), goal_drafts);
+}
+
+const ObservedAcceptBackend = struct {
+    fail: bool = true,
+
+    fn backend(self: *ObservedAcceptBackend) runtime.Backend {
+        return .{ .ctx = self, .vtable = &.{
+            .createBundle = failCreateBundle,
+            .start = failStart,
+            .stop = failStop,
+            .removeSandboxFiles = noop,
+            .listSandboxes = failList,
+            .checkpoint = failStart,
+            .restore = failStart,
+            .workbenchRequest = failWb,
+            .workbenchRequestObserved = observedWb,
+        } };
+    }
+    fn failCreateBundle(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.Unsupported;
+    }
+    fn failStart(_: *anyopaque, _: []const u8) anyerror!void {
+        return error.Unsupported;
+    }
+    fn failStop(_: *anyopaque, _: []const u8) anyerror!runtime.StopOutcome {
+        return error.Unsupported;
+    }
+    fn noop(_: *anyopaque, _: []const u8) void {}
+    fn failList(_: *anyopaque, _: std.mem.Allocator) anyerror![]runtime.Container {
+        return error.Unsupported;
+    }
+    fn failWb(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: []const u8) anyerror!runtime.WorkbenchResponse {
+        return error.Unsupported;
+    }
+    fn observedWb(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        _: []const u8,
+        observed: ?*u16,
+    ) anyerror!runtime.WorkbenchResponse {
+        const self: *ObservedAcceptBackend = @ptrCast(@alignCast(ctx));
+        // The workbench accepted the goal (200), but copying its
+        // Content-Type or body failed afterwards (or curl exited nonzero
+        // with a 200 status line, leaving the local 502 fallback).
+        if (observed) |o| o.* = 200;
+        if (self.fail) return error.OutOfMemory;
+        return .{ .status = "502 Bad Gateway", .body = try allocator.dupe(u8, "partial") };
+    }
+};
+
+test "task assignment: observed 200 with a buffering failure is not recorded as failed" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    var custom = ObservedAcceptBackend{};
+
+    var resp = api.route(testing.allocator, &store, custom.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+    try testing.expect(resp.mutated);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "do not resubmit") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "tk-1") != null);
+
+    var one = api.route(testing.allocator, &store, custom.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"accepted\"") != null);
+}
+
+test "task assignment: observed 200 with a 502 fallback status is not recorded as failed" {
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    var custom = ObservedAcceptBackend{ .fail = false };
+
+    var resp = api.route(testing.allocator, &store, custom.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("500 Internal Server Error", resp.status);
+    try testing.expect(resp.mutated);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "do not resubmit") != null);
+
+    var one = api.route(testing.allocator, &store, custom.backend(), null, "GET", "/v1/actors/ac-000001/tasks/tk-1", "", 100);
+    defer freeResp(&one);
+    try testing.expectEqualStrings("200 OK", one.status);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"accepted\"") != null);
+}
+
+test "task assignment: delivered_task_id outlives its Actor's task record" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-id-ownership");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(1, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "worker", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"ship\"}", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("201 Created", resp.status);
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
+
+    // Once the lifecycle gate is released, deleteActor reclaims the task
+    // record; the response must still own a valid task id to report.
+    try testing.expect(try store.deleteActor("ac-000001"));
+    try testing.expectEqualStrings("tk-1", resp.delivered_task_id.?);
 }
 
 test "workbench proxy passes through status, content type, query, and body" {

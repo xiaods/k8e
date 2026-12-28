@@ -314,12 +314,13 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
 
-    var resp = api.routeWithQuery(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs());
+    var resp = api.routeWithPersist(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs(), persistForRoute);
     defer {
         if (resp.owned) allocator.free(resp.body);
         if (resp.owned_status) |s| allocator.free(s);
         if (resp.owned_content_type) |c| allocator.free(c);
         if (resp.owned_location) |l| allocator.free(l);
+        if (resp.delivered_task_id) |id| allocator.free(id);
     }
 
     if (!resp.mutated) {
@@ -339,10 +340,25 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
             try writeResponseEx(client_fd, resp.status, resp.content_type, resp.body, resp.content_length, resp.owned_location);
         },
         .failed => {
+            if (resp.delivered_task_id) |task_id| {
+                // The workbench already accepted this goal: rolling back the
+                // ledger would hide it, and a generic 500 invites a retry
+                // that delivers the same goal twice. Name the task and warn
+                // explicitly against resubmission.
+                var msg_buf: [512]u8 = undefined;
+                const msg = std.fmt.bufPrint(&msg_buf, "{{\"error\":\"state persist failed after workbench accepted the goal; accepted status is not durable and the task may appear as dispatched after restart; do not resubmit\",\"taskId\":\"{s}\"}}", .{task_id}) catch "{\"error\":\"state persist failed after workbench accepted the goal; accepted status is not durable; do not resubmit\"}";
+                try writeResponse(client_fd, "500 Internal Server Error", "application/json", msg);
+                return;
+            }
             rollbackMutation(store, &resp);
             try writeResponse(client_fd, "500 Internal Server Error", "application/json", persist_failed_body);
         },
     }
+}
+
+/// Thin adapter from main's PersistResult to api's boolean pre-delivery gate.
+fn persistForRoute(allocator: std.mem.Allocator, store: *state.Store) bool {
+    return persistStore(allocator, store) != .failed;
 }
 
 /// rollbackMutation undoes the in-memory mutation of a response whose
@@ -445,11 +461,14 @@ fn writeStateFile(dir: []const u8, bytes: []const u8) !void {
 
     var tmp_buf: [512]u8 = undefined;
     const tmp_path = try std.fmt.bufPrintSentinel(&tmp_buf, "{s}/state.json.tmp", .{dir}, 0);
+    // The state snapshot now contains task goal text: keep it private to
+    // the service user (0600) so other local principals cannot read goals
+    // even if they can traverse the state directory.
     const fd_raw = std.os.linux.open(tmp_path, std.os.linux.O{
         .CREAT = true,
         .ACCMODE = .WRONLY,
         .TRUNC = true,
-    }, 0o644);
+    }, 0o600);
     if (syscallErrno(fd_raw) != null) return error.OpenFailed;
     const fd: i32 = @intCast(fd_raw);
     defer _ = std.os.linux.close(fd);
@@ -518,8 +537,8 @@ fn makeDirs(dir: []const u8) !void {
     while (i < dir.len) : (i += 1) {
         if (dir[i] != '/') continue;
         const prefix = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir[0..i]}, 0);
-        _ = std.os.linux.mkdir(prefix, 0o755);
+        _ = std.os.linux.mkdir(prefix, 0o700);
     }
     const full = try std.fmt.bufPrintSentinel(&buf, "{s}", .{dir}, 0);
-    _ = std.os.linux.mkdir(full, 0o755);
+    _ = std.os.linux.mkdir(full, 0o700);
 }

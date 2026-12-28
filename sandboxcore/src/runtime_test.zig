@@ -633,6 +633,51 @@ test "workbenchRequest treats a nonzero curl exit as transport failure" {
     try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
 }
 
+test "workbenchRequestObserved reports 200 even when curl exits nonzero" {
+    const base = try testBase(allocator, "wb-exit-observed");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+
+    // Curl wrote a 200 status line but exited 18 (truncated body).
+    try fake.setExecStdout("partial\n200 text/plain");
+    try fake.setExitCode(18);
+    var observed: u16 = 0;
+    const wb = try rt.backend().workbenchRequestObserved(allocator, "ac-000001", "POST", "/api/loopx/goal-draft", "{}", &observed);
+    defer wb.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), observed);
+    try std.testing.expectEqualStrings("502 Bad Gateway", wb.status);
+}
+
+test "workbenchRequestObserved keeps a parsed 200 when response buffering fails" {
+    const base = try testBase(allocator, "wb-observed");
+    defer allocator.free(base);
+    var fake = try Fake.create(allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try ioForTests(allocator);
+    defer threaded.deinit();
+
+    var saw_post_parse_failure = false;
+    for (0..30) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        const failing_alloc = failing.allocator();
+        var rt = runtime.Runtime.init(failing_alloc, threaded.io(), base, fake.script, 10_000_000_000) catch continue;
+        var observed: u16 = 0;
+        if (rt.backend().workbenchRequestObserved(failing_alloc, "ac-000001", "POST", "/api/loopx/goal-draft", "{}", &observed)) |wb| {
+            wb.deinit(failing_alloc);
+        } else |_| {
+            if (observed == 200) saw_post_parse_failure = true;
+        }
+        rt.deinit();
+    }
+    try std.testing.expect(saw_post_parse_failure);
+}
+
 test "workbenchRequest presents the workbench token as the Bearer credential" {
     const base = try testBase(allocator, "wbtoken");
     defer allocator.free(base);

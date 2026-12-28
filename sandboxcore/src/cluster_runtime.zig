@@ -60,6 +60,7 @@ pub fn backend(self: *ClusterRuntime) runtime.Backend {
         .checkpoint = unsupportedThunk,
         .restore = unsupportedThunk,
         .workbenchRequest = workbenchThunk,
+        .workbenchRequestObserved = workbenchObservedThunk,
     } };
 }
 
@@ -176,14 +177,23 @@ fn unsupportedThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
     return error.UnsupportedByCluster;
 }
 
+fn workbenchObservedThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) anyerror!runtime.WorkbenchResponse {
+    if (observed_code) |o| o.* = 0;
+    return workbenchThunkObserved(ctx, allocator, id, method, path, body, observed_code);
+}
+
 fn workbenchThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!runtime.WorkbenchResponse {
+    return workbenchThunkObserved(ctx, allocator, id, method, path, body, null);
+}
+
+fn workbenchThunkObserved(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) anyerror!runtime.WorkbenchResponse {
     _ = allocator;
     const self: *ClusterRuntime = @ptrCast(@alignCast(ctx));
     // The workbench rides the pod network: resolve the Pod IP, then a
     // plain HTTP request to <ip>:8796 with the shared bearer.
     const ip = try podIP(self, id);
     defer self.allocator.free(ip);
-    var resp = try workbenchOverPodNetwork(self.allocator, self.workbench_token, ip, method, path, body);
+    var resp = try workbenchOverPodNetwork(self.allocator, self.workbench_token, ip, method, path, body, observed_code);
     errdefer resp.deinit(self.allocator);
     if (resp.location) |loc| {
         const rewritten = try proxyLocation(self.allocator, id, ip, loc);
@@ -245,7 +255,7 @@ const max_workbench_response_bytes: usize = 8 * 1024 * 1024;
 /// std.Io.Threaded hits a Zig 0.16 debug-mode errnoBug panic on EAGAIN
 /// — so a Pod that accepts the connection but never answers can hold
 /// the connection thread (the GA item alongside per-sandbox tokens).
-fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_ip: []const u8, method: []const u8, path: []const u8, body: []const u8) !runtime.WorkbenchResponse {
+fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_ip: []const u8, method: []const u8, path: []const u8, body: []const u8, observed_code: ?*u16) !runtime.WorkbenchResponse {
     var threaded = std.Io.Threaded.init(allocator, .{});
     defer threaded.deinit();
     var client = std.http.Client{ .allocator = allocator, .io = threaded.io() };
@@ -290,6 +300,10 @@ fn workbenchOverPodNetwork(allocator: std.mem.Allocator, token: []const u8, pod_
     }
     var redirect_buf: [2048]u8 = undefined;
     var resp = try req.receiveHead(&redirect_buf);
+    // Record the observed status immediately after the head: Content-Type
+    // copying, body reads and response-size checks below can all fail, but
+    // the workbench has already answered and may have accepted the goal.
+    if (observed_code) |o| o.* = @intFromEnum(resp.head.status);
     // resp.reader() calls invalidateStrings() on resp.head, clearing
     // content_type and location to undefined: copy both (and capture
     // the HEAD Content-Length) before reading the body.
