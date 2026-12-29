@@ -1254,6 +1254,22 @@ pub const Store = struct {
         return false;
     }
 
+    /// listTasksJSON renders the whole ledger (the fleet index — the
+    /// operator's cross-Actor view). Caller frees.
+    pub fn listTasksJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var out = std.array_list.Managed(u8).init(allocator);
+        errdefer out.deinit();
+        try out.appendSlice("[");
+        for (self.tasks.items, 0..) |rec, i| {
+            if (i > 0) try out.append(',');
+            try appendTaskJSON(&out, rec);
+        }
+        try out.appendSlice("]");
+        return out.toOwnedSlice();
+    }
+
     /// tasksForActorJSON renders one Actor's task list (newest last).
     /// Caller frees.
     pub fn tasksForActorJSON(self: *Store, allocator: std.mem.Allocator, actor_id: []const u8) ![]u8 {
