@@ -102,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
         # prevents any browser from interpreting a response as HTML.
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(payload)  # NOSONAR: application/json + nosniff + validated names
+        self.wfile.write(payload)  # NOSONAR(S5131): application/json + nosniff + validated names
 
     def do_POST(self):
         parsed = parse_pod_path(self.path)
@@ -172,7 +172,6 @@ class Handler(BaseHTTPRequestHandler):
                 items.append({"metadata": {"name": n, "namespace": namespace},
                               "status": pod["status"]})
         self._send(200, json.dumps({"kind": "PodList", "items": items}))
-        return
 
     def do_DELETE(self):
         parsed = parse_pod_path(self.path)
@@ -199,6 +198,6 @@ if __name__ == "__main__":
     RUNNING_AFTER = args.running_after
     CALL_LOG = args.call_log
     port = args.port
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # NOSONAR: loopback-only test fake, no auth/token
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # NOSONAR(S5332): loopback-only test fake, no auth/token
     print("fake kube API on 127.0.0.1:%d" % port, flush=True)
     srv.serve_forever()

@@ -63,32 +63,23 @@ echo "== cluster gate E2E: core=$CORE_BIN fake API=127.0.0.1:$FAKE_PORT"
 
 # The core's state path is a compile-time constant (/var/lib/k8e-sandbox):
 # state.json holds a real Worker's registry. The cluster gate cannot
-# isolate it, so it refuses to start when that registry exists and
-# removes only the state its own run creates.
-STATE_FILE="/var/lib/k8e-sandbox/state.json"
-[[ ! -f "$STATE_FILE" ]] || {
-  echo "refusing to start: $STATE_FILE already exists (a Worker's state —" >&2
-  echo "the cluster gate must not load or overwrite an existing registry)" >&2
+# isolate it, so a lock serializes runs, an existing registry is refused,
+# and only state created by an owned, healthy run is removed.
+STATE_DIR="/var/lib/k8e-sandbox"
+STATE_FILE="$STATE_DIR/state.json"
+LOCK_DIR="$STATE_DIR/.cluster-gate.lock"
+mkdir -p "$STATE_DIR" || { echo "cannot create $STATE_DIR" >&2; exit 1; }
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  echo "another cluster gate is running (lock: $LOCK_DIR); refusing concurrent access" >&2
   exit 1
-}
-
-# Absolute before cd; a private unpredictable directory avoids the
-# recreate race on a fixed /tmp path (see worker-gate-e2e.sh).
-case "$WORKDIR" in /*) ;; *) WORKDIR="$PWD/$WORKDIR" ;; esac
-WORKDIR_IS_TEMP=""
-if [[ "$WORKDIR_WAS_SET" != "1" ]]; then
-  WORKDIR="$(mktemp -d "$WORKDIR.XXXXXX")"
-  WORKDIR_IS_TEMP=1
-else
-  rm -rf "$WORKDIR"
-  mkdir -p "$WORKDIR"
 fi
-cd "$WORKDIR"
 
 FAKE_PID=""
 CORE_PID=""
 CORE_UP=""
 GATE_OWNS_STATE=""
+WORKDIR_CREATED=""
+LOCK_HELD=1
 cleanup() {
   # Delete this run's Actors while the core and fake API are still up:
   # a failed check must not leave a stale registry for the next run.
@@ -102,12 +93,42 @@ cleanup() {
   fi
   [[ -n "$CORE_PID" ]] && kill "$CORE_PID" 2>/dev/null || true
   [[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null || true
-  # Fallback when the core died before cleanup: startup refused an
-  # existing state file, so any state.json here was created by this run.
+  # Only an established run owns the state file; preserve it on startup failure.
   [[ -n "$GATE_OWNS_STATE" ]] && rm -f "$STATE_FILE" "$STATE_FILE.tmp" 2>/dev/null || true
-  [[ -n "$WORKDIR_IS_TEMP" ]] && rm -rf "$WORKDIR" 2>/dev/null || true
+  [[ -n "$WORKDIR_CREATED" ]] && rm -rf "$WORKDIR" 2>/dev/null || true
+  [[ -n "$LOCK_HELD" ]] && rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 trap cleanup EXIT
+
+[[ ! -f "$STATE_FILE" ]] || {
+  echo "refusing to start: $STATE_FILE already exists (a Worker's state —" >&2
+  echo "the cluster gate must not load or overwrite an existing registry)" >&2
+  exit 1
+}
+
+# The core binds a fixed port: a stranger already listening on it would
+# satisfy healthz even after this run's core fails to bind.
+if (exec 3<>/dev/tcp/127.0.0.1/"$CORE_PORT") 2>/dev/null; then
+  echo "CORE_PORT $CORE_PORT is already occupied; refusing to start so this run" >&2
+  echo "cannot mistake another service's readiness for its own core" >&2
+  exit 1
+fi
+
+# Absolute before cd; a private unpredictable directory avoids the
+# recreate race on a fixed /tmp path (see worker-gate-e2e.sh). An
+# explicitly supplied WORKDIR must not already exist: never delete it.
+case "$WORKDIR" in /*) ;; *) WORKDIR="$PWD/$WORKDIR" ;; esac
+if [[ "$WORKDIR_WAS_SET" != "1" ]]; then
+  WORKDIR="$(mktemp -d "$WORKDIR.XXXXXX")"
+else
+  [[ ! -e "$WORKDIR" && ! -L "$WORKDIR" ]] || {
+    echo "WORKDIR already exists: $WORKDIR (unset WORKDIR or choose a new path)" >&2
+    exit 1
+  }
+  mkdir -p "$WORKDIR"
+fi
+WORKDIR_CREATED=1
+cd "$WORKDIR"
 
 echo "== starting the fake API server"
 touch "$WORKDIR/fake-api-calls.log"
@@ -129,16 +150,18 @@ K8E_SANDBOX_IMAGE="ghcr.io/xiaods/k8e-sandbox:gate" \
 K8E_SANDBOX_WORKBENCH_TOKEN="{{SECRET_qtsppejo}}" \
   "$CORE_BIN" > "$WORKDIR/core.log" 2>&1 &
 CORE_PID=$!
-GATE_OWNS_STATE=1
 
 for i in $(seq 1 50); do
+  kill -0 "$CORE_PID" 2>/dev/null || { echo "core exited during startup:"; cat "$WORKDIR/core.log"; exit 1; }
   if curl -fsS -m 2 "http://127.0.0.1:$CORE_PORT/healthz" >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
+kill -0 "$CORE_PID" 2>/dev/null || { echo "core exited before becoming healthy"; cat "$WORKDIR/core.log"; exit 1; }
 curl -fsS "http://127.0.0.1:$CORE_PORT/healthz" | grep -q '"status":"ok"' || {
   echo "core service did not become healthy"; cat "$WORKDIR/core.log"; exit 1;
 }
 CORE_UP=1
+GATE_OWNS_STATE=1
 echo "core service healthy in cluster configuration (ClusterModeNotWired is gone)"
 
 fake_calls() { grep -c "GET /api/v1/namespaces/sandbox-matrix/pods" "$WORKDIR/fake-api.log" 2>/dev/null || true; }
