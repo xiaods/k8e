@@ -53,8 +53,8 @@ fi
 
 ARCH="$(uname -m)"
 case "$ARCH" in
-  x86_64|amd64) CORE_ARCH="k8e-sandbox-x86_64-linux-musl"; GV_ARCH="x86_64" ;;
-  aarch64|arm64) CORE_ARCH="k8e-sandbox-aarch64-linux-musl"; GV_ARCH="aarch64" ;;
+  x86_64|amd64) CORE_ARCH="x86_64-linux-musl"; GV_ARCH="x86_64" ;;
+  aarch64|arm64) CORE_ARCH="aarch64-linux-musl"; GV_ARCH="aarch64" ;;
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
