@@ -25,11 +25,11 @@ set -euo pipefail
 
 FAKE_PORT="${FAKE_PORT:-7643}"
 WORKDIR_WAS_SET=0
-[ -n "${WORKDIR:-}" ] && WORKDIR_WAS_SET=1
+[[ -n "${WORKDIR:-}" ]] && WORKDIR_WAS_SET=1
 WORKDIR="${WORKDIR:-/tmp/k8e-cluster-gate}"
 CORE_PORT="${CORE_PORT:-7024}"
 
-if [ "$CORE_PORT" != "7024" ]; then
+if [[ "$CORE_PORT" != "7024" ]]; then
   echo "CORE_PORT is fixed at 7024 (compile-time constant in sandboxcore/src/config.zig);" >&2
   echo "refusing CORE_PORT=$CORE_PORT rather than silently testing the wrong port" >&2
   exit 1
@@ -40,7 +40,7 @@ fi
 # explicit musl path works for a Linux host.
 CORE_BIN="${1:-$(pwd)/bin/k8e-sandbox-native}"
 
-[ -x "$CORE_BIN" ] || { echo "core binary missing: $CORE_BIN (cd sandboxcore && zig build sandboxcore-native)" >&2; exit 1; }
+[[ -x "$CORE_BIN" ]] || { echo "core binary missing: $CORE_BIN (cd sandboxcore && zig build sandboxcore-native)" >&2; exit 1; }
 command -v python3 >/dev/null || { echo "python3 required for the fake API" >&2; exit 1; }
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -48,7 +48,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # same constraint as the worker gate): the gate refuses a non-Linux
 # host rather than producing a false pass. The fake API itself is
 # cross-platform (Python) and can be exercised standalone.
-if [ "$(uname -s)" != "Linux" ]; then
+if [[ "$(uname -s)" != "Linux" ]]; then
   echo "cluster gate requires a Linux host (uname -s=$(uname -s)); the" >&2
   echo "core service's listener is Linux-only. The fake API" >&2
   echo "($SCRIPT_DIR/fake-kube-api.py) runs anywhere for inspection." >&2
@@ -66,7 +66,7 @@ echo "== cluster gate E2E: core=$CORE_BIN fake API=127.0.0.1:$FAKE_PORT"
 # isolate it, so it refuses to start when that registry exists and
 # removes only the state its own run creates.
 STATE_FILE="/var/lib/k8e-sandbox/state.json"
-[ ! -f "$STATE_FILE" ] || {
+[[ ! -f "$STATE_FILE" ]] || {
   echo "refusing to start: $STATE_FILE already exists (a Worker's state —" >&2
   echo "the cluster gate must not load or overwrite an existing registry)" >&2
   exit 1
@@ -76,7 +76,7 @@ STATE_FILE="/var/lib/k8e-sandbox/state.json"
 # recreate race on a fixed /tmp path (see worker-gate-e2e.sh).
 case "$WORKDIR" in /*) ;; *) WORKDIR="$PWD/$WORKDIR" ;; esac
 WORKDIR_IS_TEMP=""
-if [ "$WORKDIR_WAS_SET" != "1" ]; then
+if [[ "$WORKDIR_WAS_SET" != "1" ]]; then
   WORKDIR="$(mktemp -d "$WORKDIR.XXXXXX")"
   WORKDIR_IS_TEMP=1
 else
@@ -87,19 +87,32 @@ cd "$WORKDIR"
 
 FAKE_PID=""
 CORE_PID=""
+CORE_UP=""
 GATE_OWNS_STATE=""
 cleanup() {
-  [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null || true
-  [ -n "$FAKE_PID" ] && kill "$FAKE_PID" 2>/dev/null || true
-  # Safe only because startup refused an existing state file: any
-  # state.json here was created by this run.
-  [ -n "$GATE_OWNS_STATE" ] && rm -f "$STATE_FILE" "$STATE_FILE.tmp" 2>/dev/null || true
-  [ -n "$WORKDIR_IS_TEMP" ] && rm -rf "$WORKDIR" 2>/dev/null || true
+  # Delete this run's Actors while the core and fake API are still up:
+  # a failed check must not leave a stale registry for the next run.
+  if [[ -n "$CORE_UP" && -n "$CORE_PID" ]] && kill -0 "$CORE_PID" 2>/dev/null; then
+    local ids id
+    ids="$(curl -fsS -m 5 "http://127.0.0.1:${CORE_PORT}/v1/actors" 2>/dev/null \
+      | grep -o '"id":"[^"]*"' | cut -d'"' -f4 || true)"
+    for id in $ids; do
+      curl -fsS -m 5 -X DELETE "http://127.0.0.1:${CORE_PORT}/v1/actors/$id" >/dev/null 2>&1 || true
+    done
+  fi
+  [[ -n "$CORE_PID" ]] && kill "$CORE_PID" 2>/dev/null || true
+  [[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null || true
+  # Fallback when the core died before cleanup: startup refused an
+  # existing state file, so any state.json here was created by this run.
+  [[ -n "$GATE_OWNS_STATE" ]] && rm -f "$STATE_FILE" "$STATE_FILE.tmp" 2>/dev/null || true
+  [[ -n "$WORKDIR_IS_TEMP" ]] && rm -rf "$WORKDIR" 2>/dev/null || true
 }
 trap cleanup EXIT
 
 echo "== starting the fake API server"
+touch "$WORKDIR/fake-api-calls.log"
 python3 "$SCRIPT_DIR/fake-kube-api.py" --port "$FAKE_PORT" --running-after 0.2 \
+  --call-log "$WORKDIR/fake-api-calls.log" \
   > "$WORKDIR/fake-api.log" 2>&1 &
 FAKE_PID=$!
 for i in $(seq 1 50); do
@@ -125,6 +138,7 @@ done
 curl -fsS "http://127.0.0.1:$CORE_PORT/healthz" | grep -q '"status":"ok"' || {
   echo "core service did not become healthy"; cat "$WORKDIR/core.log"; exit 1;
 }
+CORE_UP=1
 echo "core service healthy in cluster configuration (ClusterModeNotWired is gone)"
 
 fake_calls() { grep -c "GET /api/v1/namespaces/sandbox-matrix/pods" "$WORKDIR/fake-api.log" 2>/dev/null || true; }
@@ -151,7 +165,7 @@ core() {
 core /v1/workers -X POST -H 'Content-Type: application/json' -d '{"capacity":8}' >/dev/null
 echo "worker registered (capacity 8)"
 core /v1/warm-pool/reconcile -X POST | grep -q '"started":1'
-[ "$(pod_count)" -ge 1 ] || { echo "no Pod created by the warm pool"; exit 1; }
+[[ "$(pod_count)" -ge 1 ]] || { echo "no Pod created by the warm pool"; exit 1; }
 echo "warm pool topped up (1 warm Actor with a live fake Pod)"
 
 # ── 2. claim: the Actor binds, the Pod is untouched ──────────────────────
@@ -159,7 +173,7 @@ echo "warm pool topped up (1 warm Actor with a live fake Pod)"
 CLAIMED=$(core /v1/warm-pool/claim -X POST -H 'Content-Type: application/json' \
   -d '{"tenantId":"gate-tenant","name":"gate-agent"}')
 ACTOR_ID=$(printf '%s' "$CLAIMED" | grep -o '"id":"[^"]*"' | head -1 | cut -d'"' -f4)
-[ -n "$ACTOR_ID" ] || { echo "claim failed: $CLAIMED"; exit 1; }
+[[ -n "$ACTOR_ID" ]] || { echo "claim failed: $CLAIMED"; exit 1; }
 echo "claimed warm Actor $ACTOR_ID"
 
 # The Pod's phase is observed Running through the reconcile inventory:
@@ -172,12 +186,18 @@ printf '%s' "$DRIFT" | grep -q '"items":\[\]' || { echo "drift after a clean lif
 
 # The proxy's chain: getPod (resolve the IP) → HTTP to <ip>:8796. The
 # fake Pod's IP is not a real workbench, so the proxy answers 502 — but
-# a 502 PROVES the chain reached the API (a 404 would mean the Actor
-# lookup failed before the pod resolution).
+# a 502 alone cannot prove the IP was resolved (a getPod failure also
+# yields 502). The fake API's call log records the Running Pod + podIP
+# that the proxy's getPod call observed independently.
+POD_GETS_BEFORE=$(wc -l < "$WORKDIR/fake-api-calls.log")
 WB_CODE=$(curl -s -o /dev/null -w '%{http_code}' -m 10 \
   "http://127.0.0.1:$CORE_PORT/w/$ACTOR_ID/" || true)
-[ "$WB_CODE" = "502" ] || { echo "workbench proxy status $WB_CODE (expected 502: the fake Pod IP has no workbench)"; exit 1; }
-echo "workbench proxy reached the pod-resolution step (502 = fake IP, chain OK)"
+[[ "$WB_CODE" = "502" ]] || { echo "workbench proxy status $WB_CODE (expected 502: the fake Pod IP has no workbench)"; exit 1; }
+tail -n +"$((POD_GETS_BEFORE + 1))" "$WORKDIR/fake-api-calls.log" \
+  | grep -q "GET sandbox-matrix/$ACTOR_ID Running 10.42.0." || {
+    echo "workbench proxy did not resolve the Pod IP:"; cat "$WORKDIR/fake-api-calls.log"; exit 1;
+  }
+echo "workbench proxy resolved the Running Pod IP (502 = fake IP, chain OK)"
 
 # ── 4. task assignment: the ledger + delivery attempt ────────────────────
 
@@ -186,7 +206,7 @@ echo "workbench proxy reached the pod-resolution step (502 = fake IP, chain OK)"
 TASK_CODE=$(curl -sS -o "$WORKDIR/task-body" -w '%{http_code}' -m 30 -X POST \
   -H 'Content-Type: application/json' -d '{"goalText":"cluster gate task"}' \
   "http://127.0.0.1:$CORE_PORT/v1/actors/$ACTOR_ID/tasks" || true)
-[ "$TASK_CODE" = "502" ] || { echo "task delivery status $TASK_CODE (expected 502)"; cat "$WORKDIR/task-body"; exit 1; }
+[[ "$TASK_CODE" = "502" ]] || { echo "task delivery status $TASK_CODE (expected 502)"; cat "$WORKDIR/task-body"; exit 1; }
 TASKS=$(core "/v1/actors/$ACTOR_ID/tasks")
 printf '%s' "$TASKS" | grep -q '"goalText":"cluster gate task"' &&
   printf '%s' "$TASKS" | grep -q '"status":"failed"' || {
@@ -197,7 +217,7 @@ echo "task recorded as failed (delivery attempt rides the same pod resolution)"
 # ── 5. delete: the Actor and the Pod both go ─────────────────────────────
 
 core "/v1/actors/$ACTOR_ID" -X DELETE | grep -q '"deleted":true'
-[ "$(pod_count)" = "0" ] || { echo "Pod survived the delete (count: $(pod_count))"; exit 1; }
+[[ "$(pod_count)" = "0" ]] || { echo "Pod survived the delete (count: $(pod_count))"; exit 1; }
 echo "Actor deleted and the Pod removed from the API"
 
 echo

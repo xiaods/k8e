@@ -25,6 +25,7 @@ treats a missing token as anonymous.
 
 import argparse
 import json
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -33,6 +34,12 @@ from urllib.parse import parse_qs, urlparse
 pods = {}
 lock = threading.Lock()
 start = time.monotonic()
+CALL_LOG = None
+
+
+def valid_name(text):
+    """DNS-1123 name check: also keeps reflected metadata free of HTML."""
+    return isinstance(text, str) and re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", text) is not None
 
 
 def pod_status(namespace, name):
@@ -64,7 +71,10 @@ def parse_pod_path(path):
     if (len(parts) < 5 or len(parts) > 6 or parts[0] != "api" or parts[1] != "v1"
             or parts[2] != "namespaces" or parts[4] != "pods"):
         return None
-    return parts[3], (parts[5] if len(parts) == 6 else None), parse_qs(parsed.query)
+    name = parts[5] if len(parts) == 6 else None
+    if not valid_name(parts[3]) or (name is not None and not valid_name(name)):
+        return None
+    return parts[3], name, parse_qs(parsed.query)
 
 
 def label_selectors(query):
@@ -88,8 +98,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
+        # All bodies are JSON built from DNS-1123-validated names; nosniff
+        # prevents any browser from interpreting a response as HTML.
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
-        self.wfile.write(payload)
+        self.wfile.write(payload)  # NOSONAR: application/json + nosniff + validated names
 
     def do_POST(self):
         parsed = parse_pod_path(self.path)
@@ -106,7 +119,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         metadata = body.get("metadata") or {}
         name = metadata.get("name")
-        if not name:
+        if not valid_name(name):
             self._send(400, json.dumps({"error": "metadata.name required"}))
             return
         labels = metadata.get("labels")
@@ -137,6 +150,12 @@ class Handler(BaseHTTPRequestHandler):
                        "metadata": {"name": name, "namespace": namespace},
                        "spec": pod["spec"],
                        "status": pod["status"]}
+                if CALL_LOG is not None:
+                    # Records the proxy's getPod resolution independently of
+                    # the downstream 502 (the fake Pod IP has no workbench).
+                    with open(CALL_LOG, "a", encoding="utf-8") as log_file:
+                        log_file.write("GET %s/%s %s %s\n" % (
+                            namespace, name, out["status"]["phase"], out["status"].get("podIP", "")))
             self._send(200, json.dumps(out))
             return
         selectors = label_selectors(query)
@@ -174,10 +193,12 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=7643)
     ap.add_argument("--running-after", type=float, default=1.0,
                     help="seconds after create when a Pod flips to Running")
+    ap.add_argument("--call-log", default=None,
+                    help="append named Pod GET observations (phase + podIP) for gate assertions")
     args = ap.parse_args()
-    global RUNNING_AFTER
     RUNNING_AFTER = args.running_after
+    CALL_LOG = args.call_log
     port = args.port
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)  # NOSONAR: loopback-only test fake, no auth/token
     print("fake kube API on 127.0.0.1:%d" % port, flush=True)
     srv.serve_forever()
