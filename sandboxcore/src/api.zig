@@ -545,6 +545,26 @@ fn routeWithQueryImpl(
         return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
     }
 
+    // Fleet-level task index (the operator's cross-Actor view of the
+    // ledger). An optional ?actorId= filters to one Actor — the same
+    // rendering as the Actor-scoped list.
+    if (std.mem.eql(u8, path, "/v1/tasks") and std.mem.eql(u8, method, "GET")) {
+        if (query.len > 0) {
+            var it = std.mem.splitScalar(u8, query, '&');
+            while (it.next()) |pair| {
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
+                if (std.mem.eql(u8, pair[0..eq], "actorId")) {
+                    const actor_id = pair[eq + 1 ..];
+                    if (store.actorState(actor_id) == .missing) return notFound(allocator);
+                    const list = store.tasksForActorJSON(allocator, actor_id) catch return oom();
+                    return json("200 OK", list);
+                }
+            }
+        }
+        const list = store.listTasksJSON(allocator) catch return oom();
+        return json("200 OK", list);
+    }
+
     if (std.mem.startsWith(u8, path, "/v1/actors/")) {
         const sub = path["/v1/actors/".len..];
         if (sub.len == 0) return notFound(allocator);

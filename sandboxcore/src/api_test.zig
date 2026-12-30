@@ -229,6 +229,56 @@ test "task assignment: the ledger records the goal and the proxy delivers it" {
     try testing.expect(saw_goal_draft);
 }
 
+test "task assignment: the fleet index lists across Actors and filters by actorId" {
+    const base = try fixtures.testBase(testing.allocator, "tasks-fleet");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    try fake.setExecStdout("accepted\n200 text/plain");
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+    const first = try store.scheduleActor("t1", "a", 0);
+    defer testing.allocator.free(first.id);
+    defer testing.allocator.free(first.worker_id);
+    const second = try store.scheduleActor("t2", "b", 0);
+    defer testing.allocator.free(second.id);
+    defer testing.allocator.free(second.worker_id);
+
+    // One task per Actor.
+    var r1 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/tasks", "{\"goalText\":\"first\"}", 100);
+    defer freeResp(&r1);
+    try testing.expectEqualStrings("201 Created", r1.status);
+    var r2 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000002/tasks", "{\"goalText\":\"second\"}", 100);
+    defer freeResp(&r2);
+    try testing.expectEqualStrings("201 Created", r2.status);
+
+    // The fleet index shows both.
+    var all = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", 100);
+    defer freeResp(&all);
+    try testing.expectEqualStrings("200 OK", all.status);
+    try testing.expect(std.mem.indexOf(u8, all.body, "first") != null);
+    try testing.expect(std.mem.indexOf(u8, all.body, "second") != null);
+
+    // The actorId filter narrows to one.
+    const q = "actorId=ac-000002";
+    var filtered = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, q, 100);
+    defer freeResp(&filtered);
+    try testing.expectEqualStrings("200 OK", filtered.status);
+    try testing.expect(std.mem.indexOf(u8, filtered.body, "second") != null);
+    try testing.expect(std.mem.indexOf(u8, filtered.body, "first") == null);
+
+    // An unknown Actor in the filter 404s.
+    var unknown = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "actorId=ac-999999", 100);
+    defer freeResp(&unknown);
+    try testing.expectEqualStrings("404 Not Found", unknown.status);
+}
+
 test "task assignment: a failed delivery marks the task failed, the ledger keeps it" {
     const base = try fixtures.testBase(testing.allocator, "tasks-fail");
     defer testing.allocator.free(base);
