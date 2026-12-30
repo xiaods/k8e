@@ -427,6 +427,7 @@ pub fn routeWithQuery(
 /// Invalid escapes are kept verbatim so they cannot match a valid key or id.
 fn percentDecode(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     const out = try allocator.alloc(u8, s.len);
+    errdefer allocator.free(out);
     var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
