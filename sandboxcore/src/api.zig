@@ -423,6 +423,39 @@ pub fn routeWithQuery(
     return routeWithQueryImpl(allocator, store, backend, st, method, path, body, origin_present, query, now_secs, null);
 }
 
+/// Percent-decodes a query parameter name or value (%XX hex escapes).
+/// Invalid escapes are kept verbatim so they cannot match a valid key or id.
+fn percentDecode(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
+    const out = try allocator.alloc(u8, s.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and i + 2 < s.len) {
+            const hi = hexValue(s[i + 1]);
+            const lo = hexValue(s[i + 2]);
+            if (hi != null and lo != null) {
+                out[n] = (hi.? << 4) | lo.?;
+                n += 1;
+                i += 3;
+                continue;
+            }
+        }
+        out[n] = s[i];
+        n += 1;
+        i += 1;
+    }
+    return allocator.realloc(out, n);
+}
+
+fn hexValue(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
+}
+
 fn routeWithQueryImpl(
     allocator: std.mem.Allocator,
     store: *state.Store,
@@ -548,13 +581,18 @@ fn routeWithQueryImpl(
     // Fleet-level task index (the operator's cross-Actor view of the
     // ledger). An optional ?actorId= filters to one Actor — the same
     // rendering as the Actor-scoped list.
-    if (std.mem.eql(u8, path, "/v1/tasks") and std.mem.eql(u8, method, "GET")) {
+    if (std.mem.eql(u8, path, "/v1/tasks")) {
+        if (!std.mem.eql(u8, method, "GET")) return errorResponse(allocator, "405 Method Not Allowed", "method not allowed");
         if (query.len > 0) {
             var it = std.mem.splitScalar(u8, query, '&');
             while (it.next()) |pair| {
-                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-                if (std.mem.eql(u8, pair[0..eq], "actorId")) {
-                    const actor_id = pair[eq + 1 ..];
+                const eq = std.mem.indexOfScalar(u8, pair, '=') orelse
+                    return errorResponse(allocator, "400 Bad Request", "malformed query parameter");
+                const key = percentDecode(allocator, pair[0..eq]) catch return oom();
+                defer allocator.free(key);
+                if (std.mem.eql(u8, key, "actorId")) {
+                    const actor_id = percentDecode(allocator, pair[eq + 1 ..]) catch return oom();
+                    defer allocator.free(actor_id);
                     if (store.actorState(actor_id) == .missing) return notFound(allocator);
                     const list = store.tasksForActorJSON(allocator, actor_id) catch return oom();
                     return json("200 OK", list);

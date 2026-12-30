@@ -258,20 +258,61 @@ test "task assignment: the fleet index lists across Actors and filters by actorI
     defer freeResp(&r2);
     try testing.expectEqualStrings("201 Created", r2.status);
 
-    // The fleet index shows both.
+    const TaskView = struct { id: []const u8 = "", actorId: []const u8 = "" };
+
+    // The fleet index shows both, with exact task identities.
     var all = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", 100);
     defer freeResp(&all);
     try testing.expectEqualStrings("200 OK", all.status);
-    try testing.expect(std.mem.indexOf(u8, all.body, "first") != null);
-    try testing.expect(std.mem.indexOf(u8, all.body, "second") != null);
+    const parsed_all = try std.json.parseFromSlice([]TaskView, testing.allocator, all.body, .{ .ignore_unknown_fields = true });
+    defer parsed_all.deinit();
+    try testing.expectEqual(@as(usize, 2), parsed_all.value.len);
+    try testing.expectEqualStrings("tk-1", parsed_all.value[0].id);
+    try testing.expectEqualStrings("ac-000001", parsed_all.value[0].actorId);
+    try testing.expectEqualStrings("tk-2", parsed_all.value[1].id);
+    try testing.expectEqualStrings("ac-000002", parsed_all.value[1].actorId);
 
-    // The actorId filter narrows to one.
+    // The actorId filter narrows to one, rendering identically to the
+    // Actor-scoped list.
     const q = "actorId=ac-000002";
     var filtered = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, q, 100);
     defer freeResp(&filtered);
     try testing.expectEqualStrings("200 OK", filtered.status);
-    try testing.expect(std.mem.indexOf(u8, filtered.body, "second") != null);
-    try testing.expect(std.mem.indexOf(u8, filtered.body, "first") == null);
+    const parsed_filtered = try std.json.parseFromSlice([]TaskView, testing.allocator, filtered.body, .{ .ignore_unknown_fields = true });
+    defer parsed_filtered.deinit();
+    try testing.expectEqual(@as(usize, 1), parsed_filtered.value.len);
+    try testing.expectEqualStrings("tk-2", parsed_filtered.value[0].id);
+    try testing.expectEqualStrings("ac-000002", parsed_filtered.value[0].actorId);
+    var scoped = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000002/tasks", "", 100);
+    defer freeResp(&scoped);
+    try testing.expectEqualStrings("200 OK", scoped.status);
+    try testing.expectEqualStrings(scoped.body, filtered.body);
+
+    // Percent-encoded values and names decode before matching: neither
+    // ?actorId=ac%2D000002 nor ?%61ctorId=ac-000002 falls through to
+    // the fleet list.
+    var encoded_value = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "actorId=ac%2D000002", 100);
+    defer freeResp(&encoded_value);
+    try testing.expectEqualStrings("200 OK", encoded_value.status);
+    try testing.expectEqualStrings(scoped.body, encoded_value.body);
+    var encoded_key = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "%61ctorId=ac-000002", 100);
+    defer freeResp(&encoded_key);
+    try testing.expectEqualStrings("200 OK", encoded_key.status);
+    try testing.expectEqualStrings(scoped.body, encoded_key.body);
+
+    // A bare key without '=' is rejected rather than silently ignored;
+    // actorId= keeps its existing empty-Actor 404 behavior.
+    var bare = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "actorId", 100);
+    defer freeResp(&bare);
+    try testing.expectEqualStrings("400 Bad Request", bare.status);
+    var empty = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "actorId=", 100);
+    defer freeResp(&empty);
+    try testing.expectEqualStrings("404 Not Found", empty.status);
+
+    // Unsupported methods on the collection route answer 405.
+    var wrong_method = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/tasks", "", 100);
+    defer freeResp(&wrong_method);
+    try testing.expectEqualStrings("405 Method Not Allowed", wrong_method.status);
 
     // An unknown Actor in the filter 404s.
     var unknown = api.routeWithQuery(testing.allocator, &store, rt.backend(), null, "GET", "/v1/tasks", "", false, "actorId=ac-999999", 100);
