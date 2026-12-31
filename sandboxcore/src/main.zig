@@ -27,6 +27,7 @@
 const std = @import("std");
 const api = @import("api.zig");
 const images = @import("images.zig");
+const registry = @import("registry.zig");
 const runtime = @import("runtime.zig");
 const config = @import("config.zig");
 const httpio = @import("httpio.zig");
@@ -212,12 +213,17 @@ pub fn main() !void {
     std.log.info("standalone worker runtime ready (runsc: {s}, sandbox root: {s})", .{ rt.runsc, config.sandbox_root });
 
     // Image stager: unpacks sandbox image tarballs into the images dir
-    // (the rootfs a Worker bundle consumes). Stateless per request.
+    // (the rootfs a Worker bundle consumes), and pulls them from an OCI
+    // Distribution registry reference (the image streaming MVP). The
+    // HTTP transport borrows this scope's io, so it is constructed
+    // beside the Stager it serves.
+    var reg_http = registry.HttpTransport.init(allocator, threaded_rt.io());
     var st = images.Stager.init(allocator, threaded_rt.io(), config.images_dir, null, config.runsc_timeout_ns) catch |err| {
         std.log.err("image stager init failed: {s}", .{@errorName(err)});
         return err;
     };
     defer st.deinit();
+    st.attachPullTransport(reg_http.transport());
 
     // Raw socket: create, bind, listen (sandboxd's proven loop), with the
     // syscall results decoded before any narrowing.

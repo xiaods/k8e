@@ -193,31 +193,62 @@ fn warmPoolReconcile(
     return resp;
 }
 
-/// Image staging (standalone mode): unpacks an OCI rootfs tarball into
-/// the images directory so Actor bundles can use it as their rootfs.
+/// Image staging (standalone mode): unpacks an OCI rootfs into the
+/// images directory so Actor bundles can use it as their rootfs. The
+/// source is either a local tarball path or an OCI Distribution (Docker
+/// Registry v2) reference — the image streaming MVP, roadmap Phase 1.
 /// The stager is shared across handler threads (its calls are
-/// serialized internally); staging failures answer 502 with the last
-/// good image untouched.
+/// serialized internally); staging failures answer 502/503 with the
+/// last good image untouched.
 fn stageImage(
     allocator: std.mem.Allocator,
     st: ?*images.Stager,
     body: []const u8,
 ) Response {
     const s = st orelse return errorResponse(allocator, "503 Service Unavailable", "image stager not attached");
-    const Parsed = struct { name: []const u8 = "", tarball: []const u8 = "" };
+    const Parsed = struct { name: []const u8 = "", tarball: []const u8 = "", reference: []const u8 = "" };
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
         return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
     };
     defer parsed.deinit();
-    if (parsed.value.name.len == 0 or parsed.value.tarball.len == 0) {
-        return errorResponse(allocator, "400 Bad Request", "name and tarball are required");
+    if (parsed.value.name.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name is required");
+    }
+    if (parsed.value.tarball.len > 0 and parsed.value.reference.len > 0) {
+        return errorResponse(allocator, "400 Bad Request", "provide either tarball or reference, not both");
+    }
+    if (parsed.value.tarball.len == 0 and parsed.value.reference.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name and tarball or reference are required");
     }
     // Build the success body BEFORE staging: allocating it after a
     // successful publish could fail and report 500 for an image that
     // is already live (the name charset is validated, so embedding it
     // here is safe). It is freed on every staging-failure return below
     // and owned by the 201 Response on success.
-    const body_ok = std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\"}}", .{parsed.value.name}) catch return oom();
+    const body_ok = if (parsed.value.reference.len > 0)
+        std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\",\"pulled\":true}}", .{parsed.value.name}) catch return oom()
+    else
+        std.fmt.allocPrint(allocator, "{{\"staged\":true,\"name\":\"{s}\"}}", .{parsed.value.name}) catch return oom();
+    if (parsed.value.reference.len > 0) {
+        s.stagePull(parsed.value.name, parsed.value.reference) catch |err| {
+            allocator.free(body_ok);
+            return switch (err) {
+                error.InvalidImageName => errorResponse(allocator, "400 Bad Request", "invalid image name"),
+                error.RegistryNotAttached => errorResponse(allocator, "503 Service Unavailable", "registry transport not attached"),
+                error.InvalidReference => errorResponse(allocator, "400 Bad Request", "invalid reference (expected [http(s)://]host[:port]/repo[:tag|@sha256:...])"),
+                error.RegistryUnreachable => errorResponse(allocator, "502 Bad Gateway", "registry unreachable"),
+                error.ManifestFailed => errorResponse(allocator, "502 Bad Gateway", "manifest fetch failed (unknown repository or tag?)"),
+                error.ManifestMalformed => errorResponse(allocator, "502 Bad Gateway", "manifest is not a schema-2 document"),
+                error.LayerFailed => errorResponse(allocator, "502 Bad Gateway", "layer fetch failed"),
+                error.LayerMediaType => errorResponse(allocator, "502 Bad Gateway", "unsupported layer media type"),
+                error.LayerTooBig => errorResponse(allocator, "502 Bad Gateway", "layer exceeds the in-memory pull cap"),
+                error.UnpackFailed, error.UnpackTimedOut => errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
+                error.MergeFailed, error.StagingWriteFailed => errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
+                error.OutOfMemory => oom(),
+            };
+        };
+        return json("201 Created", body_ok);
+    }
     s.stage(parsed.value.name, parsed.value.tarball) catch |err| {
         allocator.free(body_ok);
         return switch (err) {
