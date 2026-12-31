@@ -181,6 +181,18 @@ pub fn main() !void {
             workbench_token,
             config.runsc_timeout_ns,
         );
+        // The per-node Actor budget (pillar 2's density target): 0 (the
+        // default) leaves placement to the scheduler; a value pins each
+        // Pod to the least-loaded node under the budget.
+        if (std.c.getenv("K8E_SANDBOX_NODES_BUDGET")) |budget| {
+            const b = std.mem.sliceTo(budget, 0);
+            if (b.len > 0) {
+                rt_cluster.?.nodes_budget = std.fmt.parseInt(u32, b, 10) catch |err| {
+                    std.log.err("K8E_SANDBOX_NODES_BUDGET={s} is not a number: {s}", .{ b, @errorName(err) });
+                    return error.InvalidNodesBudget;
+                };
+            }
+        }
         // The workbench credential the proxies present (the Secret's
         // value — the launchers inject the same into each sandbox).
         rt_cluster.?.workbench_token = workbench_token;

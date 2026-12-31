@@ -203,6 +203,11 @@ print(",".join(n for n in nodes if n) or "(none)")
 PYEOF
 )
 echo "pod node placement: $PINNED"
+# The placement is asserted, not just printed: the Pod must be pinned to
+# the least-loaded node (node-a — the fake's inventory has no Pods on it
+# yet), which is what the budget decision promises.
+[ "$PINNED" = "node-a" ] || { echo "placement assertion failed: expected node-a, got $PINNED"; exit 1; }
+echo "placement asserted (node-a)"
 
 # ── 2. claim: the Actor binds, the Pod is untouched ──────────────────────
 
