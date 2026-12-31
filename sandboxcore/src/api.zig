@@ -1058,9 +1058,14 @@ pub fn copyDir(allocator: std.mem.Allocator, src: []const u8, dst: []const u8) !
             defer _ = std.c.fclose(out);
             var buf: [16384]u8 = undefined;
             while (true) {
+                // fread answers 0 on EOF *and* on a read error (the
+                // exact trap kube.zig documents): distinguish them with
+                // ferror, and check fwrite — a disk-full or short write
+                // must fail the copy, not silently truncate the
+                // checkpoint.
                 const n = std.c.fread(&buf, 1, buf.len, in);
                 if (n == 0) break;
-                _ = std.c.fwrite(&buf, 1, n, out);
+                if (std.c.fwrite(&buf, 1, n, out) != n) return error.CopyFailed;
             }
         }
     }
