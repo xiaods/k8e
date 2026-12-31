@@ -1342,6 +1342,80 @@ fn createTaskRoute(
     return resp;
 }
 
+/// POST /v1/actors/bulk-reset: restores a batch of Actors to their
+/// checkpoints (the RL bulk-reset primitive). Each id runs
+/// sleep-then-wake (running: checkpoint + restore; sleeping: restore
+/// only). The batch is sequential — one Actor's lifecycle gate
+/// serializes its own cycle, and a failed item is reported and skipped,
+/// never aborting the rest. The response lists per-item outcomes so the
+/// caller can retry exactly the failures.
+fn bulkResetRoute(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    const Parsed = struct { ids: []const []const u8 = &.{} };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.ids.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "ids is required (non-empty)");
+    }
+    var out = std.array_list.Managed(u8).init(allocator);
+    errdefer out.deinit();
+    var reset: usize = 0;
+    var failed: usize = 0;
+    try out.appendSlice("{\"results\":[");
+    for (parsed.value.ids, 0..) |id, i| {
+        if (i > 0) try out.append(',');
+        // sleep (skipped for already-sleeping Actors — its 409 counts
+        // as progress) + wake, reusing the single-Actor handlers' gates
+        // and rollbacks.
+        const sleep_resp = sleepActor(allocator, store, backend, id, now_secs);
+        const sleep_ok = std.mem.startsWith(u8, sleep_resp.status, "2") or
+            std.mem.eql(u8, sleep_resp.status, "409 Conflict");
+        if (!sleep_ok) {
+            failed += 1;
+            try out.appendSlice("{\"id\":\"");
+            try state.appendEscapedJSON(&out, id);
+            try out.appendSlice("\",\"reset\":false,\"stage\":\"sleep\",\"error\":\"");
+            try state.appendEscapedJSON(&out, sleep_resp.status);
+            try out.appendSlice("\"}");
+            if (sleep_resp.owned) allocator.free(sleep_resp.body);
+            continue;
+        }
+        if (sleep_resp.owned) allocator.free(sleep_resp.body);
+        const wake_resp = wakeActor(allocator, store, backend, id, now_secs);
+        const wake_ok = std.mem.startsWith(u8, wake_resp.status, "2");
+        if (wake_ok) {
+            reset += 1;
+            try out.appendSlice("{\"id\":\"");
+            try state.appendEscapedJSON(&out, id);
+            try out.appendSlice("\",\"reset\":true}");
+        } else {
+            failed += 1;
+            try out.appendSlice("{\"id\":\"");
+            try state.appendEscapedJSON(&out, id);
+            try out.appendSlice("\",\"reset\":false,\"stage\":\"wake\",\"error\":\"");
+            try state.appendEscapedJSON(&out, wake_resp.status);
+            try out.appendSlice("\"}");
+        }
+        if (wake_resp.owned) allocator.free(wake_resp.body);
+    }
+    try out.appendSlice("],\"reset\":");
+    var num_buf: [32]u8 = undefined;
+    try out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{reset}) catch "0");
+    try out.appendSlice(",\"failed\":");
+    try out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{failed}) catch "0");
+    try out.appendSlice("}");
+    var resp = json("200 OK", out.items);
+    resp.mutated = reset > 0;
+    return resp;
+}
+
 fn sleepActor(
     allocator: std.mem.Allocator,
     store: *state.Store,
