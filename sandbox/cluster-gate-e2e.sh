@@ -191,6 +191,24 @@ core /v1/warm-pool/reconcile -X POST | grep -q '"started":1'
 [[ "$(pod_count)" -ge 1 ]] || { echo "no Pod created by the warm pool"; exit 1; }
 echo "warm pool topped up (1 warm Actor with a live fake Pod)"
 
+# The per-node placement: the Worker pins the Pod to the least-loaded
+# node under its budget (pillar 2's density target).
+PINNED=$(python3 - "$FAKE_PORT" << 'PYEOF'
+import json, urllib.request, sys
+port = sys.argv[1]
+with urllib.request.urlopen("http://127.0.0.1:%s/api/v1/namespaces/sandbox-matrix/pods?labelSelector={SECRET_8cyqkdsr}" % port, timeout=5) as r:
+    items = json.load(r)["items"]
+nodes = [i.get("spec", {}).get("nodeName", "") for i in items]
+print(",".join(n for n in nodes if n) or "(none)")
+PYEOF
+)
+echo "pod node placement: $PINNED"
+# The placement is asserted, not just printed: the Pod must be pinned to
+# the least-loaded node (node-a — the fake's inventory has no Pods on it
+# yet), which is what the budget decision promises.
+[ "$PINNED" = "node-a" ] || { echo "placement assertion failed: expected node-a, got $PINNED"; exit 1; }
+echo "placement asserted (node-a)"
+
 # ── 2. claim: the Actor binds, the Pod is untouched ──────────────────────
 
 CLAIMED=$(core /v1/warm-pool/claim -X POST -H 'Content-Type: application/json' \
