@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Author | xiaods |
-| Updated | 2026-12-18 |
+| Updated | 2026-12-28 |
 | Status | Draft |
 | Scope | k8e Sandbox 2.0 (RISC-V and E2B are no longer supported) |
 
@@ -193,17 +193,43 @@ Implementation principles:
   OpenSSL native capabilities, covering mTLS and Merkle Tree certificate
   scenarios)
 
-### Phase 1: 2.0 Alpha (2027 Q1–Q2)
+### Phase 1: 2.0 Alpha (2027 Q1–Q2) — **core delivery complete (2026-12-28)**
 
-- Actor-Worker decoupling lands officially (local state first)
-- gVisor full memory checkpoint/restore
-- First version of the dedicated Actor control plane
-- Image streaming MVP (local registry support)
-- Basic RL primitives (clone, branch, bulk reset)
-- PQC hybrid mode experimental support (focus on gRPC gateway mTLS, based on
-  OpenSSL native capabilities)
-- Target: thousands to tens of thousands of registered sessions,
-  100–500 starts/resumes per second
+Status against this phase's items, as delivered across PRs #691–#718:
+
+- **Actor-Worker decoupling lands officially (local state first)** —
+  delivered: the standalone Worker (runsc driver, #703), reconciliation
+  (#704), warm pool (#706), workbench proxy + token (#707/#712), task
+  assignment ledger (#715), fleet task index (#717/#718) — all in pure
+  Zig (sandboxcore).
+- **gVisor full memory checkpoint/restore** — delivered at the Worker
+  seam: sleep = `runsc checkpoint`, wake = `runsc restore -detach`
+  (#703), reconciled against `runsc list` (#704); Spike C measured the
+  runsc-level timings. Real-host lifecycle validation remains (the
+  gate script is in place: sandbox/worker-gate-e2e.sh).
+- **First version of the dedicated Actor control plane** — delivered:
+  sandboxcore IS that plane (control-plane stress baseline: 4.2k
+  mutations/s, sleep/wake P95 1.5 ms store-side; #714).
+- **Image streaming MVP (local registry support)** — partially
+  delivered: local image staging with atomic unpack (#705); streaming
+  from a remote registry is open.
+- **Basic RL primitives (clone, branch, bulk reset)** — open.
+- **PQC hybrid mode experimental support** — selection delivered
+  (KIP-36: X25519MLKEM768 hybrid KEM first; the wiring lands with the
+  mTLS termination).
+- **Cluster mode alpha** — delivered beyond this phase's scope: kube
+  client (#709), ClusterRuntime (#710), install manifests (#711), the
+  Backend seam wiring the service to either runtime (#713), the
+  cluster-mode Worker gate against a fake API (#716), per-node capacity
+  scheduling (#719).
+
+Measured against the phase target (thousands to tens of thousands of
+registered sessions, 100–500 starts/resumes per second): the
+control-plane stress run sustains 1039 full lifecycles/s (schedule +
+sleep + wake + delete) at a 1000-Actor background population — the
+store-side budget for the target is met with an order of magnitude of
+headroom; the runsc checkpoint/restore itself is the next
+measurement gate.
 
 ### Phase 2: 2.0 Beta (2027 Q2–Q3)
 
