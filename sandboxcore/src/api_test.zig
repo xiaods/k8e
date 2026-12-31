@@ -373,7 +373,7 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     // Sleep the Actor (checkpoint exists at the canonical path), then
     // clone it. The fake's checkpoint dir is the runtime's canonical
     // one; create it so the copy has something to copy.
-    const resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/sleep", "", 100);
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/sleep", "", 100);
     defer freeResp(&resp);
     try testing.expectEqualStrings("200 OK", resp.status);
 
@@ -387,7 +387,7 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     try runtime.mkdirp(ckpt_dir);
     try fixtures.writeFile(marker, "checkpoint-bytes");
 
-    const clone_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-1\"}", 200);
+    var clone_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-1\"}", 200);
     defer freeResp(&clone_resp);
     try testing.expectEqualStrings("201 Created", clone_resp.status);
     // The clone is SLEEPING: it owns a checkpoint copy but no sandbox —
@@ -406,16 +406,16 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     try testing.expectEqualStrings("checkpoint-bytes", copied);
 
     // The source is untouched (still sleeping, its checkpoint intact).
-    const src = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
+    var src = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
     defer freeResp(&src);
     try testing.expectEqualStrings("200 OK", src.status);
     try testing.expect(std.mem.indexOf(u8, src.body, "\"status\":\"sleeping\"") != null);
 
     // Cloning a running Actor answers 409 (no checkpoint to branch from).
-    const wake_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/wake", "", 300);
+    var wake_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/wake", "", 300);
     defer freeResp(&wake_resp);
     try testing.expectEqualStrings("200 OK", wake_resp.status);
-    const clone2 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-2\"}", 300);
+    var clone2 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-2\"}", 300);
     defer freeResp(&clone2);
     try testing.expectEqualStrings("409 Conflict", clone2.status);
 }
@@ -435,14 +435,18 @@ test "bulk reset restores a batch to their checkpoints, reporting per-item outco
     testing.allocator.free(wid);
     try rt.createBundle("ac-000001", "/opt/img");
     try rt.createBundle("ac-000002", "/opt/img");
-    _ = try store.scheduleActor("t", "a", 0);
-    _ = try store.scheduleActor("t", "b", 0);
+    const first = try store.scheduleActor("t", "a", 0);
+    defer testing.allocator.free(first.id);
+    defer testing.allocator.free(first.worker_id);
+    const second = try store.scheduleActor("t", "b", 0);
+    defer testing.allocator.free(second.id);
+    defer testing.allocator.free(second.worker_id);
 
     // One running (sleep+wake resets it), one already sleeping (the
     // sleep 409 counts as progress; the wake resets it). An unknown id
     // fails its item without stopping the batch.
     const body = "{\"ids\":[\"ac-000001\",\"ac-000002\",\"ac-999999\"]}";
-    const resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", body, 100);
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", body, 100);
     defer freeResp(&resp);
     try testing.expectEqualStrings("200 OK", resp.status);
     try testing.expect(std.mem.indexOf(u8, resp.body, "\"reset\":2") != null);
@@ -452,15 +456,15 @@ test "bulk reset restores a batch to their checkpoints, reporting per-item outco
     try testing.expect(std.mem.indexOf(u8, resp.body, "\"stage\":\"sleep\"") != null);
 
     // Both Actors end running (reset to their checkpoints).
-    const one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
     defer freeResp(&one);
     try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"running\"") != null);
-    const two = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000002", "", 200);
+    var two = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000002", "", 200);
     defer freeResp(&two);
     try testing.expect(std.mem.indexOf(u8, two.body, "\"status\":\"running\"") != null);
 
     // An empty ids list answers 400.
-    const empty = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", "{\"ids\":[]}", 200);
+    var empty = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", "{\"ids\":[]}", 200);
     defer freeResp(&empty);
     try testing.expectEqualStrings("400 Bad Request", empty.status);
 }

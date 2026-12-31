@@ -625,6 +625,13 @@ fn routeWithQueryImpl(
         if (std.mem.endsWith(u8, sub, "/clone") and std.mem.eql(u8, method, "POST")) {
             return cloneActorRoute(allocator, store, backend, sub[0 .. sub.len - "/clone".len], body, now_secs);
         }
+        // Bulk reset (RL primitive, KIP-35 Phase 1): restore a batch of
+        // Actors to their checkpoints — each id runs its own
+        // sleep-then-wake cycle. Per-item outcomes; one failure does
+        // not stop the batch.
+        if (std.mem.eql(u8, sub, "bulk-reset") and std.mem.eql(u8, method, "POST")) {
+            return bulkResetRoute(allocator, store, backend, body, now_secs, persist);
+        }
         if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "POST")) {
             return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs, persist);
         }
@@ -1355,7 +1362,9 @@ fn bulkResetRoute(
     backend: ?runtime.Backend,
     body: []const u8,
     now_secs: i64,
+    persist: ?PersistFn,
 ) Response {
+    _ = persist;
     const Parsed = struct { ids: []const []const u8 = &.{} };
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
         return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
@@ -1365,12 +1374,11 @@ fn bulkResetRoute(
         return errorResponse(allocator, "400 Bad Request", "ids is required (non-empty)");
     }
     var out = std.array_list.Managed(u8).init(allocator);
-    errdefer out.deinit();
     var reset: usize = 0;
     var failed: usize = 0;
-    try out.appendSlice("{\"results\":[");
+    out.appendSlice("{\"results\":[") catch return oom();
     for (parsed.value.ids, 0..) |id, i| {
-        if (i > 0) try out.append(',');
+        if (i > 0) out.append(',') catch return oom();
         // sleep (skipped for already-sleeping Actors — its 409 counts
         // as progress) + wake, reusing the single-Actor handlers' gates
         // and rollbacks.
@@ -1379,11 +1387,11 @@ fn bulkResetRoute(
             std.mem.eql(u8, sleep_resp.status, "409 Conflict");
         if (!sleep_ok) {
             failed += 1;
-            try out.appendSlice("{\"id\":\"");
-            try state.appendEscapedJSON(&out, id);
-            try out.appendSlice("\",\"reset\":false,\"stage\":\"sleep\",\"error\":\"");
-            try state.appendEscapedJSON(&out, sleep_resp.status);
-            try out.appendSlice("\"}");
+            out.appendSlice("{\"id\":\"") catch return oom();
+            state.appendEscapedJSON(&out, id) catch return oom();
+            out.appendSlice("\",\"reset\":false,\"stage\":\"sleep\",\"error\":\"") catch return oom();
+            state.appendEscapedJSON(&out, sleep_resp.status) catch return oom();
+            out.appendSlice("\"}") catch return oom();
             if (sleep_resp.owned) allocator.free(sleep_resp.body);
             continue;
         }
@@ -1392,26 +1400,28 @@ fn bulkResetRoute(
         const wake_ok = std.mem.startsWith(u8, wake_resp.status, "2");
         if (wake_ok) {
             reset += 1;
-            try out.appendSlice("{\"id\":\"");
-            try state.appendEscapedJSON(&out, id);
-            try out.appendSlice("\",\"reset\":true}");
+            out.appendSlice("{\"id\":\"") catch return oom();
+            state.appendEscapedJSON(&out, id) catch return oom();
+            out.appendSlice("\",\"reset\":true}") catch return oom();
         } else {
             failed += 1;
-            try out.appendSlice("{\"id\":\"");
-            try state.appendEscapedJSON(&out, id);
-            try out.appendSlice("\",\"reset\":false,\"stage\":\"wake\",\"error\":\"");
-            try state.appendEscapedJSON(&out, wake_resp.status);
-            try out.appendSlice("\"}");
+            out.appendSlice("{\"id\":\"") catch return oom();
+            state.appendEscapedJSON(&out, id) catch return oom();
+            out.appendSlice("\",\"reset\":false,\"stage\":\"wake\",\"error\":\"") catch return oom();
+            state.appendEscapedJSON(&out, wake_resp.status) catch return oom();
+            out.appendSlice("\"}") catch return oom();
         }
         if (wake_resp.owned) allocator.free(wake_resp.body);
     }
-    try out.appendSlice("],\"reset\":");
+    out.appendSlice("],\"reset\":") catch return oom();
     var num_buf: [32]u8 = undefined;
-    try out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{reset}) catch "0");
-    try out.appendSlice(",\"failed\":");
-    try out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{failed}) catch "0");
-    try out.appendSlice("}");
-    var resp = json("200 OK", out.items);
+    out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{reset}) catch return oom()) catch return oom();
+    out.appendSlice(",\"failed\":") catch return oom();
+    out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{failed}) catch return oom()) catch return oom();
+    out.appendSlice("}") catch return oom();
+    // The response body owns the buffer (the api convention: the
+    // array_list is drained into the slice, the caller frees it).
+    var resp = json("200 OK", out.toOwnedSlice() catch return oom());
     resp.mutated = reset > 0;
     return resp;
 }
