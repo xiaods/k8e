@@ -180,6 +180,7 @@ pub const Backend = struct {
         listSandboxes: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]Container,
         checkpoint: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
         restore: *const fn (ctx: *anyopaque, id: []const u8) anyerror!void,
+        checkpointDir: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8) anyerror![]u8,
         workbenchRequest: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse,
         /// Same as workbenchRequest, plus an out-parameter that records the
         /// upstream HTTP status as soon as it is parsed — even if copying the
@@ -208,6 +209,11 @@ pub const Backend = struct {
     }
     pub fn restore(self: Backend, id: []const u8) !void {
         return self.vtable.restore(self.ctx, id);
+    }
+    /// The canonical checkpoint directory for one Actor (the clone
+    /// route's copy source/destination). Caller frees.
+    pub fn checkpointDir(self: Backend, allocator: std.mem.Allocator, id: []const u8) ![]u8 {
+        return self.vtable.checkpointDir(self.ctx, allocator, id);
     }
     pub fn workbenchRequest(self: Backend, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) !WorkbenchResponse {
         return self.workbenchRequestObserved(allocator, id, method, path, body, null);
@@ -296,6 +302,7 @@ pub const Runtime = struct {
             .listSandboxes = listSandboxesThunk,
             .checkpoint = checkpointThunk,
             .restore = restoreThunk,
+            .checkpointDir = checkpointDirThunk,
             .workbenchRequest = workbenchRequestThunk,
             .workbenchRequestObserved = workbenchRequestObservedThunk,
         } };
@@ -328,6 +335,11 @@ pub const Runtime = struct {
     fn restoreThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         return self.restore(id);
+    }
+    fn checkpointDirThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8) anyerror![]u8 {
+        _ = allocator;
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return self.checkpointDir(id);
     }
     fn workbenchRequestThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8, method: []const u8, path: []const u8, body: []const u8) anyerror!WorkbenchResponse {
         const self: *Runtime = @ptrCast(@alignCast(ctx));

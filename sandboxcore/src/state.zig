@@ -1169,6 +1169,93 @@ pub const Store = struct {
         return out.toOwnedSlice();
     }
 
+    /// setCheckpointRef updates one Actor's checkpoint_ref (the clone
+    /// route points the clone at its own copy after the files land).
+    /// False when the Actor is unknown.
+    pub fn setCheckpointRef(self: *Store, id: []const u8, checkpoint_ref: []const u8, now_secs: i64) !bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        for (self.actors.items) |*rec| {
+            if (std.mem.eql(u8, rec.id, id)) {
+                if (std.mem.eql(u8, rec.checkpoint_ref, checkpoint_ref)) return true;
+                const dup = try self.allocator.dupe(u8, checkpoint_ref);
+                self.allocator.free(rec.checkpoint_ref);
+                rec.checkpoint_ref = dup;
+                rec.last_transition_at = now_secs;
+                self.mutations += 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// cloneActor records a clone of a sleeping Actor: a new running
+    /// Actor on a fresh id whose checkpoint_ref points at the clone's
+    /// own copy (the caller copies the checkpoint files; the ledger
+    /// only records the lineage). The source must be sleeping — a
+    /// running Actor has no checkpoint to branch from.
+    pub fn cloneActor(self: *Store, source_id: []const u8, tenant_id: []const u8, name: []const u8, clone_checkpoint_ref: []const u8, now_secs: i64) !struct { id: []const u8, worker_id: []const u8 } {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var source: ?Actor = null;
+        for (self.actors.items) |rec| {
+            if (std.mem.eql(u8, rec.id, source_id)) {
+                source = rec;
+                break;
+            }
+        }
+        const src = source orelse return error.UnknownActor;
+        if (!std.mem.eql(u8, src.status, actor_sleeping)) return error.WrongState;
+        // The Worker capacity check mirrors scheduleActor's (the clone
+        // is a new running Actor consuming a slot).
+        var best: ?Worker = null;
+        var best_free: i64 = 0;
+        for (self.workers.items) |worker| {
+            if (!std.mem.eql(u8, worker.status, worker_ready)) continue;
+            var running: i64 = 0;
+            for (self.actors.items) |rec| {
+                if (std.mem.eql(u8, rec.worker_id, worker.id) and std.mem.eql(u8, rec.status, actor_running)) running += 1;
+            }
+            const free = @as(i64, worker.capacity) - running;
+            if (free > best_free or best == null) {
+                best_free = free;
+                best = worker;
+            }
+        }
+        const worker = best orelse return error.NoCapacity;
+        if (best_free <= 0) return error.NoCapacity;
+
+        // The printed id transfers directly into the record (no second
+        // allocation to leak).
+        const id = try std.fmt.allocPrint(self.allocator, "ac-{d:0>6}", .{self.next_actor_id});
+        errdefer self.allocator.free(id);
+        const owned = blk: {
+            const worker_dup = try self.allocator.dupe(u8, worker.id);
+            errdefer self.allocator.free(worker_dup);
+            const tenant_dup = try self.allocator.dupe(u8, tenant_id);
+            errdefer self.allocator.free(tenant_dup);
+            const name_dup = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(name_dup);
+            const ckpt_dup = try self.allocator.dupe(u8, clone_checkpoint_ref);
+            errdefer self.allocator.free(ckpt_dup);
+            break :blk Actor{
+                .id = id,
+                .worker_id = worker_dup,
+                .status = try self.allocator.dupe(u8, actor_running),
+                .tenant_id = tenant_dup,
+                .name = name_dup,
+                .checkpoint_ref = ckpt_dup,
+                .created_at = now_secs,
+                .last_transition_at = now_secs,
+            };
+        };
+        errdefer freeActorFields(self.allocator, owned);
+        try self.actors.append(owned);
+        self.next_actor_id += 1;
+        self.mutations += 1;
+        return .{ .id = try self.allocator.dupe(u8, owned.id), .worker_id = try self.allocator.dupe(u8, owned.worker_id) };
+    }
+
     /// createTask records one task assignment against an Actor. The
     /// Actor must exist; the task starts as `dispatched` (the caller
     /// upgrades it after the proxy attempt). Caller frees with

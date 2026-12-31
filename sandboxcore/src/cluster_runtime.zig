@@ -59,6 +59,7 @@ pub fn backend(self: *ClusterRuntime) runtime.Backend {
         .listSandboxes = listSandboxesThunk,
         .checkpoint = unsupportedThunk,
         .restore = unsupportedThunk,
+        .checkpointDir = unsupportedDirThunk,
         .workbenchRequest = workbenchThunk,
         .workbenchRequestObserved = workbenchObservedThunk,
     } };
@@ -173,6 +174,13 @@ fn stateWord(allocator: std.mem.Allocator, phase: []const u8) ![]u8 {
 
 fn unsupportedThunk(ctx: *anyopaque, id: []const u8) anyerror!void {
     _ = ctx;
+    _ = id;
+    return error.UnsupportedByCluster;
+}
+
+fn unsupportedDirThunk(ctx: *anyopaque, allocator: std.mem.Allocator, id: []const u8) anyerror![]u8 {
+    _ = ctx;
+    _ = allocator;
     _ = id;
     return error.UnsupportedByCluster;
 }

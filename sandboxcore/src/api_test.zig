@@ -351,6 +351,76 @@ test "task assignment: a failed delivery marks the task failed, the ledger keeps
     try testing.expect(std.mem.indexOf(u8, list.body, "\"status\":\"failed\"") != null);
 }
 
+test "clone branches a running Actor from a sleeping one's checkpoint" {
+    const base = try fixtures.testBase(testing.allocator, "clone");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "original", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+
+    // The bundle exists (the warm pool's ensure creates it); the wake's
+    // restore needs it as the cwd.
+    try rt.createBundle("ac-000001", "/opt/img");
+    // Sleep the Actor (checkpoint exists at the canonical path), then
+    // clone it. The fake's checkpoint dir is the runtime's canonical
+    // one; create it so the copy has something to copy.
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/sleep", "", 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("200 OK", resp.status);
+
+    // The runtime's canonical checkpoint path is <sandbox_root>/<id>/
+    // checkpoint (the fake runsc records the argv but writes no files):
+    // the test creates the checkpoint image itself.
+    const ckpt_dir = try std.fmt.allocPrint(testing.allocator, "{s}/ac-000001/checkpoint", .{base});
+    defer testing.allocator.free(ckpt_dir);
+    const marker = try std.fmt.allocPrint(testing.allocator, "{s}/img", .{ckpt_dir});
+    defer testing.allocator.free(marker);
+    // The fake runsc records the checkpoint argv but writes no files:
+    // the test creates the checkpoint image itself.
+    try runtime.mkdirp(ckpt_dir);
+    try fixtures.writeFile(marker, "checkpoint-bytes");
+
+    var clone_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-1\"}", 200);
+    defer freeResp(&clone_resp);
+    try testing.expectEqualStrings("201 Created", clone_resp.status);
+    std.debug.print("CLONERESP [{s}]\n", .{clone_resp.body[0..@min(clone_resp.body.len, 200)]});
+    try testing.expect(std.mem.indexOf(u8, clone_resp.body, "\"status\":\"running\"") != null);
+    try testing.expect(std.mem.indexOf(u8, clone_resp.body, "clone-1") != null);
+
+    // The clone's checkpoint is its OWN copy (the source's next wake
+    // cannot race it).
+    const clone_marker = try std.fmt.allocPrint(testing.allocator, "{s}/ac-000002/checkpoint/img", .{base});
+    defer testing.allocator.free(clone_marker);
+    const copied = fixtures.readFile(testing.allocator, clone_marker, 64) catch
+        return error.TestUnexpectedResult;
+    defer testing.allocator.free(copied);
+    try testing.expectEqualStrings("checkpoint-bytes", copied);
+
+    // The source is untouched (still sleeping, its checkpoint intact).
+    var src = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
+    defer freeResp(&src);
+    try testing.expectEqualStrings("200 OK", src.status);
+    try testing.expect(std.mem.indexOf(u8, src.body, "\"status\":\"sleeping\"") != null);
+
+    // Cloning a running Actor answers 409 (no checkpoint to branch from).
+    var wake_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/wake", "", 300);
+    defer freeResp(&wake_resp);
+    try testing.expectEqualStrings("200 OK", wake_resp.status);
+    var clone2 = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-2\"}", 300);
+    defer freeResp(&clone2);
+    try testing.expectEqualStrings("409 Conflict", clone2.status);
+}
+
 test "task assignment: 404 for an unknown Actor, 409 for a sleeping one" {
     var h = Harness.init();
     defer h.deinit();
@@ -507,11 +577,15 @@ const ObservedAcceptBackend = struct {
             .listSandboxes = failList,
             .checkpoint = failStart,
             .restore = failStart,
+            .checkpointDir = failDir,
             .workbenchRequest = failWb,
             .workbenchRequestObserved = observedWb,
         } };
     }
     fn failCreateBundle(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+        return error.Unsupported;
+    }
+    fn failDir(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror![]u8 {
         return error.Unsupported;
     }
     fn failStart(_: *anyopaque, _: []const u8) anyerror!void {
