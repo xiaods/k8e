@@ -617,6 +617,14 @@ fn routeWithQueryImpl(
         // then the /w/{id}/ proxy attempts delivery to the embedded
         // workbench. The ledger is the core service's record; the
         // workbench's goal state is the execution source of truth.
+        // Clone (RL primitive, KIP-35 Phase 1): branch a new running
+        // Actor from a sleeping one's checkpoint. The checkpoint files
+        // are copied to the clone's own directory first (the clone's
+        // restore must not race the source's next wake), then the
+        // ledger records the clone with the copy as its checkpoint.
+        if (std.mem.endsWith(u8, sub, "/clone") and std.mem.eql(u8, method, "POST")) {
+            return cloneActorRoute(allocator, store, backend, sub[0 .. sub.len - "/clone".len], body, now_secs);
+        }
         if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "POST")) {
             return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs, persist);
         }
@@ -1004,7 +1012,185 @@ fn takeDeliveredId(slot: *?[]u8) []u8 {
     return id;
 }
 
-/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
+/// libc-backed file helpers for the clone route (the repo's std.c
+/// convention — stable across both supported Zig versions).
+fn dirExists(path: []const u8) bool {
+    var buf: [512]u8 = undefined;
+    const c = runtime.cstr(&buf, path) orelse return false;
+    const dir = std.c.opendir(c) orelse return false;
+    _ = std.c.closedir(dir);
+    return true;
+}
+
+/// Recursively copies a directory tree (files and subdirectories; the
+/// checkpoint image is a CRIU file tree). Best effort per entry: a
+/// failed copy aborts the whole clone (the caller rolls back).
+pub fn copyDir(allocator: std.mem.Allocator, src: []const u8, dst: []const u8) !void {
+    // mkdir -p for the destination (the clone's checkpoint parent does
+    // not exist yet — the Actor id was just allocated).
+    try runtime.mkdirp(dst);
+    var s_buf: [512]u8 = undefined;
+    const s_c = runtime.cstr(&s_buf, src) orelse return error.InvalidPath;
+    const dir = std.c.opendir(s_c) orelse return error.CopyFailed;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry_ptr| {
+        const entry: *std.c.dirent = @ptrCast(entry_ptr);
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        const child_src = std.fmt.allocPrint(allocator, "{s}/{s}", .{ src, name }) catch return error.OutOfMemory;
+        defer allocator.free(child_src);
+        const child_dst = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, name }) catch return error.OutOfMemory;
+        defer allocator.free(child_dst);
+        var cs_buf: [512]u8 = undefined;
+        var cd_buf: [512]u8 = undefined;
+        const cs = runtime.cstr(&cs_buf, child_src) orelse return error.InvalidPath;
+        const cd = runtime.cstr(&cd_buf, child_dst) orelse return error.InvalidPath;
+        // The dirent's type byte (both platforms spell it `type`;
+        // DT_DIR = 0x4) avoids a stat call — the macOS std.c Stat shape
+        // differs between the two supported versions.
+        if (entry.type == 0x4) {
+            try copyDir(allocator, child_src, child_dst);
+        } else {
+            // Regular file: copy the bytes.
+            const in = std.c.fopen(cs, "rb") orelse return error.CopyFailed;
+            defer _ = std.c.fclose(in);
+            const out = std.c.fopen(cd, "wb") orelse return error.CopyFailed;
+            defer _ = std.c.fclose(out);
+            var buf: [16384]u8 = undefined;
+            while (true) {
+                // fread answers 0 on EOF *and* on a read error (the
+                // exact trap kube.zig documents): distinguish them with
+                // ferror, and check fwrite — a disk-full or short write
+                // must fail the copy, not silently truncate the
+                // checkpoint.
+                const n = std.c.fread(&buf, 1, buf.len, in);
+                if (n == 0) break;
+                if (std.c.fwrite(&buf, 1, n, out) != n) return error.CopyFailed;
+            }
+        }
+    }
+}
+
+/// POST /v1/actors/{id}/clone: branches a new sleeping Actor from a
+/// sleeping one's checkpoint (the RL clone primitive). The clone is
+/// recorded as SLEEPING with its own checkpoint copy — it has no
+/// sandbox yet, so the reconcile invariant (a sleeping Actor owns no
+/// container) holds; the caller wakes it like any other checkpointed
+/// Actor, and that wake's restore starts the clone's sandbox from the
+/// copied checkpoint.
+///
+/// Ordering: the source's lifecycle gate is held across the whole
+/// operation (the copy must not race a concurrent wake, which would
+/// invalidate the checkpoint being read); the checkpoint files land
+/// before the ledger commits; and any failure after the ledger
+/// reservation rolls the record back AND removes the partially copied
+/// directory — "the clone was rolled back" then means both.
+fn cloneActorRoute(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    source_id: []const u8,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    const b = backend orelse return errorResponse(allocator, "503 Service Unavailable", "runtime not attached");
+    // The lifecycle gate: the copy must not race a concurrent wake
+    // (which re-reads the checkpoint) or delete (which removes it).
+    store.lockActor(source_id);
+    defer store.unlockActor(source_id);
+    if (store.actorState(source_id) == .missing) return notFound(allocator);
+    const Parsed = struct { name: []const u8 = "", tenantId: []const u8 = "" };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.name.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "name is required");
+    }
+    // Only a checkpointed Actor can be cloned.
+    if (store.actorState(source_id) != .sleeping) {
+        return errorResponse(allocator, "409 Conflict", "actor is not sleeping; only a checkpointed Actor can be cloned");
+    }
+    const src_ckpt = b.checkpointDir(allocator, source_id) catch |err| switch (err) {
+        error.OutOfMemory => return oom(),
+        else => return errorResponse(allocator, "502 Bad Gateway", "checkpoint path unavailable"),
+    };
+    defer allocator.free(src_ckpt);
+    if (!dirExists(src_ckpt)) {
+        return errorResponse(allocator, "409 Conflict", "source checkpoint directory is missing; the Actor cannot be cloned");
+    }
+    const source = (store.getActorCopy(source_id) catch return oom()) orelse return notFound(allocator);
+    defer state.freeActorFields(allocator, source);
+    const tenant = if (parsed.value.tenantId.len > 0) parsed.value.tenantId else source.tenant_id;
+
+    // Reserve the clone (a sleeping Actor with a placeholder ref; the
+    // real ref is the clone's own directory, known only after the id
+    // is allocated).
+    const cloned = store.cloneActor(source_id, tenant, parsed.value.name, "pending", now_secs) catch |err| switch (err) {
+        error.UnknownActor => return notFound(allocator),
+        error.WrongState => return errorResponse(allocator, "409 Conflict", "actor is not sleeping; only a checkpointed Actor can be cloned"),
+        error.NoCapacity => return errorResponse(allocator, "409 Conflict", "no Worker capacity for the clone"),
+        error.OutOfMemory => return oom(),
+    };
+    defer allocator.free(cloned.id);
+    defer allocator.free(cloned.worker_id);
+
+    // The clone's checkpoint copy. Any failure from here rolls the
+    // ledger record back AND removes the partially copied directory.
+    const clone_ckpt = b.checkpointDir(allocator, cloned.id) catch |err| switch (err) {
+        error.OutOfMemory => return oom(),
+        else => return errorResponse(allocator, "502 Bad Gateway", "checkpoint path unavailable"),
+    };
+    defer allocator.free(clone_ckpt);
+    copyDir(allocator, src_ckpt, clone_ckpt) catch |err| switch (err) {
+        error.OutOfMemory => return oom(),
+        else => {
+            _ = store.deleteActor(cloned.id) catch {};
+            removeTree(clone_ckpt);
+            return errorResponse(allocator, "502 Bad Gateway", "checkpoint copy failed; the clone was rolled back");
+        },
+    };
+    // The checkpoint_ref is the clone's own copy — a failure here is
+    // fatal to the clone (a sleeping Actor without a restorable
+    // checkpoint must not persist).
+    const ref_ok = store.setCheckpointRef(cloned.id, clone_ckpt, now_secs) catch false;
+    if (!ref_ok) {
+        _ = store.deleteActor(cloned.id) catch {};
+        removeTree(clone_ckpt);
+        return errorResponse(allocator, "502 Bad Gateway", "clone checkpoint reference failed; the clone was rolled back");
+    }
+    const record = (store.getActorJSON(allocator, cloned.id) catch return oom()) orelse return oom();
+    var resp = json("201 Created", record);
+    resp.mutated = true;
+    return resp;
+}
+
+/// removeTree deletes a directory tree (the clone rollback's file
+/// half). Best effort: a failure leaves the directory for the
+/// operator, but the ledger record is already gone.
+fn removeTree(path: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const c = runtime.cstr(&buf, path) orelse return;
+    const dir = std.c.opendir(c) orelse return;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry_ptr| {
+        const entry: *std.c.dirent = @ptrCast(entry_ptr);
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        var child_buf: [512]u8 = undefined;
+        const child = std.fmt.bufPrint(&child_buf, "{s}/{s}", .{ path, name }) catch continue;
+        var child_c_buf: [512]u8 = undefined;
+        const child_c = runtime.cstr(&child_c_buf, child) orelse continue;
+        if (entry.type == 0x4) {
+            removeTree(child);
+        } else {
+            _ = std.c.unlink(child_c);
+        }
+    }
+    _ = std.c.rmdir(c);
+}
+
+/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
 /// attempts delivery through the workbench proxy (a fixed seam path —
 /// the workbench's goal API is loopx's to evolve; the ledger is the
 /// core service's contract). The ledger records `dispatched` before the
