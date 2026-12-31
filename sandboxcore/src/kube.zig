@@ -807,6 +807,14 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     try out.appendSlice(allocator, "\",\"labels\":{\"app\":\"k8e-sandbox\",\"k8e-sandbox/managed\":\"true\"}},");
     try out.appendSlice(allocator, "\"spec\":{\"runtimeClassName\":\"");
     try appendEscaped(&out, allocator, spec.runtime_class);
+    // The per-node placement decision (pillar 2's density target):
+    // pin the Pod to the node the Worker picked. A Pod-level field —
+    // it must land in the spec, not the container object.
+    if (spec.node_name.len > 0) {
+        try out.appendSlice(allocator, ",\"nodeName\":\"");
+        try appendEscaped(&out, allocator, spec.node_name);
+        try out.appendSlice(allocator, "\"");
+    }
     try out.appendSlice(allocator, "\",\"restartPolicy\":\"Never\",\"automountServiceAccountToken\":false,\"containers\":[{\"name\":\"sandbox\",\"image\":\"");
     try appendEscaped(&out, allocator, spec.image);
     try out.appendSlice(allocator, "\",\"command\":[\"");
@@ -820,13 +828,6 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
         try out.appendSlice(allocator, ",\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"");
         try appendEscaped(&out, allocator, spec.workbench_token);
         try out.appendSlice(allocator, "\"}]");
-    }
-    if (spec.node_name.len > 0) {
-        // The per-node placement decision (pillar 2's density target):
-        // pin the Pod to the node the Worker picked.
-        try out.appendSlice(allocator, ",\"nodeName\":\"");
-        try appendEscaped(&out, allocator, spec.node_name);
-        try out.appendSlice(allocator, "\"");
     }
     try out.appendSlice(allocator, "}]}");
     try out.appendSlice(allocator, "}");
