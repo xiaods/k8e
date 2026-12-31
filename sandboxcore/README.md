@@ -84,6 +84,11 @@ sandboxd — flags/env arrive with the packaging work).
 | GET | `/v1/actors/{id}` | One Actor |
 | POST | `/v1/actors/{id}/sleep` | running → sleeping: releases the Worker slot, records the checkpoint path (404 when absent, 409 when not running) |
 | POST | `/v1/actors/{id}/wake` | sleeping → running: re-schedules onto any Worker with room (404 when absent, 409 when not sleeping, 503 when none) |
+| POST | `/v1/actors/{id}/clone` | Branch a sleeping Actor from its checkpoint: the clone is created sleeping on its own checkpoint copy (404 when absent, 409 when not sleeping) |
+| POST | `/v1/actors/{id}/tasks` | Assign a task: `{"goalText":"..."}` → dispatched to the sandbox's workbench, recorded in the ledger (404 when absent, 409 when sleeping) |
+| GET | `/v1/actors/{id}/tasks` | The Actor's task ledger |
+| POST | `/v1/actors/bulk-reset` | Restore a batch to their checkpoints: `{"ids":[...]}` → per-item results; an already-sleeping Actor's sleep 409 counts as progress, a failed item is reported and skipped (400 when ids is empty) |
+| GET | `/v1/tasks` | Fleet task index, `?actorId=` filter (percent-decoded) |
 | DELETE | `/v1/actors/{id}` | Remove an Actor |
 | ANY | `/w/{id}/...` | Workbench proxy seam — 501 until Spike B |
 

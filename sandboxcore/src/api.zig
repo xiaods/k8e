@@ -625,6 +625,13 @@ fn routeWithQueryImpl(
         if (std.mem.endsWith(u8, sub, "/clone") and std.mem.eql(u8, method, "POST")) {
             return cloneActorRoute(allocator, store, backend, sub[0 .. sub.len - "/clone".len], body, now_secs);
         }
+        // Bulk reset (RL primitive, KIP-35 Phase 1): restore a batch of
+        // Actors to their checkpoints — each id runs its own
+        // sleep-then-wake cycle. Per-item outcomes; one failure does
+        // not stop the batch.
+        if (std.mem.eql(u8, sub, "bulk-reset") and std.mem.eql(u8, method, "POST")) {
+            return bulkResetRoute(allocator, store, backend, body, now_secs);
+        }
         if (std.mem.endsWith(u8, sub, "/tasks") and std.mem.eql(u8, method, "POST")) {
             return createTaskRoute(allocator, store, backend, sub[0 .. sub.len - "/tasks".len], body, now_secs, persist);
         }
@@ -1340,6 +1347,97 @@ fn createTaskRoute(
     // snapshot fails.
     if (backend != null) resp.delivered_task_id = takeDeliveredId(&delivered_id);
     return resp;
+}
+
+/// POST /v1/actors/bulk-reset: restores a batch of Actors to their
+/// checkpoints (the RL bulk-reset primitive). Each id runs
+/// sleep-then-wake (running: checkpoint + restore; sleeping: restore
+/// only). The batch is sequential — one Actor's lifecycle gate
+/// serializes its own cycle, and a failed item is reported and skipped,
+/// never aborting the rest. The response lists per-item outcomes so the
+/// caller can retry exactly the failures.
+fn bulkResetRoute(
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: ?runtime.Backend,
+    body: []const u8,
+    now_secs: i64,
+) Response {
+    const Parsed = struct { ids: []const []const u8 = &.{} };
+    const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
+        return errorResponse(allocator, "400 Bad Request", "invalid JSON body");
+    };
+    defer parsed.deinit();
+    if (parsed.value.ids.len == 0) {
+        return errorResponse(allocator, "400 Bad Request", "ids is required (non-empty)");
+    }
+    var out = std.array_list.Managed(u8).init(allocator);
+    var reset: usize = 0;
+    var failed: usize = 0;
+    // Any sub-handler that already mutated the store (a committed
+    // sleep is an irreversible runsc checkpoint + stop). A batch whose
+    // sleeps all committed but whose wakes all failed has reset == 0,
+    // and main.zig only persists mutated responses — reporting
+    // mutated=false there would ack a store the state file cannot
+    // recover (on restart the Actor is resurrected running with no
+    // sandbox).
+    var any_mutated = false;
+    out.appendSlice("{\"results\":[") catch return oom();
+    for (parsed.value.ids, 0..) |id, i| {
+        if (i > 0) out.append(',') catch return oom();
+        // sleep (skipped for already-sleeping Actors — its 409 counts
+        // as progress) + wake, reusing the single-Actor handlers' gates
+        // and rollbacks.
+        const sleep_resp = sleepActor(allocator, store, backend, id, now_secs);
+        any_mutated = any_mutated or sleep_resp.mutated;
+        const sleep_ok = std.mem.startsWith(u8, sleep_resp.status, "2") or
+            std.mem.eql(u8, sleep_resp.status, "409 Conflict");
+        if (!sleep_ok) {
+            failed += 1;
+            appendResetResult(&out, id, false, "sleep", sleep_resp.status) catch return oom();
+            if (sleep_resp.owned) allocator.free(sleep_resp.body);
+            continue;
+        }
+        if (sleep_resp.owned) allocator.free(sleep_resp.body);
+        const wake_resp = wakeActor(allocator, store, backend, id, now_secs);
+        any_mutated = any_mutated or wake_resp.mutated;
+        const wake_ok = std.mem.startsWith(u8, wake_resp.status, "2");
+        if (wake_ok) {
+            reset += 1;
+            appendResetResult(&out, id, true, "", "") catch return oom();
+        } else {
+            failed += 1;
+            appendResetResult(&out, id, false, "wake", wake_resp.status) catch return oom();
+        }
+        if (wake_resp.owned) allocator.free(wake_resp.body);
+    }
+    out.appendSlice("],\"reset\":") catch return oom();
+    var num_buf: [32]u8 = undefined;
+    out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{reset}) catch return oom()) catch return oom();
+    out.appendSlice(",\"failed\":") catch return oom();
+    out.appendSlice(std.fmt.bufPrint(&num_buf, "{d}", .{failed}) catch return oom()) catch return oom();
+    out.appendSlice("}") catch return oom();
+    // The response body owns the buffer (the api convention: the
+    // array_list is drained into the slice, the caller frees it).
+    var resp = json("200 OK", out.toOwnedSlice() catch return oom());
+    resp.mutated = reset > 0 or any_mutated;
+    return resp;
+}
+
+/// Appends one bulk-reset per-item result object. The batch reports
+/// every item, so a failure is a result, not an error.
+fn appendResetResult(out: *std.array_list.Managed(u8), id: []const u8, ok: bool, stage: []const u8, err: []const u8) !void {
+    try out.appendSlice("{\"id\":\"");
+    try state.appendEscapedJSON(out, id);
+    if (ok) {
+        try out.appendSlice("\",\"reset\":true}");
+        return;
+    }
+    try out.appendSlice("\",\"reset\":false,\"stage\":\"");
+    try state.appendEscapedJSON(out, stage);
+    try out.appendSlice("\",\"error\":\"");
+    try state.appendEscapedJSON(out, err);
+    try out.appendSlice("\"}");
 }
 
 fn sleepActor(

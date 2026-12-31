@@ -350,7 +350,6 @@ test "task assignment: a failed delivery marks the task failed, the ledger keeps
     try testing.expectEqualStrings("200 OK", list.status);
     try testing.expect(std.mem.indexOf(u8, list.body, "\"status\":\"failed\"") != null);
 }
-
 test "clone branches a running Actor from a sleeping one's checkpoint" {
     const base = try fixtures.testBase(testing.allocator, "clone");
     defer testing.allocator.free(base);
@@ -385,14 +384,15 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     defer testing.allocator.free(ckpt_dir);
     const marker = try std.fmt.allocPrint(testing.allocator, "{s}/img", .{ckpt_dir});
     defer testing.allocator.free(marker);
-    // The fake runsc records the checkpoint argv but writes no files:
-    // the test creates the checkpoint image itself.
     try runtime.mkdirp(ckpt_dir);
     try fixtures.writeFile(marker, "checkpoint-bytes");
 
     var clone_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-1\"}", 200);
     defer freeResp(&clone_resp);
     try testing.expectEqualStrings("201 Created", clone_resp.status);
+    // The clone is SLEEPING: it owns a checkpoint copy but no sandbox —
+    // the reconcile invariant (a sleeping Actor owns no container)
+    // holds; the caller wakes it like any other checkpointed Actor.
     try testing.expect(std.mem.indexOf(u8, clone_resp.body, "\"status\":\"sleeping\"") != null);
     try testing.expect(std.mem.indexOf(u8, clone_resp.body, "clone-1") != null);
 
@@ -420,6 +420,96 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     try testing.expectEqualStrings("409 Conflict", clone2.status);
 }
 
+test "bulk reset restores a batch to their checkpoints, reporting per-item outcomes" {
+    const base = try fixtures.testBase(testing.allocator, "bulk");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(8, 0);
+    testing.allocator.free(wid);
+    try rt.createBundle("ac-000001", "/opt/img");
+    try rt.createBundle("ac-000002", "/opt/img");
+    const first = try store.scheduleActor("t", "a", 0);
+    defer testing.allocator.free(first.id);
+    defer testing.allocator.free(first.worker_id);
+    const second = try store.scheduleActor("t", "b", 0);
+    defer testing.allocator.free(second.id);
+    defer testing.allocator.free(second.worker_id);
+
+    // One running (sleep+wake resets it), one already sleeping (the
+    // sleep 409 counts as progress; the wake resets it). An unknown id
+    // fails its item without stopping the batch.
+    const body = "{\"ids\":[\"ac-000001\",\"ac-000002\",\"ac-999999\"]}";
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", body, 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("200 OK", resp.status);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"reset\":2") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"failed\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"id\":\"ac-000001\",\"reset\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"id\":\"ac-000002\",\"reset\":true") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"stage\":\"sleep\"") != null);
+
+    // Both Actors end running (reset to their checkpoints).
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
+    defer freeResp(&one);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"running\"") != null);
+    var two = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000002", "", 200);
+    defer freeResp(&two);
+    try testing.expect(std.mem.indexOf(u8, two.body, "\"status\":\"running\"") != null);
+
+    // An empty ids list answers 400.
+    var empty = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", "{\"ids\":[]}", 200);
+    defer freeResp(&empty);
+    try testing.expectEqualStrings("400 Bad Request", empty.status);
+}
+
+test "bulk reset persists a batch whose sleeps committed but wakes failed" {
+    const base = try fixtures.testBase(testing.allocator, "bulk-dur");
+    defer testing.allocator.free(base);
+    var fake = try fixtures.Fake.create(testing.allocator, base);
+    defer fake.deinit();
+    var threaded = try fixtures.ioForTests(testing.allocator);
+    defer threaded.deinit();
+    var rt = try runtime.Runtime.init(testing.allocator, threaded.io(), base, fake.script, 10_000_000_000);
+    defer rt.deinit();
+    var store = state.Store.init(testing.allocator);
+    defer store.deinit();
+    const wid = try store.createWorker(4, 0);
+    testing.allocator.free(wid);
+    const scheduled = try store.scheduleActor("t", "a", 0);
+    defer testing.allocator.free(scheduled.id);
+    defer testing.allocator.free(scheduled.worker_id);
+    try rt.createBundle("ac-000001", "/opt/img");
+
+    // The wake's restore is scripted to fail, but the sleep before it
+    // still commits — an irreversible checkpoint + stop, and the
+    // Actor's status flips running -> sleeping. So this batch mutates
+    // the store while resetting nothing (reset == 0). The response
+    // must carry mutated: main.zig only persists mutated responses,
+    // and a 200 that skips the persist acks a store the state file
+    // cannot recover (on restart the Actor is resurrected running
+    // with no sandbox).
+    try fixtures.writeFile(fake.fail_on, "restore");
+    const body = "{\"ids\":[\"ac-000001\"]}";
+    var resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/bulk-reset", body, 100);
+    defer freeResp(&resp);
+    try testing.expectEqualStrings("200 OK", resp.status);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"reset\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"failed\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, resp.body, "\"stage\":\"wake\"") != null);
+    try testing.expect(resp.mutated);
+
+    // The Actor ends sleeping (the wake rolled back to its checkpoint).
+    var one = api.route(testing.allocator, &store, rt.backend(), null, "GET", "/v1/actors/ac-000001", "", 200);
+    defer freeResp(&one);
+    try testing.expect(std.mem.indexOf(u8, one.body, "\"status\":\"sleeping\"") != null);
+}
 test "task assignment: 404 for an unknown Actor, 409 for a sleeping one" {
     var h = Harness.init();
     defer h.deinit();
