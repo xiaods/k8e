@@ -375,6 +375,11 @@ pub const ClusterRuntime = struct {
     wait_timeout_ns: u64,
     /// Poll interval between getPod calls (injected: tests use 0).
     poll_ns: u64 = 1_000_000_000,
+    /// Per-node Actor budget (pillar 2's density target): when > 0,
+    /// schedule pins each Pod to the least-loaded node that is under
+    /// the budget, spilling to the next node as each fills. 0 (default)
+    /// leaves placement to the scheduler.
+    nodes_budget: u32 = 0,
     /// Transport for sandboxd HTTP calls (exec), addressed per-Pod.
     ///
     /// ExecTransport contract: roundtripFn receives the FULL sandboxd
@@ -436,12 +441,24 @@ pub const ClusterRuntime = struct {
         // cycles, removal waits and the Running poll all spend the
         // same budget instead of each starting a fresh one.
         const deadline = monotonicNow() +| self.wait_timeout_ns;
+        // Per-node placement: pin to the least-loaded node under the
+        // budget (pillar 2's density target — fill nodes to their Actor
+        // budget before spilling to the next). A budget of 0 leaves
+        // placement to the scheduler; a cluster with no nodes under an
+        // active budget is a loud failure, not an unpinned spill.
+        const picked_node: ?[]const u8 = if (self.nodes_budget > 0)
+            try self.pickNode(id, deadline)
+        else
+            null;
+        defer if (picked_node) |n| self.allocator.free(n);
+        const node_name: []const u8 = if (picked_node) |n| n else "";
         var reclaim_attempts: usize = 0;
         while (true) {
             const res = self.client.createPod(.{
                 .name = id,
                 .image = image,
                 .workbench_token = self.workbench_token,
+                .node_name = node_name,
             }, deadline) catch |err| {
                 if (err == error.DeadlineExceeded) return error.PodCreateFailed;
                 return err;
@@ -465,6 +482,77 @@ pub const ClusterRuntime = struct {
             }
         }
         return self.waitForRunning(id, deadline);
+    }
+
+    /// Picks the node for a new Pod: the least-loaded node (by this
+    /// controller's own Pods on it) that still has budget headroom.
+    /// Errors when every node is at budget — the operator adds a node
+    /// or raises the budget; the Worker never silently overloads one.
+    fn pickNode(self: *ClusterRuntime, id: []const u8, deadline: u64) ![]const u8 {
+        _ = id;
+        const nodes_res = try self.client.listNodes(deadline);
+        defer self.allocator.free(nodes_res.body);
+        if (nodes_res.status != 200) return error.NodeListFailed;
+        const NodesParsed = struct {
+            items: ?[]const struct {
+                metadata: ?struct { name: ?[]const u8 = null } = null,
+            } = null,
+        };
+        const nodes = std.json.parseFromSlice(NodesParsed, self.allocator, nodes_res.body, .{ .ignore_unknown_fields = true }) catch
+            return error.NodeListFailed;
+        defer nodes.deinit();
+        const node_list = nodes.value.items orelse return error.NodeListFailed;
+        if (node_list.len == 0) return error.NoNodesAvailable;
+
+        // Count this controller's Pods per node (the inventory the
+        // budget applies to — other workloads on the node are the
+        // scheduler's concern, not ours).
+        const pods_res = try self.client.listPods(deadline);
+        defer self.allocator.free(pods_res.body);
+        const PodsParsed = struct {
+            items: ?[]const struct {
+                spec: ?struct { nodeName: ?[]const u8 = null } = null,
+            } = null,
+        };
+        var counts = std.StringHashMap(u32).init(self.allocator);
+        defer {
+            var kit = counts.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            counts.deinit();
+        }
+        if (pods_res.status == 200) {
+            const pods = std.json.parseFromSlice(PodsParsed, self.allocator, pods_res.body, .{ .ignore_unknown_fields = true }) catch
+                return error.NodeListFailed;
+            defer pods.deinit();
+            if (pods.value.items) |items| {
+                for (items) |item| {
+                    const node = if (item.spec) |sp| (sp.nodeName orelse "") else "";
+                    if (node.len == 0) continue;
+                    const gop = try counts.getOrPut(node);
+                    if (!gop.found_existing) {
+                        gop.value_ptr.* = 0;
+                        gop.key_ptr.* = try self.allocator.dupe(u8, node);
+                    }
+                    gop.value_ptr.* += 1;
+                }
+            }
+        }
+
+        // Least-loaded node with headroom; ties break by node list
+        // order (deterministic).
+        var best: ?[]const u8 = null;
+        var best_count: u32 = std.math.maxInt(u32);
+        for (node_list) |node| {
+            const name = if (node.metadata) |m| (m.name orelse "") else "";
+            if (name.len == 0) continue;
+            const count = counts.get(name) orelse 0;
+            if (count < self.nodes_budget and count < best_count) {
+                best = name;
+                best_count = count;
+            }
+        }
+        if (best) |name| return try self.allocator.dupe(u8, name);
+        return error.NodeCapacityExhausted;
     }
 
     const ExistingPodState = enum { live, deleting, gone };
@@ -1310,4 +1398,60 @@ test "backend createBundle rolls back a Pod whose Running wait failed" {
 
         try testing.expectError(error.PodCleanupIncomplete, backend(&rt).createBundle("sb-1", "img"));
     }
+}
+
+test "backend scheduling pins to the least-loaded node under the budget" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // Two nodes; two Pods already on node-b (from the inventory scan),
+    // none on node-a.
+    try fake.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"}},
+        \\  {"metadata":{"name":"node-b"}}
+        \\]}
+    );
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[
+        \\  {"spec":{"nodeName":"node-b"},"status":{"phase":"Running"}},
+        \\  {"spec":{"nodeName":"node-b"},"status":{"phase":"Running"}}
+        \\]}
+    );
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.nodes_budget = 4;
+
+    const ip = try rt.schedule("sb-1");
+    defer testing.allocator.free(ip);
+    // The create body pins node-a (the least-loaded node).
+    try testing.expect(std.mem.indexOf(u8, fake.calls.items[2], "\"nodeName\":\"node-a\"") != null);
+}
+
+test "backend scheduling refuses to overload a full cluster" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // One node already at the budget of 1.
+    try fake.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[{"metadata":{"name":"node-a"}}]}
+    );
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[{"spec":{"nodeName":"node-a"},"status":{"phase":"Running"}}]}
+    );
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.nodes_budget = 1;
+
+    try std.testing.expectError(error.NodeCapacityExhausted, rt.schedule("sb-1"));
 }

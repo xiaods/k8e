@@ -774,6 +774,11 @@ pub const PodSpec = struct {
     /// share the credential. Empty (default) injects nothing — the
     /// pre-token Pod contract.
     workbench_token: []const u8 = "",
+    /// The node the Pod is pinned to (spec.nodeName). Empty (default)
+    /// lets the scheduler place it; the cluster Worker pins per its
+    /// per-node capacity decision (pillar 2's density target: fill
+    /// nodes to their Actor budget before spilling to the next).
+    node_name: []const u8 = "",
 };
 
 pub const PodStatus = struct {
@@ -815,6 +820,13 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
         try out.appendSlice(allocator, ",\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"");
         try appendEscaped(&out, allocator, spec.workbench_token);
         try out.appendSlice(allocator, "\"}]");
+    }
+    if (spec.node_name.len > 0) {
+        // The per-node placement decision (pillar 2's density target):
+        // pin the Pod to the node the Worker picked.
+        try out.appendSlice(allocator, ",\"nodeName\":\"");
+        try appendEscaped(&out, allocator, spec.node_name);
+        try out.appendSlice(allocator, "\"");
     }
     try out.appendSlice(allocator, "}]}");
     try out.appendSlice(allocator, "}");
@@ -926,6 +938,12 @@ pub const Client = struct {
     /// Lists the controller's Pods (the reconciliation inventory).
     /// Both labels podCreateJSON writes are required: app alone would
     /// also match foreign Pods carrying the app label.
+    /// Lists the cluster's nodes (name + allocatable pods capacity) —
+    /// the per-node scheduling inventory. Caller frees.
+    pub fn listNodes(self: *Client, deadline_ns: ?u64) !RoundtripResult {
+        return self.transport.roundtrip(self.allocator, "GET", "/api/v1/nodes", null, deadline_ns);
+    }
+
     pub fn listPods(self: *Client, deadline_ns: ?u64) !RoundtripResult {
         const path = try std.fmt.allocPrint(self.allocator, "/api/v1/namespaces/{s}/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", .{self.namespace});
         defer self.allocator.free(path);

@@ -135,6 +135,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(201, json.dumps({"kind": "Pod", "metadata": {"name": name, "namespace": namespace}}))
 
     def do_GET(self):
+        # The node inventory (the per-node scheduling input): two nodes,
+        # so the gate can assert the least-loaded pick.
+        if self.path == "/api/v1/nodes":
+            items = [{"metadata": {"name": "node-a"}, "status": {"allocatable": {"pods": "110"}}},
+                     {"metadata": {"name": "node-b"}, "status": {"allocatable": {"pods": "110"}}}]
+            self._send(200, json.dumps({"kind": "NodeList", "items": items}))
+            return
         parsed = parse_pod_path(self.path)
         if parsed is None:
             self._send(404, json.dumps({"kind": "Status", "reason": "NotFound"}))
