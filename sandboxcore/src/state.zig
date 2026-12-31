@@ -1225,35 +1225,40 @@ pub const Store = struct {
         const worker = best orelse return error.NoCapacity;
         if (best_free <= 0) return error.NoCapacity;
 
-        // The printed id transfers directly into the record (no second
-        // allocation to leak).
+        // The same allocation order scheduleActor documents: dupe every
+        // field BEFORE the append, so a failed allocation past that
+        // point never runs an errdefer against memory the store also
+        // owns (a double free or a lingering record with freed fields).
         const id = try std.fmt.allocPrint(self.allocator, "ac-{d:0>6}", .{self.next_actor_id});
         errdefer self.allocator.free(id);
-        const owned = blk: {
-            const worker_dup = try self.allocator.dupe(u8, worker.id);
-            errdefer self.allocator.free(worker_dup);
-            const tenant_dup = try self.allocator.dupe(u8, tenant_id);
-            errdefer self.allocator.free(tenant_dup);
-            const name_dup = try self.allocator.dupe(u8, name);
-            errdefer self.allocator.free(name_dup);
-            const ckpt_dup = try self.allocator.dupe(u8, clone_checkpoint_ref);
-            errdefer self.allocator.free(ckpt_dup);
-            break :blk Actor{
-                .id = id,
-                .worker_id = worker_dup,
-                .status = try self.allocator.dupe(u8, actor_running),
-                .tenant_id = tenant_dup,
-                .name = name_dup,
-                .checkpoint_ref = ckpt_dup,
-                .created_at = now_secs,
-                .last_transition_at = now_secs,
-            };
+        const worker_dup = try self.allocator.dupe(u8, worker.id);
+        errdefer self.allocator.free(worker_dup);
+        const tenant_dup = try self.allocator.dupe(u8, tenant_id);
+        errdefer self.allocator.free(tenant_dup);
+        const name_dup = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(name_dup);
+        const ckpt_dup = try self.allocator.dupe(u8, clone_checkpoint_ref);
+        errdefer self.allocator.free(ckpt_dup);
+        const status_dup = try self.allocator.dupe(u8, actor_sleeping);
+        errdefer self.allocator.free(status_dup);
+        const owned = Actor{
+            .id = id,
+            .worker_id = worker_dup,
+            .status = status_dup,
+            .tenant_id = tenant_dup,
+            .name = name_dup,
+            .checkpoint_ref = ckpt_dup,
+            .created_at = now_secs,
+            .last_transition_at = now_secs,
         };
-        errdefer freeActorFields(self.allocator, owned);
         try self.actors.append(owned);
         self.next_actor_id += 1;
         self.mutations += 1;
-        return .{ .id = try self.allocator.dupe(u8, owned.id), .worker_id = try self.allocator.dupe(u8, owned.worker_id) };
+        // The caller gets its own copies (the store owns the record).
+        return .{
+            .id = try self.allocator.dupe(u8, owned.id),
+            .worker_id = try self.allocator.dupe(u8, owned.worker_id),
+        };
     }
 
     /// createTask records one task assignment against an Actor. The

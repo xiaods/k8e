@@ -1066,11 +1066,20 @@ pub fn copyDir(allocator: std.mem.Allocator, src: []const u8, dst: []const u8) !
     }
 }
 
-/// POST /v1/actors/{id}/clone: branches a new running Actor from a
-/// sleeping one's checkpoint (the RL clone primitive). The checkpoint
-/// directory is copied to the clone's own before the ledger records it,
-/// so the clone's restore never races the source's next wake. Body:
-/// {"name": "..."} (tenant inherited from the source).
+/// POST /v1/actors/{id}/clone: branches a new sleeping Actor from a
+/// sleeping one's checkpoint (the RL clone primitive). The clone is
+/// recorded as SLEEPING with its own checkpoint copy — it has no
+/// sandbox yet, so the reconcile invariant (a sleeping Actor owns no
+/// container) holds; the caller wakes it like any other checkpointed
+/// Actor, and that wake's restore starts the clone's sandbox from the
+/// copied checkpoint.
+///
+/// Ordering: the source's lifecycle gate is held across the whole
+/// operation (the copy must not race a concurrent wake, which would
+/// invalidate the checkpoint being read); the checkpoint files land
+/// before the ledger commits; and any failure after the ledger
+/// reservation rolls the record back AND removes the partially copied
+/// directory — "the clone was rolled back" then means both.
 fn cloneActorRoute(
     allocator: std.mem.Allocator,
     store: *state.Store,
@@ -1080,6 +1089,10 @@ fn cloneActorRoute(
     now_secs: i64,
 ) Response {
     const b = backend orelse return errorResponse(allocator, "503 Service Unavailable", "runtime not attached");
+    // The lifecycle gate: the copy must not race a concurrent wake
+    // (which re-reads the checkpoint) or delete (which removes it).
+    store.lockActor(source_id);
+    defer store.unlockActor(source_id);
     if (store.actorState(source_id) == .missing) return notFound(allocator);
     const Parsed = struct { name: []const u8 = "", tenantId: []const u8 = "" };
     const parsed = std.json.parseFromSlice(Parsed, allocator, body, .{ .ignore_unknown_fields = true }) catch {
@@ -1089,13 +1102,10 @@ fn cloneActorRoute(
     if (parsed.value.name.len == 0) {
         return errorResponse(allocator, "400 Bad Request", "name is required");
     }
-    // The source must be sleeping: the clone branches from its
-    // checkpoint, and a running Actor has none (its state is live).
+    // Only a checkpointed Actor can be cloned.
     if (store.actorState(source_id) != .sleeping) {
         return errorResponse(allocator, "409 Conflict", "actor is not sleeping; only a checkpointed Actor can be cloned");
     }
-    // The source's checkpoint directory (the runtime's canonical path
-    // under its sandbox root — not a compile-time constant).
     const src_ckpt = b.checkpointDir(allocator, source_id) catch |err| switch (err) {
         error.OutOfMemory => return oom(),
         else => return errorResponse(allocator, "502 Bad Gateway", "checkpoint path unavailable"),
@@ -1104,14 +1114,13 @@ fn cloneActorRoute(
     if (!dirExists(src_ckpt)) {
         return errorResponse(allocator, "409 Conflict", "source checkpoint directory is missing; the Actor cannot be cloned");
     }
-    // Reserve the clone's ledger record (the runtime's schedule would
-    // be the cold path; the clone reuses the source's image and the
-    // Worker the source ran on — its capacity was freed by the sleep).
     const source = (store.getActorCopy(source_id) catch return oom()) orelse return notFound(allocator);
     defer state.freeActorFields(allocator, source);
     const tenant = if (parsed.value.tenantId.len > 0) parsed.value.tenantId else source.tenant_id;
-    // A placeholder checkpoint_ref for the reservation: the real one is
-    // the clone's own directory, known only after the id is allocated.
+
+    // Reserve the clone (a sleeping Actor with a placeholder ref; the
+    // real ref is the clone's own directory, known only after the id
+    // is allocated).
     const cloned = store.cloneActor(source_id, tenant, parsed.value.name, "pending", now_secs) catch |err| switch (err) {
         error.UnknownActor => return notFound(allocator),
         error.WrongState => return errorResponse(allocator, "409 Conflict", "actor is not sleeping; only a checkpointed Actor can be cloned"),
@@ -1120,7 +1129,9 @@ fn cloneActorRoute(
     };
     defer allocator.free(cloned.id);
     defer allocator.free(cloned.worker_id);
-    // Copy the checkpoint into the clone's own directory.
+
+    // The clone's checkpoint copy. Any failure from here rolls the
+    // ledger record back AND removes the partially copied directory.
     const clone_ckpt = b.checkpointDir(allocator, cloned.id) catch |err| switch (err) {
         error.OutOfMemory => return oom(),
         else => return errorResponse(allocator, "502 Bad Gateway", "checkpoint path unavailable"),
@@ -1129,22 +1140,52 @@ fn cloneActorRoute(
     copyDir(allocator, src_ckpt, clone_ckpt) catch |err| switch (err) {
         error.OutOfMemory => return oom(),
         else => {
-            // The clone's ledger record must not survive without its
-            // checkpoint: roll the reservation back (best effort — the
-            // record is new, nothing races it).
             _ = store.deleteActor(cloned.id) catch {};
+            removeTree(clone_ckpt);
             return errorResponse(allocator, "502 Bad Gateway", "checkpoint copy failed; the clone was rolled back");
         },
     };
-    // Point the clone's checkpoint_ref at its own copy.
-    _ = store.setCheckpointRef(cloned.id, clone_ckpt, now_secs) catch {};
+    // The checkpoint_ref is the clone's own copy — a failure here is
+    // fatal to the clone (a sleeping Actor without a restorable
+    // checkpoint must not persist).
+    const ref_ok = store.setCheckpointRef(cloned.id, clone_ckpt, now_secs) catch false;
+    if (!ref_ok) {
+        _ = store.deleteActor(cloned.id) catch {};
+        removeTree(clone_ckpt);
+        return errorResponse(allocator, "502 Bad Gateway", "clone checkpoint reference failed; the clone was rolled back");
+    }
     const record = (store.getActorJSON(allocator, cloned.id) catch return oom()) orelse return oom();
     var resp = json("201 Created", record);
     resp.mutated = true;
     return resp;
 }
 
-/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
+/// removeTree deletes a directory tree (the clone rollback's file
+/// half). Best effort: a failure leaves the directory for the
+/// operator, but the ledger record is already gone.
+fn removeTree(path: []const u8) void {
+    var buf: [512]u8 = undefined;
+    const c = runtime.cstr(&buf, path) orelse return;
+    const dir = std.c.opendir(c) orelse return;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry_ptr| {
+        const entry: *std.c.dirent = @ptrCast(entry_ptr);
+        const name = std.mem.sliceTo(&entry.name, 0);
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+        var child_buf: [512]u8 = undefined;
+        const child = std.fmt.bufPrint(&child_buf, "{s}/{s}", .{ path, name }) catch continue;
+        var child_c_buf: [512]u8 = undefined;
+        const child_c = runtime.cstr(&child_c_buf, child) orelse continue;
+        if (entry.type == 0x4) {
+            removeTree(child);
+        } else {
+            _ = std.c.unlink(child_c);
+        }
+    }
+    _ = std.c.rmdir(c);
+}
+
+/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then/// POST /v1/actors/{id}/tasks: records the goal in the ledger, then
 /// attempts delivery through the workbench proxy (a fixed seam path —
 /// the workbench's goal API is loopx's to evolve; the ledger is the
 /// core service's contract). The ledger records `dispatched` before the

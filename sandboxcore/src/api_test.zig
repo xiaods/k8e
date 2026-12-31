@@ -393,8 +393,7 @@ test "clone branches a running Actor from a sleeping one's checkpoint" {
     var clone_resp = api.route(testing.allocator, &store, rt.backend(), null, "POST", "/v1/actors/ac-000001/clone", "{\"name\":\"clone-1\"}", 200);
     defer freeResp(&clone_resp);
     try testing.expectEqualStrings("201 Created", clone_resp.status);
-    std.debug.print("CLONERESP [{s}]\n", .{clone_resp.body[0..@min(clone_resp.body.len, 200)]});
-    try testing.expect(std.mem.indexOf(u8, clone_resp.body, "\"status\":\"running\"") != null);
+    try testing.expect(std.mem.indexOf(u8, clone_resp.body, "\"status\":\"sleeping\"") != null);
     try testing.expect(std.mem.indexOf(u8, clone_resp.body, "clone-1") != null);
 
     // The clone's checkpoint is its OWN copy (the source's next wake
