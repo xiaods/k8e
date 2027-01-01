@@ -217,7 +217,7 @@ pub fn main() !void {
     // Distribution registry reference (the image streaming MVP). The
     // HTTP transport borrows this scope's io, so it is constructed
     // beside the Stager it serves.
-    var reg_http = registry.HttpTransport.init(allocator, threaded_rt.io());
+    var reg_http = registry.HttpTransport.init(threaded_rt.io());
     var st = images.Stager.init(allocator, threaded_rt.io(), config.images_dir, null, config.runsc_timeout_ns) catch |err| {
         std.log.err("image stager init failed: {s}", .{@errorName(err)});
         return err;

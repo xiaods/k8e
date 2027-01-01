@@ -24,24 +24,33 @@ const Fake = struct {
     /// (connection refused, DNS, timeout): the protocol layer must
     /// surface RegistryUnreachable, never the raw std error.
     fail_all: bool = false,
+    /// Serve wrong bytes for the blob so the client's digest check fires.
+    corrupt_layer: bool = false,
     urls: std.ArrayList([]u8) = undefined,
+    accepts: std.ArrayList([]u8) = undefined,
     fetched_layers: usize = 0,
 
     fn init() Fake {
-        return .{ .urls = std.ArrayList([]u8).initCapacity(allocator, 0) catch unreachable };
+        return .{
+            .urls = std.ArrayList([]u8).initCapacity(allocator, 0) catch unreachable,
+            .accepts = std.ArrayList([]u8).initCapacity(allocator, 0) catch unreachable,
+        };
     }
 
     fn deinit(self: *Fake) void {
         for (self.urls.items) |u| allocator.free(u);
         self.urls.deinit(allocator);
+        for (self.accepts.items) |a| allocator.free(a);
+        self.accepts.deinit(allocator);
     }
 
     fn fetch(ctx: ?*anyopaque, alloc: std.mem.Allocator, url: []const u8, accept: []const u8, deadline_ns: ?u64) anyerror!registry.Roundtrip {
         const self: *Fake = @ptrCast(@alignCast(ctx.?));
-        _ = accept;
         _ = deadline_ns;
         const duped = try alloc.dupe(u8, url);
         try self.urls.append(alloc, duped);
+        const acc = try alloc.dupe(u8, accept);
+        try self.accepts.append(alloc, acc);
         if (self.fail_all) {
             return error.ConnectionRefused;
         }
@@ -62,7 +71,14 @@ const Fake = struct {
                 // canned: a registry-side inconsistency, answered 404.
                 return .{ .status = 404, .body = try alloc.dupe(u8, "") };
             }
-            return .{ .status = 200, .body = try alloc.dupe(u8, self.layers[i]) };
+            // A content-addressed registry only serves a blob at its
+            // real digest; a wrong digest answers 404.
+            const expected_digest = registry.sha256Digest(self.layers[i]);
+            if (std.mem.indexOf(u8, url, &expected_digest) == null) {
+                return .{ .status = 404, .body = try alloc.dupe(u8, "") };
+            }
+            const body = if (self.corrupt_layer) "tampered" else self.layers[i];
+            return .{ .status = 200, .body = try alloc.dupe(u8, body) };
         }
         return .{ .status = 404, .body = try alloc.dupe(u8, "") };
     }
@@ -137,7 +153,9 @@ test "urls: manifest and blob paths" {
 test "fetchManifest parses a schema-2 manifest in stack order" {
     var fake = Fake.init();
     defer fake.deinit();
-    const body = try manifestJson(&.{ "sha256:layer1", "sha256:layer2" });
+    const d1 = registry.sha256Digest("blob-one");
+    const d2 = registry.sha256Digest("blob-two");
+    const body = try manifestJson(&.{ &d1, &d2 });
     defer allocator.free(body);
     fake.manifest_body = body;
 
@@ -145,12 +163,13 @@ test "fetchManifest parses a schema-2 manifest in stack order" {
     var m = try registry.fetchManifest(allocator, fake.transport(), r, null);
     defer m.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 2), m.layers.len);
-    try std.testing.expectEqualStrings("sha256:layer1", m.layers[0].digest);
-    try std.testing.expectEqualStrings("sha256:layer2", m.layers[1].digest);
+    try std.testing.expectEqualStrings(&d1, m.layers[0].digest);
+    try std.testing.expectEqualStrings(&d2, m.layers[1].digest);
 
     // The manifest request carries the schema-2 Accept.
     try std.testing.expectEqual(@as(usize, 1), fake.urls.items.len);
     try std.testing.expect(std.mem.indexOf(u8, fake.urls.items[0], "/manifests/1") != null);
+    try std.testing.expectEqualStrings(registry.manifest_media_v2, fake.accepts.items[0]);
 }
 
 test "fetchManifest: non-200 is ManifestFailed, transport error is RegistryUnreachable" {
@@ -217,19 +236,64 @@ test "fetchBlob serves layers in manifest order" {
     defer fake.deinit();
     fake.layers = &.{ "blob-one", "blob-two" };
     const r = try registry.parseReference("localhost:5000/a/b:1");
-    const first = try registry.fetchBlob(allocator, fake.transport(), r, "sha256:layer1", null);
+    const d1 = registry.sha256Digest("blob-one");
+    const d2 = registry.sha256Digest("blob-two");
+    const first = try registry.fetchBlob(allocator, fake.transport(), r, &d1, null);
     defer allocator.free(first);
     try std.testing.expectEqualStrings("blob-one", first);
-    const second = try registry.fetchBlob(allocator, fake.transport(), r, "sha256:layer2", null);
+    const second = try registry.fetchBlob(allocator, fake.transport(), r, &d2, null);
     defer allocator.free(second);
     try std.testing.expectEqualStrings("blob-two", second);
-    try std.testing.expect(std.mem.indexOf(u8, fake.urls.items[0], "/blobs/sha256:layer1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fake.urls.items[0], &d1) != null);
 
     // A non-200 is LayerFailed.
     fake.layer_status = 500;
-    try std.testing.expectError(error.LayerFailed, registry.fetchBlob(allocator, fake.transport(), r, "sha256:layer1", null));
+    try std.testing.expectError(error.LayerFailed, registry.fetchBlob(allocator, fake.transport(), r, &d1, null));
 
     // A transport-level failure is RegistryUnreachable.
     fake.fail_all = true;
-    try std.testing.expectError(error.RegistryUnreachable, registry.fetchBlob(allocator, fake.transport(), r, "sha256:layer1", null));
+    try std.testing.expectError(error.RegistryUnreachable, registry.fetchBlob(allocator, fake.transport(), r, &d1, null));
+}
+
+test "loopback scheme inference accepts real loopbacks, rejects lookalikes" {
+    const http1 = try registry.parseReference("127.0.0.1:5000/a/b:1");
+    try std.testing.expectEqualStrings("http", http1.scheme);
+    const http2 = try registry.parseReference("[::1]:5000/a/b:1");
+    try std.testing.expectEqualStrings("http", http2.scheme);
+    const http3 = try registry.parseReference("127.255.0.1:5000/a/b:1");
+    try std.testing.expectEqualStrings("http", http3.scheme);
+    // A DNS name beginning with "127." is NOT loopback — no plaintext
+    // http with a name an attacker can control.
+    const https_evil = try registry.parseReference("127.evil.com:5000/a/b:1");
+    try std.testing.expectEqualStrings("https", https_evil.scheme);
+    const https_lan = try registry.parseReference("192.168.1.10:5000/a/b:1");
+    try std.testing.expectEqualStrings("https", https_lan.scheme);
+}
+
+test "digest pin and layer blobs are verified against sha256" {
+    const r = try registry.parseReference("localhost:5000/a/b:1");
+
+    // A manifest pinned by digest must match the bytes returned.
+    var fake_pin = Fake.init();
+    defer fake_pin.deinit();
+    const d_good = registry.sha256Digest("{\"schemaVersion\":2,\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"sha256:abc\",\"size\":1}]}");
+    fake_pin.manifest_body = "{\"schemaVersion\":2,\"layers\":[{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"sha256:abc\",\"size\":1}]}";
+    const pinned = try std.fmt.allocPrint(allocator, "localhost:5000/a/b@{s}", .{d_good});
+    defer allocator.free(pinned);
+    const rr = try registry.parseReference(pinned);
+    var m = try registry.fetchManifest(allocator, fake_pin.transport(), rr, null);
+    defer m.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), m.layers.len);
+
+    const wrong_pin = "localhost:5000/a/b@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    const rr_bad = try registry.parseReference(wrong_pin);
+    try std.testing.expectError(error.DigestMismatch, registry.fetchManifest(allocator, fake_pin.transport(), rr_bad, null));
+
+    // A tampered layer blob fails verification.
+    var fake_corrupt = Fake.init();
+    defer fake_corrupt.deinit();
+    fake_corrupt.layers = &.{"blob-one"};
+    fake_corrupt.corrupt_layer = true;
+    const d1 = registry.sha256Digest("blob-one");
+    try std.testing.expectError(error.DigestMismatch, registry.fetchBlob(allocator, fake_corrupt.transport(), r, &d1, null));
 }

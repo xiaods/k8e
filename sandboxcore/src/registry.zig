@@ -41,6 +41,9 @@ pub const Error = error{
     LayerFailed,
     /// A layer's declared size exceeds the MVP's in-memory cap.
     LayerTooBig,
+    /// A manifest or layer blob did not match its sha256: digest
+    /// (corrupt or tampered registry content).
+    DigestMismatch,
     OutOfMemory,
 };
 
@@ -147,11 +150,31 @@ pub fn parseReference(s: []const u8) Error!Reference {
 }
 
 fn isLoopbackHost(host: []const u8) bool {
-    if (std.mem.eql(u8, host, "localhost")) return true;
-    if (std.mem.startsWith(u8, host, "localhost:")) return true;
-    if (std.mem.startsWith(u8, host, "127.")) return true;
-    if (std.mem.eql(u8, host, "[::1]")) return true;
-    return false;
+    // Strip an optional port (IPv6 bracketed hosts keep theirs).
+    const bare = if (std.mem.startsWith(u8, host, "[")) blk: {
+        const close = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        break :blk host[0 .. close + 1];
+    } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |colon| host[0..colon] else host;
+    if (std.mem.eql(u8, bare, "localhost") or std.mem.eql(u8, bare, "[::1]")) return true;
+    // Only a numeric dotted quad in 127.0.0.0/8 — never "127.evil.com",
+    // which would otherwise be spoken to in plaintext http.
+    if (!std.mem.startsWith(u8, bare, "127.")) return false;
+    var parts: usize = 1;
+    var rest = bare["127.".len..];
+    for (0..3) |_| {
+        const dot = std.mem.indexOfScalar(u8, rest, '.');
+        const s = if (dot) |d| rest[0..d] else rest;
+        if (s.len == 0 or s.len > 3) return false;
+        var val: u16 = 0;
+        for (s) |c| {
+            if (c < '0' or c > '9') return false;
+            val = val * 10 + (c - '0');
+        }
+        if (val > 255) return false;
+        parts += 1;
+        rest = if (dot) |d| rest[d + 1 ..] else "";
+    }
+    return parts == 4 and rest.len == 0;
 }
 
 /// Absolute manifest URL: /v2/<repository>/manifests/<tag-or-digest>.
@@ -204,11 +227,18 @@ pub fn fetchManifest(allocator: std.mem.Allocator, t: Transport, r: Reference, d
         allocator.free(rt.body);
         return error.ManifestFailed;
     }
-
     // The parsed document's strings point into the transport buffer,
     // so the copy happens before the buffer is freed (the Layer list
-    // above is the owned form).
+    // above is the owned form). The free is in this outer scope so it
+    // outlives the digest check below (a defer inside that if-block
+    // would release the body before parsing).
     defer allocator.free(rt.body);
+    // A digest-pinned reference must actually match the bytes the
+    // registry returned; otherwise "@sha256:..." would not pin anything.
+    if (std.mem.startsWith(u8, r.tag_or_digest, "sha256:")) {
+        if (!verifySha256Hex(rt.body, r.tag_or_digest)) return error.DigestMismatch;
+    }
+
     const Doc = struct {
         schemaVersion: u16 = 0,
         layers: []const Layer = &.{},
@@ -222,6 +252,10 @@ pub fn fetchManifest(allocator: std.mem.Allocator, t: Transport, r: Reference, d
     if (parsed.value.layers.len == 0) return error.ManifestMalformed;
     for (parsed.value.layers) |layer| {
         if (layer.digest.len == 0) return error.ManifestMalformed;
+        // Only sha256 layer digests are verifiable in this MVP; an
+        // OCI index or a sha512-only manifest is rejected rather than
+        // staged unverified.
+        if (!std.mem.startsWith(u8, layer.digest, "sha256:")) return error.ManifestMalformed;
         if (layer.size > max_blob_bytes) return error.LayerTooBig;
         if (!std.mem.eql(u8, layer.mediaType, diff_media_docker) and
             !std.mem.eql(u8, layer.mediaType, diff_media_oci))
@@ -266,7 +300,50 @@ pub fn fetchBlob(allocator: std.mem.Allocator, t: Transport, r: Reference, diges
     errdefer allocator.free(rt.body);
     if (rt.status != 200) return error.LayerFailed;
     if (rt.body.len > max_blob_bytes) return error.LayerTooBig;
+    if (!verifySha256Hex(rt.body, digest)) return error.DigestMismatch;
     return rt.body;
+}
+
+/// "sha256:<64 lowercase hex>" of `data` (the OCI digest form).
+/// Exposed for tests that build canonical manifest fixtures.
+pub fn sha256Digest(data: []const u8) [71]u8 {
+    var raw: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &raw, .{});
+    var out: [71]u8 = undefined;
+    @memcpy(out[0..7], "sha256:");
+    @memset(out[7..], '0');
+    const hex_chars = "0123456789abcdef";
+    for (raw, 0..) |b, i| {
+        out[7 + 2 * i] = hex_chars[b >> 4];
+        out[7 + 2 * i + 1] = hex_chars[b & 0x0f];
+    }
+    return out;
+}
+
+/// Constant-shape sha256 check of `data` against "sha256:<64 hex>".
+/// The hex is case-insensitive (registries emit lowercase).
+fn verifySha256Hex(data: []const u8, digest: []const u8) bool {
+    if (!std.mem.startsWith(u8, digest, "sha256:")) return false;
+    const hex = digest["sha256:".len..];
+    if (hex.len != 64) return false;
+    var actual: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &actual, .{});
+    var expected: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    for (0..expected.len) |i| {
+        const hi = hexValue(hex[2 * i]) orelse return false;
+        const lo = hexValue(hex[2 * i + 1]) orelse return false;
+        expected[i] = (hi << 4) | lo;
+    }
+    return std.mem.eql(u8, &actual, &expected);
+}
+
+fn hexValue(c: u8) ?u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => c - 'a' + 10,
+        'A'...'F' => c - 'A' + 10,
+        else => null,
+    };
 }
 
 /// Production transport: std.http.Client GET with an Accept header.
@@ -274,21 +351,20 @@ pub fn fetchBlob(allocator: std.mem.Allocator, t: Transport, r: Reference, diges
 /// IO, chunked body read); no bearer token and no custom CA — the
 /// MVP's local registry is plain http or a CA-signed https host.
 pub const HttpTransport = struct {
-    allocator: std.mem.Allocator,
+    /// The service's threaded IO — borrowed, not owned (no fresh
+    /// Threaded per request).
     io: std.Io,
 
-    pub fn init(allocator: std.mem.Allocator, io: std.Io) HttpTransport {
-        return .{ .allocator = allocator, .io = io };
+    pub fn init(io: std.Io) HttpTransport {
+        return .{ .io = io };
     }
 
     fn fetchFn(ctx: ?*anyopaque, allocator: std.mem.Allocator, url: []const u8, accept: []const u8, deadline_ns: ?u64) anyerror!Roundtrip {
-        _ = ctx;
+        const self: *HttpTransport = @ptrCast(@alignCast(ctx.?));
         try checkDeadline(deadline_ns);
         const uri = try std.Uri.parse(url);
 
-        var threaded = std.Io.Threaded.init(allocator, .{});
-        defer threaded.deinit();
-        var client = std.http.Client{ .allocator = allocator, .io = threaded.io() };
+        var client = std.http.Client{ .allocator = allocator, .io = self.io };
         defer client.deinit();
 
         var headers: [1]std.http.Header = .{.{ .name = "accept", .value = accept }};

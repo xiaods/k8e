@@ -47,6 +47,7 @@ pub const Error = error{
     LayerFailed,
     LayerMediaType,
     LayerTooBig,
+    DigestMismatch,
     OutOfMemory,
 };
 
@@ -387,6 +388,7 @@ pub const Stager = struct {
             error.ManifestMalformed => return error.ManifestMalformed,
             error.LayerMediaType => return error.LayerMediaType,
             error.LayerTooBig => return error.LayerTooBig,
+            error.DigestMismatch => return error.DigestMismatch,
             // LayerFailed cannot escape fetchManifest (no blobs are
             // fetched there).
             error.LayerFailed => return error.LayerFailed,
@@ -425,6 +427,7 @@ pub const Stager = struct {
                     error.LayerFailed => error.LayerFailed,
                     error.RegistryUnreachable => error.RegistryUnreachable,
                     error.LayerTooBig => error.LayerTooBig,
+                    error.DigestMismatch => error.DigestMismatch,
                     error.UnpackFailed => error.UnpackFailed,
                     error.UnpackTimedOut => error.UnpackTimedOut,
                     error.MergeFailed => error.MergeFailed,
@@ -468,6 +471,7 @@ pub const Stager = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.LayerFailed => return error.LayerFailed,
             error.LayerTooBig => return error.LayerTooBig,
+            error.DigestMismatch => return error.DigestMismatch,
             else => return error.RegistryUnreachable,
         };
         defer self.allocator.free(blob);
@@ -627,8 +631,18 @@ fn mergeLayer(allocator: std.mem.Allocator, side: []const u8, dst: []const u8) !
         for (entries) |e| allocator.free(e.name);
         allocator.free(entries);
     }
-    // The opaque marker (if any) clears the accumulated directory
-    // BEFORE this layer's entries merge in, so it cannot remove them.
+    // Two passes, never readdir order: OCI whiteouts delete what the
+    // EARLIER layers built, and this layer's own entries always land
+    // even when a marker and its target share a directory (a
+    // readdir-ordered loop could delete this layer's own file when the
+    // marker happened to appear after it).
+    //
+    // Pass 1: opaque markers clear the accumulated directory first
+    // (they must not clear this layer's entries); every .wh.<x>
+    // deletes the corresponding lower-layer entry. A whiteout for a
+    // path no lower layer built is a no-op (removeTree tolerates a
+    // missing path), while a genuine delete failure is fatal — a
+    // stale lower-layer file must not survive a whiteout.
     for (entries) |e| {
         if (std.mem.eql(u8, e.name, ".wh..wh..opq")) {
             clearDirEntries(allocator, dst) catch return error.MergeFailed;
@@ -636,19 +650,20 @@ fn mergeLayer(allocator: std.mem.Allocator, side: []const u8, dst: []const u8) !
         }
     }
     for (entries) |e| {
-        if (std.mem.eql(u8, e.name, ".wh..wh..opq") or std.mem.startsWith(u8, e.name, ".wh.")) {
-            // A whiteout for a path no lower layer built is a no-op;
-            // the marker is removed either way.
-            if (std.mem.startsWith(u8, e.name, ".wh.")) {
-                const target = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, e.name[4..] }) catch return error.OutOfMemory;
-                defer allocator.free(target);
-                removeTree(allocator, target) catch {};
-            }
-            const marker = std.fmt.allocPrint(allocator, "{s}/{s}", .{ side, e.name }) catch return error.OutOfMemory;
-            defer allocator.free(marker);
-            removeTree(allocator, marker) catch {};
-            continue;
+        if (!std.mem.startsWith(u8, e.name, ".wh.")) continue;
+        if (!std.mem.eql(u8, e.name, ".wh..wh..opq")) {
+            const target = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, e.name[4..] }) catch return error.OutOfMemory;
+            defer allocator.free(target);
+            removeTree(allocator, target) catch return error.MergeFailed;
         }
+        const marker = std.fmt.allocPrint(allocator, "{s}/{s}", .{ side, e.name }) catch return error.OutOfMemory;
+        defer allocator.free(marker);
+        removeTree(allocator, marker) catch return error.MergeFailed;
+    }
+    // Pass 2: this layer's real entries merge into the (now whiteout-
+    // cleared) rootfs. The markers themselves never reach dst.
+    for (entries) |e| {
+        if (std.mem.startsWith(u8, e.name, ".wh.")) continue;
         const side_child = std.fmt.allocPrint(allocator, "{s}/{s}", .{ side, e.name }) catch return error.OutOfMemory;
         defer allocator.free(side_child);
         const dst_child = std.fmt.allocPrint(allocator, "{s}/{s}", .{ dst, e.name }) catch return error.OutOfMemory;
@@ -658,7 +673,7 @@ fn mergeLayer(allocator: std.mem.Allocator, side: []const u8, dst: []const u8) !
         } else {
             // A file or other non-directory replaces whatever the
             // lower layers put here (the last layer wins).
-            removeTree(allocator, dst_child) catch {};
+            removeTree(allocator, dst_child) catch return error.MergeFailed;
             if (!renamePath(allocator, side_child, dst_child)) return error.MergeFailed;
         }
     }
@@ -698,6 +713,10 @@ fn collectEntries(allocator: std.mem.Allocator, dir: []const u8) ![]CollectedEnt
     const dir_c = try dupeZ(allocator, dir);
     defer allocator.free(dir_c);
     const dir_h = std.c.opendir(dir_c) orelse return error.MergeFailed;
+    var open = true;
+    errdefer {
+        if (open) _ = std.c.closedir(dir_h);
+    }
     var entries = try std.ArrayList(CollectedEntry).initCapacity(allocator, 0);
     errdefer {
         for (entries.items) |e| allocator.free(e.name);
@@ -711,7 +730,10 @@ fn collectEntries(allocator: std.mem.Allocator, dir: []const u8) ![]CollectedEnt
         try entries.append(allocator, .{ .name = duped, .is_dir = entry.type == 0x4 });
     }
     _ = std.c.closedir(dir_h);
-    return entries.toOwnedSlice(allocator);
+    open = false;
+    const out = try entries.toOwnedSlice(allocator);
+    entries.deinit(allocator);
+    return out;
 }
 
 /// Removes every entry inside `dir` (the directory itself survives) —

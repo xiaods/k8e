@@ -380,6 +380,8 @@ const PullFake = struct {
     manifest_body: []const u8 = "",
     layer_status: u16 = 200,
     layers: []const []const u8 = &.{},
+    /// Set to serve tampered blob bytes so the client's digest check fires.
+    corrupt_layer: bool = false,
     fetched: usize = 0,
 
     fn fetch(ctx: ?*anyopaque, alloc: std.mem.Allocator, url: []const u8, accept: []const u8, deadline_ns: ?u64) anyerror!@import("registry.zig").Roundtrip {
@@ -394,7 +396,10 @@ const PullFake = struct {
             const i = self.fetched;
             self.fetched += 1;
             if (i >= self.layers.len) return .{ .status = 404, .body = try alloc.dupe(u8, "") };
-            return .{ .status = 200, .body = try alloc.dupe(u8, self.layers[i]) };
+            const expected = images.registry.sha256Digest(self.layers[i]);
+            if (std.mem.indexOf(u8, url, &expected) == null) return .{ .status = 404, .body = try alloc.dupe(u8, "") };
+            const body = if (self.corrupt_layer) "tampered" else self.layers[i];
+            return .{ .status = 200, .body = try alloc.dupe(u8, body) };
         }
         return .{ .status = 404, .body = try alloc.dupe(u8, "") };
     }
@@ -404,18 +409,17 @@ const PullFake = struct {
     }
 };
 
-/// A schema-2 manifest naming N layers ("sha256:0", "sha256:1", ...).
-fn pullManifest(n: usize) ![]u8 {
+/// A canonical schema-2 manifest naming the real sha256 digest of
+/// each layer blob (the content-addressed registry contract).
+fn pullManifest(blobs: []const []const u8) ![]u8 {
     var out = try std.ArrayList(u8).initCapacity(allocator, 256);
     defer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:cfg\"},\"layers\":[");
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
+    for (blobs, 0..) |blob, i| {
         if (i > 0) try out.append(allocator, ',');
-        try out.appendSlice(allocator, "{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"sha256:");
-        const digits = try std.fmt.allocPrint(allocator, "{d}", .{i});
-        defer allocator.free(digits);
-        try out.appendSlice(allocator, digits);
+        const digest = images.registry.sha256Digest(blob);
+        try out.appendSlice(allocator, "{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"");
+        try out.appendSlice(allocator, &digest);
         try out.appendSlice(allocator, "\",\"size\":1024}");
     }
     try out.appendSlice(allocator, "]}");
@@ -476,7 +480,7 @@ test "stagePull reconstructs a registry image layer by layer" {
         .{ "data/new", "added\n" },
     });
     defer allocator.free(layer2);
-    const manifest = try pullManifest(2);
+    const manifest = try pullManifest(&.{ layer1, layer2 });
     defer allocator.free(manifest);
 
     var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{ layer1, layer2 } };
@@ -530,7 +534,7 @@ test "stagePull: an opaque whiteout clears a directory's lower contents" {
         .{ "app/fresh", "upper\n" },
     });
     defer allocator.free(layer2);
-    const manifest = try pullManifest(2);
+    const manifest = try pullManifest(&.{ layer1, layer2 });
     defer allocator.free(manifest);
 
     var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{ layer1, layer2 } };
@@ -551,22 +555,14 @@ test "stagePull: an opaque whiteout clears a directory's lower contents" {
     defer allocator.free(fresh);
     try std.testing.expectEqualStrings("upper\n", fresh);
     // No whiteout marker leaked into the staged rootfs.
-    const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
-    defer allocator.free(images_dir);
-    var buf: [512]u8 = undefined;
     const staged_root = try std.fmt.allocPrint(allocator, "{s}/img", .{base});
     defer allocator.free(staged_root);
-    const found = findDotWh(&buf, images_dir, staged_root);
+    const found = hasDotWhMarker(staged_root);
     try std.testing.expect(!found);
 }
 
-/// Walks the images dir looking for any stray whiteout marker or
-/// scratch tree left behind by a pull.
-fn findDotWh(buf: *[512]u8, images_dir: []const u8, staged_root: []const u8) bool {
-    _ = buf;
-    _ = images_dir;
-    // The markers never reach the staged tree: the check is the
-    // readdir walk below, limited to the staged root.
+/// Checks that no whiteout marker leaked into the staged rootfs.
+fn hasDotWhMarker(staged_root: []const u8) bool {
     var local: [512]u8 = undefined;
     const root_c = images.cstr(&local, staged_root) orelse return false;
     const dir = std.c.opendir(root_c) orelse return false;
@@ -595,9 +591,9 @@ test "stagePull: a failed pull leaves the last good image and no scratch" {
     try st.stage("img", tarball);
 
     // A registry that fails the layer fetch mid-pull.
-    const manifest = try pullManifest(1);
+    const manifest = try pullManifest(&.{"corrupt"});
     defer allocator.free(manifest);
-    var fake: PullFake = .{ .manifest_body = manifest, .layer_status = 500 };
+    var fake: PullFake = .{ .manifest_body = manifest, .layer_status = 500, .layers = &.{"corrupt"} };
     st.attachPullTransport(fake.transport());
 
     try std.testing.expectError(error.LayerFailed, st.stagePull("img", "localhost:5000/test/img:2.0"));
@@ -615,6 +611,7 @@ test "stagePull: a failed pull leaves the last good image and no scratch" {
     // path removes both the rootfs scratch and the layers scratch).
     const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
     defer allocator.free(images_dir);
+    var buf512: [512]u8 = undefined;
     const images_dir_c = images.cstr(&buf512, images_dir) orelse return error.StagingWriteFailed;
     const dir = std.c.opendir(images_dir_c) orelse return error.StagingWriteFailed;
     defer _ = std.c.closedir(dir);
@@ -626,7 +623,75 @@ test "stagePull: a failed pull leaves the last good image and no scratch" {
     }
 }
 
-var buf512: [512]u8 = undefined;
+test "stagePull: a whiteout in a layer never deletes that layer's own file" {
+    const base = try fixtures.testBase(allocator, "regpull-wh-order");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The same layer carries BOTH `app/fresh` and `.wh.fresh` (an
+    // OCI whiteout targets lower layers, never this layer's own
+    // entries). readdir order decides which appears first, so the
+    // two-pass merge is required regardless of filesystem order.
+    const layer = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "app/fresh", "this layer's own file\n" },
+        .{ "app/.wh.fresh", "" },
+    });
+    defer allocator.free(layer);
+    const manifest = try pullManifest(&.{layer});
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{layer} };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try st.stagePull("img", "localhost:5000/test/img:1");
+
+    const image = try st.imagePath("img");
+    defer allocator.free(image);
+    const fresh_path = try std.fmt.allocPrint(allocator, "{s}/app/fresh", .{image});
+    defer allocator.free(fresh_path);
+    const fresh = try readStaged(fresh_path);
+    defer allocator.free(fresh);
+    try std.testing.expectEqualStrings("this layer's own file\n", fresh);
+    const marker_path = try std.fmt.allocPrint(allocator, "{s}/app/.wh.fresh", .{image});
+    defer allocator.free(marker_path);
+    try std.testing.expectError(error.BundleWriteFailed, readStaged(marker_path));
+}
+
+test "stagePull: a tampered layer blob fails digest verification" {
+    const base = try fixtures.testBase(allocator, "regpull-digest");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    const layer = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "etc/hostname", "good\n" },
+    });
+    defer allocator.free(layer);
+    const manifest = try pullManifest(&.{layer});
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{layer}, .corrupt_layer = true };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try std.testing.expectError(error.DigestMismatch, st.stagePull("img", "localhost:5000/test/img:1"));
+
+    // No scratch or published image left behind.
+    const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
+    defer allocator.free(images_dir);
+    var buf512_local: [512]u8 = undefined;
+    const images_dir_c = images.cstr(&buf512_local, images_dir) orelse return error.StagingWriteFailed;
+    const dir = std.c.opendir(images_dir_c) orelse return error.StagingWriteFailed;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        const name: [*:0]const u8 = @ptrCast(&entry.name);
+        if (std.mem.indexOf(u8, std.mem.span(name), "+staging+") != null) return error.TestUnexpectedResult;
+    }
+}
 
 test "stagePull: no registry attached, and a bad reference" {
     const base = try fixtures.testBase(allocator, "regpull-noref");

@@ -242,6 +242,7 @@ fn stageImage(
                 error.LayerFailed => errorResponse(allocator, "502 Bad Gateway", "layer fetch failed"),
                 error.LayerMediaType => errorResponse(allocator, "502 Bad Gateway", "unsupported layer media type"),
                 error.LayerTooBig => errorResponse(allocator, "502 Bad Gateway", "layer exceeds the in-memory pull cap"),
+                error.DigestMismatch => errorResponse(allocator, "502 Bad Gateway", "registry content failed digest verification"),
                 error.UnpackFailed, error.UnpackTimedOut => errorResponse(allocator, "502 Bad Gateway", "image unpack failed"),
                 error.MergeFailed, error.StagingWriteFailed => errorResponse(allocator, "502 Bad Gateway", "staging write failed"),
                 error.OutOfMemory => oom(),
