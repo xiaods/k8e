@@ -372,3 +372,338 @@ test "an unreadable tarball answers TarballUnreadable" {
     defer st.deinit();
     try std.testing.expectError(error.TarballUnreadable, st.stage("default", "/tmp/k8e-img-test-missing/nope.tar"));
 }
+
+/// A canned registry for stagePull: one manifest, a queue of layer
+/// blobs (the gzip tars the test packs with the system tar).
+const PullFake = struct {
+    manifest_status: u16 = 200,
+    manifest_body: []const u8 = "",
+    layer_status: u16 = 200,
+    layers: []const []const u8 = &.{},
+    /// Set to serve tampered blob bytes so the client's digest check fires.
+    corrupt_layer: bool = false,
+    fetched: usize = 0,
+
+    fn fetch(ctx: ?*anyopaque, alloc: std.mem.Allocator, url: []const u8, accept: []const u8, deadline_ns: ?u64) anyerror!@import("registry.zig").Roundtrip {
+        const self: *PullFake = @ptrCast(@alignCast(ctx.?));
+        _ = accept;
+        _ = deadline_ns;
+        if (std.mem.indexOf(u8, url, "/manifests/") != null) {
+            return .{ .status = self.manifest_status, .body = try alloc.dupe(u8, self.manifest_body) };
+        }
+        if (std.mem.indexOf(u8, url, "/blobs/") != null) {
+            if (self.layer_status != 200) return .{ .status = self.layer_status, .body = try alloc.dupe(u8, "") };
+            const i = self.fetched;
+            self.fetched += 1;
+            if (i >= self.layers.len) return .{ .status = 404, .body = try alloc.dupe(u8, "") };
+            const expected = images.registry.sha256Digest(self.layers[i]);
+            if (std.mem.indexOf(u8, url, &expected) == null) return .{ .status = 404, .body = try alloc.dupe(u8, "") };
+            const body = if (self.corrupt_layer) "tampered" else self.layers[i];
+            return .{ .status = 200, .body = try alloc.dupe(u8, body) };
+        }
+        return .{ .status = 404, .body = try alloc.dupe(u8, "") };
+    }
+
+    fn transport(self: *PullFake) images.registry.Transport {
+        return .{ .ctx = self, .fetchFn = fetch };
+    }
+};
+
+/// A canonical schema-2 manifest naming the real sha256 digest of
+/// each layer blob (the content-addressed registry contract).
+fn pullManifest(blobs: []const []const u8) ![]u8 {
+    var out = try std.ArrayList(u8).initCapacity(allocator, 256);
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"schemaVersion\":2,\"config\":{\"digest\":\"sha256:cfg\"},\"layers\":[");
+    for (blobs, 0..) |blob, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const digest = images.registry.sha256Digest(blob);
+        try out.appendSlice(allocator, "{\"mediaType\":\"application/vnd.docker.image.rootfs.diff.tar.gzip\",\"digest\":\"");
+        try out.appendSlice(allocator, &digest);
+        try out.appendSlice(allocator, "\",\"size\":1024}");
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Packs a gzip layer tarball from a small file tree (the same shape
+/// the registry sends: tar -C tree ., compressed).
+fn makeLayer(threaded: *std.Io.Threaded, base: []const u8, name: []const u8, files: []const [2][]const u8) ![]u8 {
+    const tar_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base, name });
+    defer allocator.free(tar_path);
+    const tree = try std.fmt.allocPrint(allocator, "{s}/{s}-tree", .{ base, name });
+    defer allocator.free(tree);
+    try images.mkdirp(tree);
+    for (files) |f| {
+        const file_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tree, f[0] });
+        defer allocator.free(file_path);
+        if (std.mem.lastIndexOfScalar(u8, file_path, '/')) |slash| try images.mkdirp(file_path[0..slash]);
+        try fixtures.writeFile(file_path, f[1]);
+    }
+    const result = std.process.run(allocator, threaded.io(), .{
+        .argv = &.{ "tar", "-czf", tar_path, "-C", tree, "." },
+    }) catch return error.UnpackFailed;
+    defer {
+        allocator.free(result.stdout);
+        allocator.free(result.stderr);
+    }
+    switch (result.term) {
+        .exited => |code| if (code != 0) return error.UnpackFailed,
+        else => return error.UnpackFailed,
+    }
+    const bytes = try fixtures.readFile(allocator, tar_path, 4 * 1024 * 1024);
+    return bytes;
+}
+
+fn readStaged(path: []const u8) ![]u8 {
+    return fixtures.readFile(allocator, path, 4096);
+}
+
+test "stagePull reconstructs a registry image layer by layer" {
+    const base = try fixtures.testBase(allocator, "regpull");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    // Layer 1 builds the base; layer 2 replaces etc/hostname, adds
+    // data/new, and whiteouts data/old.
+    const layer1 = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "etc/hostname", "base\n" },
+        .{ "usr/bin/tool", "#!/bin/sh\n" },
+        .{ "data/old", "gone later\n" },
+        .{ "data/keep", "kept\n" },
+    });
+    defer allocator.free(layer1);
+    const layer2 = try makeLayer(&threaded, base, "l1.tar.gz", &.{
+        .{ "etc/hostname", "layer2\n" },
+        .{ "data/.wh.old", "" },
+        .{ "data/new", "added\n" },
+    });
+    defer allocator.free(layer2);
+    const manifest = try pullManifest(&.{ layer1, layer2 });
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{ layer1, layer2 } };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try st.stagePull("img", "localhost:5000/test/img:1.0");
+
+    const image = try st.imagePath("img");
+    defer allocator.free(image);
+    // The whiteout deleted layer 1's data/old; data/keep survived.
+    const gone = try std.fmt.allocPrint(allocator, "{s}/data/old", .{image});
+    defer allocator.free(gone);
+    try std.testing.expectError(error.BundleWriteFailed, readStaged(gone));
+    const keep_path = try std.fmt.allocPrint(allocator, "{s}/data/keep", .{image});
+    defer allocator.free(keep_path);
+    const keep = try readStaged(keep_path);
+    defer allocator.free(keep);
+    try std.testing.expectEqualStrings("kept\n", keep);
+    // Layer 2's own entries landed.
+    const fresh_path = try std.fmt.allocPrint(allocator, "{s}/data/new", .{image});
+    defer allocator.free(fresh_path);
+    const fresh = try readStaged(fresh_path);
+    defer allocator.free(fresh);
+    try std.testing.expectEqualStrings("added\n", fresh);
+    // A later layer's version of a file wins over the earlier one.
+    const host_path = try std.fmt.allocPrint(allocator, "{s}/etc/hostname", .{image});
+    defer allocator.free(host_path);
+    const host = try readStaged(host_path);
+    defer allocator.free(host);
+    try std.testing.expectEqualStrings("layer2\n", host);
+
+    // Both blobs were fetched, in stack order.
+    try std.testing.expectEqual(@as(usize, 2), fake.fetched);
+}
+
+test "stagePull: an opaque whiteout clears a directory's lower contents" {
+    const base = try fixtures.testBase(allocator, "regpull-opq");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    const layer1 = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "app/a", "lower\n" },
+        .{ "app/b", "lower\n" },
+    });
+    defer allocator.free(layer1);
+    const layer2 = try makeLayer(&threaded, base, "l1.tar.gz", &.{
+        .{ "app/.wh..wh..opq", "" },
+        .{ "app/fresh", "upper\n" },
+    });
+    defer allocator.free(layer2);
+    const manifest = try pullManifest(&.{ layer1, layer2 });
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{ layer1, layer2 } };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try st.stagePull("img", "localhost:5000/test/img:latest");
+
+    const image = try st.imagePath("img");
+    defer allocator.free(image);
+    const cleared = try std.fmt.allocPrint(allocator, "{s}/app/a", .{image});
+    defer allocator.free(cleared);
+    try std.testing.expectError(error.BundleWriteFailed, readStaged(cleared));
+    const fresh_path = try std.fmt.allocPrint(allocator, "{s}/app/fresh", .{image});
+    defer allocator.free(fresh_path);
+    const fresh = try readStaged(fresh_path);
+    defer allocator.free(fresh);
+    try std.testing.expectEqualStrings("upper\n", fresh);
+    // No whiteout marker leaked into the staged rootfs.
+    const staged_root = try std.fmt.allocPrint(allocator, "{s}/img", .{base});
+    defer allocator.free(staged_root);
+    const found = hasDotWhMarker(staged_root);
+    try std.testing.expect(!found);
+}
+
+/// Checks that no whiteout marker leaked into the staged rootfs.
+fn hasDotWhMarker(staged_root: []const u8) bool {
+    var local: [512]u8 = undefined;
+    const root_c = images.cstr(&local, staged_root) orelse return false;
+    const dir = std.c.opendir(root_c) orelse return false;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        const name: [*:0]const u8 = @ptrCast(&entry.name);
+        const name_slice = std.mem.span(name);
+        if (std.mem.startsWith(u8, name_slice, ".wh.")) return true;
+    }
+    return false;
+}
+
+test "stagePull: a failed pull leaves the last good image and no scratch" {
+    const base = try fixtures.testBase(allocator, "regpull-fail");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    // Stage a good image the tarball way first.
+    const tarball = try makeTarball(&threaded, base, &.{
+        .{ "etc/hostname", "good\n" },
+    });
+    defer allocator.free(tarball);
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    try st.stage("img", tarball);
+
+    // A registry that fails the layer fetch mid-pull.
+    const manifest = try pullManifest(&.{"corrupt"});
+    defer allocator.free(manifest);
+    var fake: PullFake = .{ .manifest_body = manifest, .layer_status = 500, .layers = &.{"corrupt"} };
+    st.attachPullTransport(fake.transport());
+
+    try std.testing.expectError(error.LayerFailed, st.stagePull("img", "localhost:5000/test/img:2.0"));
+
+    // The last good image is untouched.
+    const image = try st.imagePath("img");
+    defer allocator.free(image);
+    const host_path = try std.fmt.allocPrint(allocator, "{s}/etc/hostname", .{image});
+    defer allocator.free(host_path);
+    const host = try readStaged(host_path);
+    defer allocator.free(host);
+    try std.testing.expectEqualStrings("good\n", host);
+
+    // No scratch trees linger in the images dir (the pull's failure
+    // path removes both the rootfs scratch and the layers scratch).
+    const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
+    defer allocator.free(images_dir);
+    var buf512: [512]u8 = undefined;
+    const images_dir_c = images.cstr(&buf512, images_dir) orelse return error.StagingWriteFailed;
+    const dir = std.c.opendir(images_dir_c) orelse return error.StagingWriteFailed;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        const name: [*:0]const u8 = @ptrCast(&entry.name);
+        const name_slice = std.mem.span(name);
+        if (std.mem.indexOf(u8, name_slice, "+staging+") != null) return error.TestUnexpectedResult;
+        if (std.mem.indexOf(u8, name_slice, "+layers+") != null) return error.TestUnexpectedResult;
+    }
+}
+
+test "stagePull: a whiteout in a layer never deletes that layer's own file" {
+    const base = try fixtures.testBase(allocator, "regpull-wh-order");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    // The same layer carries BOTH `app/fresh` and `.wh.fresh` (an
+    // OCI whiteout targets lower layers, never this layer's own
+    // entries). readdir order decides which appears first, so the
+    // two-pass merge is required regardless of filesystem order.
+    const layer = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "app/fresh", "this layer's own file\n" },
+        .{ "app/.wh.fresh", "" },
+    });
+    defer allocator.free(layer);
+    const manifest = try pullManifest(&.{layer});
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{layer} };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try st.stagePull("img", "localhost:5000/test/img:1");
+
+    const image = try st.imagePath("img");
+    defer allocator.free(image);
+    const fresh_path = try std.fmt.allocPrint(allocator, "{s}/app/fresh", .{image});
+    defer allocator.free(fresh_path);
+    const fresh = try readStaged(fresh_path);
+    defer allocator.free(fresh);
+    try std.testing.expectEqualStrings("this layer's own file\n", fresh);
+    const marker_path = try std.fmt.allocPrint(allocator, "{s}/app/.wh.fresh", .{image});
+    defer allocator.free(marker_path);
+    try std.testing.expectError(error.BundleWriteFailed, readStaged(marker_path));
+}
+
+test "stagePull: a tampered layer blob fails digest verification" {
+    const base = try fixtures.testBase(allocator, "regpull-digest");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+
+    const layer = try makeLayer(&threaded, base, "l0.tar.gz", &.{
+        .{ "etc/hostname", "good\n" },
+    });
+    defer allocator.free(layer);
+    const manifest = try pullManifest(&.{layer});
+    defer allocator.free(manifest);
+
+    var fake: PullFake = .{ .manifest_body = manifest, .layers = &.{layer}, .corrupt_layer = true };
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+    st.attachPullTransport(fake.transport());
+
+    try std.testing.expectError(error.DigestMismatch, st.stagePull("img", "localhost:5000/test/img:1"));
+
+    // No scratch or published image left behind.
+    const images_dir = try std.fmt.allocPrint(allocator, "{s}/images", .{base});
+    defer allocator.free(images_dir);
+    var buf512_local: [512]u8 = undefined;
+    const images_dir_c = images.cstr(&buf512_local, images_dir) orelse return error.StagingWriteFailed;
+    const dir = std.c.opendir(images_dir_c) orelse return error.StagingWriteFailed;
+    defer _ = std.c.closedir(dir);
+    while (std.c.readdir(dir)) |entry| {
+        const name: [*:0]const u8 = @ptrCast(&entry.name);
+        if (std.mem.indexOf(u8, std.mem.span(name), "+staging+") != null) return error.TestUnexpectedResult;
+    }
+}
+
+test "stagePull: no registry attached, and a bad reference" {
+    const base = try fixtures.testBase(allocator, "regpull-noref");
+    defer allocator.free(base);
+    var threaded = try fixtures.ioForTests(allocator);
+    defer threaded.deinit();
+    var st = try stagerFor(base, &threaded);
+    defer st.deinit();
+
+    // Without a transport the pull answers RegistryNotAttached, not a
+    // crash or a silent no-op.
+    try std.testing.expectError(error.RegistryNotAttached, st.stagePull("img", "localhost:5000/a/b:1"));
+    // An unparseable reference fails before anything is fetched.
+    try std.testing.expectError(error.InvalidReference, st.stagePull("img", "not-a-reference"));
+}

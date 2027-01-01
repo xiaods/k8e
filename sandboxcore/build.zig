@@ -87,6 +87,12 @@ pub fn build(b: *std.Build) void {
     const runtime_tests = b.addTest(.{ .root_module = runtime_mod });
     test_step.dependOn(&b.addRunArtifact(runtime_tests).step);
 
+    // OCI Distribution registry pull client (image streaming MVP,
+    // roadmap Phase 1)
+    const registry_mod = b.createModule(.{ .root_source_file = b.path("src/registry_test.zig"), .target = native, .link_libc = true });
+    const registry_tests = b.addTest(.{ .root_module = registry_mod });
+    test_step.dependOn(&b.addRunArtifact(registry_tests).step);
+
     // Kubernetes API client for cluster mode (KIP-35 D4)
     const kube_mod = b.createModule(.{ .root_source_file = b.path("src/kube_test.zig"), .target = native, .link_libc = true });
     const kube_tests = b.addTest(.{ .root_module = kube_mod });
