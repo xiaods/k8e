@@ -352,7 +352,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
             while (it.next()) |k| allocator.free(k.*);
             active.deinit();
         }
-        const report = c.takeOver(allocator, &active) catch |err| {
+        const report = c.takeOver(allocator, store, &active) catch |err| {
             var buf: [256]u8 = undefined;
             const msg = std.fmt.bufPrint(&buf, "{\"error\":\"node takeover failed: {s}\"}", .{@errorName(err)}) catch "{\"error\":\"node takeover failed\"}";
             try writeResponse(client_fd, "502 Bad Gateway", "application/json", msg);

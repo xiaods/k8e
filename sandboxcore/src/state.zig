@@ -953,7 +953,6 @@ pub const Store = struct {
         return null;
     }
 
-    /// listActorsJSON renders the Actor collection.
     /// The ids of all live Actors (the ledger's authority on which
     /// cluster Pod names correspond to active sessions, for node
     /// takeover). The returned map's keys are allocated by `allocator`;
@@ -971,6 +970,7 @@ pub const Store = struct {
         return ids;
     }
 
+    /// listActorsJSON renders the Actor collection.
     pub fn listActorsJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();

@@ -19,8 +19,35 @@ const NODES =
     \\]}
 ;
 
-test "parseReadyNodes: only explicit Ready=True conditions count" {
-    const ready = try takeover.parseReadyNodes(allocator, NODES);
+fn freeNodes(nodes: []takeover.NodeReadiness) void {
+    for (nodes) |n| allocator.free(n.name);
+    allocator.free(nodes);
+}
+
+fn freePods(pods: []takeover.PodLocation) void {
+    for (pods) |p| {
+        allocator.free(p.name);
+        allocator.free(p.node);
+    }
+    allocator.free(pods);
+}
+
+test "parseNodeReadiness: only explicit Ready=True conditions count" {
+    const nodes = try takeover.parseNodeReadiness(allocator, NODES);
+    defer freeNodes(nodes);
+    try std.testing.expectEqual(@as(usize, 4), nodes.len);
+    try std.testing.expectEqualStrings("node-a", nodes[0].name);
+    try std.testing.expect(nodes[0].ready);
+    try std.testing.expectEqualStrings("node-b", nodes[1].name);
+    try std.testing.expect(nodes[1].ready);
+    try std.testing.expectEqualStrings("node-dead", nodes[2].name);
+    try std.testing.expect(!nodes[2].ready);
+    // A node with no conditions is NOT ready (fail-closed for
+    // scheduling), but it IS known (so its Pods are not evicted).
+    try std.testing.expectEqualStrings("node-unknown", nodes[3].name);
+    try std.testing.expect(!nodes[3].ready);
+
+    const ready = try takeover.readyNodes(allocator, nodes);
     defer {
         for (ready) |n| allocator.free(n);
         allocator.free(ready);
@@ -30,12 +57,11 @@ test "parseReadyNodes: only explicit Ready=True conditions count" {
     try std.testing.expectEqualStrings("node-b", ready[1]);
 }
 
-test "parseReadyNodes: fail-closed on malformed or empty inventory" {
-    try std.testing.expectError(error.InventoryMalformed, takeover.parseReadyNodes(allocator, "not json"));
-    // A missing items list is malformed (fail-closed, never "all ready").
-    try std.testing.expectError(error.InventoryMalformed, takeover.parseReadyNodes(allocator, "{}"));
-    const empty = try takeover.parseReadyNodes(allocator, "{\"items\":[]}");
-    defer allocator.free(empty);
+test "parseNodeReadiness: fail-closed on malformed or empty inventory" {
+    try std.testing.expectError(error.InventoryMalformed, takeover.parseNodeReadiness(allocator, "not json"));
+    try std.testing.expectError(error.InventoryMalformed, takeover.parseNodeReadiness(allocator, "{}"));
+    const empty = try takeover.parseNodeReadiness(allocator, "{\"items\":[]}");
+    defer freeNodes(empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
 
@@ -48,7 +74,7 @@ test "parsePodLocations: name, nodeName, deletionTimestamp" {
         \\]}
     ;
     const pods = try takeover.parsePodLocations(allocator, body);
-    defer allocator.free(pods);
+    defer freePods(pods);
     try std.testing.expectEqual(@as(usize, 3), pods.len);
     try std.testing.expectEqualStrings("ac-1", pods[0].name);
     try std.testing.expectEqualStrings("node-dead", pods[0].node);
@@ -58,12 +84,9 @@ test "parsePodLocations: name, nodeName, deletionTimestamp" {
     try std.testing.expectError(error.InventoryMalformed, takeover.parsePodLocations(allocator, "{\"items\":[{}]}"));
 }
 
-test "plan: dead-node active Actors reschedule, orphans delete, draining/healthy untouched" {
-    const ready = try takeover.parseReadyNodes(allocator, NODES);
-    defer {
-        for (ready) |n| allocator.free(n);
-        allocator.free(ready);
-    }
+test "plan: dead-node active Actors reschedule, orphans delete, draining/healthy/unknown untouched" {
+    const nodes = try takeover.parseNodeReadiness(allocator, NODES);
+    defer freeNodes(nodes);
     const body =
         \\{"items":[
         \\  {"metadata":{"name":"ac-1"},"spec":{"nodeName":"node-dead"}},
@@ -71,24 +94,27 @@ test "plan: dead-node active Actors reschedule, orphans delete, draining/healthy
         \\  {"metadata":{"name":"ac-orphan"},"spec":{"nodeName":"node-dead"}},
         \\  {"metadata":{"name":"ac-draining","deletionTimestamp":"2026-12-31T00:00:00Z"},"spec":{"nodeName":"node-dead"}},
         \\  {"metadata":{"name":"ac-healthy"},"spec":{"nodeName":"node-a"}},
-        \\  {"metadata":{"name":"ac-pending"}}
+        \\  {"metadata":{"name":"ac-pending"}},
+        \\  {"metadata":{"name":"ac-vanished-node"},"spec":{"nodeName":"node-missing-from-inventory"}}
         \\]}
     ;
     const pods = try takeover.parsePodLocations(allocator, body);
-    defer allocator.free(pods);
+    defer freePods(pods);
 
     var active = std.StringHashMap(void).init(allocator);
     defer active.deinit();
     try active.put("ac-1", {});
     try active.put("ac-2", {});
     try active.put("ac-healthy", {});
+    try active.put("ac-vanished-node", {});
 
-    var p = try takeover.plan(allocator, ready, pods, &active);
+    var p = try takeover.plan(allocator, nodes, pods, &active);
     defer p.deinit(allocator);
-    try std.testing.expectEqual(@as(usize, 2), p.ready_nodes.len);
     try std.testing.expectEqual(@as(usize, 1), p.healthy);
     try std.testing.expectEqual(@as(usize, 1), p.draining);
     try std.testing.expectEqual(@as(usize, 3), p.takeovers.len);
+    // ac-2 sits on node-unknown (missing conditions): a known node
+    // with explicitly non-Ready status, so it IS taken over.
     try std.testing.expectEqualStrings("ac-1", p.takeovers[0].actor_id);
     try std.testing.expectEqualStrings("node-dead", p.takeovers[0].dead_node);
     try std.testing.expect(p.takeovers[0].reschedule);
@@ -98,27 +124,22 @@ test "plan: dead-node active Actors reschedule, orphans delete, draining/healthy
     try std.testing.expect(!p.takeovers[2].reschedule);
 }
 
-test "plan: a cluster whose only nodes are NotReady yields no takeovers" {
-    const ready = try takeover.parseReadyNodes(allocator,
-        \\{"items":[{"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}]}
+test "plan: a node absent from the inventory is never evicted (fail-closed)" {
+    const nodes = try takeover.parseNodeReadiness(allocator,
+        \\{"items":[{"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}
     );
-    defer {
-        for (ready) |n| allocator.free(n);
-        allocator.free(ready);
-    }
-    try std.testing.expectEqual(@as(usize, 0), ready.len);
+    defer freeNodes(nodes);
     const pods = try takeover.parsePodLocations(allocator,
-        \\{"items":[{"metadata":{"name":"ac-1"},"spec":{"nodeName":"n1"}}]}
+        \\{"items":[{"metadata":{"name":"ac-1"},"spec":{"nodeName":"n-unknown"}}]}
     );
-    defer allocator.free(pods);
+    defer freePods(pods);
     var active = std.StringHashMap(void).init(allocator);
     defer active.deinit();
     try active.put("ac-1", {});
-    var p = try takeover.plan(allocator, ready, pods, &active);
+    var p = try takeover.plan(allocator, nodes, pods, &active);
     defer p.deinit(allocator);
-    // All Pods land in the takeover list (their node is not Ready),
-    // and the caller refuses to execute when ready_nodes is empty.
-    try std.testing.expectEqual(@as(usize, 1), p.takeovers.len);
+    try std.testing.expectEqual(@as(usize, 0), p.takeovers.len);
+    try std.testing.expectEqual(@as(usize, 0), p.healthy);
 }
 
 test "reportJSON: counts and escaped fields" {

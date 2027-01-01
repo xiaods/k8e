@@ -1,20 +1,22 @@
 //! Cluster-mode node takeover (KIP-35 Phase 2 — Cluster GA: node
 //! takeover, per-node capacity, gVisor scheduling).
 //!
-//! When a Kubernetes node disappears or goes NotReady, its Pods can
-//! remain in the API's inventory with `spec.nodeName` pointing at a
-//! node that can no longer run them. This module answers the policy
-//! question — WHICH pods must leave a dead node, and WHICH of those
-//! correspond to live Actors that should be rescheduled — as a pure
-//! function over the API's node and Pod lists, so the decision is
-//! testable without a cluster and the I/O layer (ClusterRuntime)
-//! executes the resulting plan.
+//! When a Kubernetes node goes NotReady, its Pods can remain in the
+//! API's inventory with `spec.nodeName` pointing at a node that can no
+//! longer run them. This module answers the policy question — WHICH
+//! pods must leave a dead node, and WHICH of those correspond to live
+//! Actors that should be rescheduled — as a pure function over the
+//! API's node and Pod lists, so the decision is testable without a
+//! cluster and the I/O layer (ClusterRuntime) executes the plan.
 //!
-//! Fail-closed: a node's readiness is decided ONLY by an explicit
-//! `status.conditions[type=Ready].status == "True"` entry. A node with
-//! missing or empty conditions is NOT treated as ready — scheduling a
-//! new sandbox onto a node of unknown readiness is worse than failing
-//! the operation loudly.
+//! Fail-closed in both directions:
+//!   - a node's readiness is decided ONLY by an explicit
+//!     `status.conditions[type=Ready].status == "True"` entry, so a
+//!     node with missing conditions is never chosen for scheduling;
+//!   - a Pod is evicted ONLY when its node appears in the node
+//!     inventory with an explicit Ready != True condition. A Pod
+//!     pinned to a node absent from the inventory is unknown, not
+//!     dead, and is left alone (never deleted on a guess).
 
 const std = @import("std");
 
@@ -24,11 +26,18 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// A node's readiness from `/api/v1/nodes`.
+pub const NodeReadiness = struct {
+    name: []u8,
+    /// True only for an explicit `conditions[type=Ready].status=True`.
+    ready: bool,
+};
+
 /// A managed Pod's placement from the API's PodList.
 pub const PodLocation = struct {
-    name: []const u8,
+    name: []u8,
     /// `spec.nodeName` — "" when the scheduler has not placed it yet.
-    node: []const u8,
+    node: []u8,
     /// `metadata.deletionTimestamp` present — the Pod is terminating.
     deleting: bool,
 };
@@ -36,9 +45,9 @@ pub const PodLocation = struct {
 /// One Pod the takeover must remove (and, if an Actor is active,
 /// reschedule on a Ready node).
 pub const Takeover = struct {
-    actor_id: []const u8,
-    /// The node it was pinned to (diagnostics).
-    dead_node: []const u8,
+    actor_id: []u8,
+    /// The node it was pinned to (reported in the JSON outcome).
+    dead_node: []u8,
     /// True when the Actor is active in the core's ledger and a
     /// replacement Pod must be scheduled; false for an orphan Pod
     /// (deleted Actor) that is simply cleaned up.
@@ -47,18 +56,19 @@ pub const Takeover = struct {
 
 /// The diff between the cluster's Pod inventory and the Ready node set.
 pub const Plan = struct {
-    ready_nodes: [][]const u8,
+    /// All nodes from the inventory with their readiness (input order).
+    nodes: []NodeReadiness,
     takeovers: []Takeover,
     /// Count of managed Pods whose node is Ready (untouched).
     healthy: usize,
-    /// Count of terminating Pods on dead nodes (untouched — Kubernetes
-    /// is already deleting them; scheduling before they free the name
-    /// would 409).
+    /// Count of terminating Pods on non-Ready nodes (untouched —
+    /// Kubernetes is already deleting them; scheduling before they
+    /// free the name would 409).
     draining: usize,
 
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
-        for (self.ready_nodes) |n| allocator.free(n);
-        allocator.free(self.ready_nodes);
+        for (self.nodes) |n| allocator.free(n.name);
+        allocator.free(self.nodes);
         for (self.takeovers) |t| {
             allocator.free(t.actor_id);
             allocator.free(t.dead_node);
@@ -67,11 +77,12 @@ pub const Plan = struct {
     }
 };
 
-/// Parses `/api/v1/nodes` into the names of Ready nodes (input order).
-/// Fail-closed: a node without an explicit Ready=True condition is
-/// excluded, and a malformed document is InventoryMalformed — the
-/// caller must never fall back to treating an empty list as "all ready".
-pub fn parseReadyNodes(allocator: std.mem.Allocator, body: []const u8) Error![]const []const u8 {
+/// Parses `/api/v1/nodes` into every node's readiness (input order).
+/// Fail-closed: a node without an explicit Ready=True condition has
+/// `ready = false`, and a malformed document (including a missing
+/// `items` list) is InventoryMalformed — the caller must never fall
+/// back to treating an empty list as "all ready".
+pub fn parseNodeReadiness(allocator: std.mem.Allocator, body: []const u8) Error![]NodeReadiness {
     const Doc = struct {
         items: ?[]const struct {
             metadata: ?struct { name: ?[]const u8 = null } = null,
@@ -89,13 +100,13 @@ pub fn parseReadyNodes(allocator: std.mem.Allocator, body: []const u8) Error![]c
     };
     defer parsed.deinit();
     const items = parsed.value.items orelse return error.InventoryMalformed;
-    var out = std.ArrayList([]const u8).initCapacity(allocator, 0) catch return error.OutOfMemory;
+    var out = std.ArrayList(NodeReadiness).initCapacity(allocator, 0) catch return error.OutOfMemory;
     errdefer {
-        for (out.items) |n| allocator.free(n);
+        for (out.items) |n| allocator.free(n.name);
         out.deinit(allocator);
     }
     for (items) |item| {
-        const name = if (item.metadata) |m| (m.name orelse "") else "";
+        const name: []const u8 = if (item.metadata) |m| (m.name orelse "") else "";
         if (name.len == 0) continue;
         const conditions = if (item.status) |s| (s.conditions orelse &.{}) else &.{};
         var ready = false;
@@ -107,9 +118,34 @@ pub fn parseReadyNodes(allocator: std.mem.Allocator, body: []const u8) Error![]c
                 break;
             }
         }
-        if (!ready) continue;
         const duped = try allocator.dupe(u8, name);
-        try out.append(allocator, duped);
+        // The duped name belongs to the list from here on, including
+        // on the append's OOM path (errdefer frees every list item).
+        out.append(allocator, .{ .name = duped, .ready = ready }) catch |err| {
+            allocator.free(duped);
+            return err;
+        };
+    }
+    const slice = try out.toOwnedSlice(allocator);
+    out.deinit(allocator);
+    return slice;
+}
+
+/// The names of the Ready nodes from an inventory (input order).
+/// Caller frees each name and the slice.
+pub fn readyNodes(allocator: std.mem.Allocator, nodes: []const NodeReadiness) Error![][]u8 {
+    var out = std.ArrayList([]u8).initCapacity(allocator, 0) catch return error.OutOfMemory;
+    errdefer {
+        for (out.items) |n| allocator.free(n);
+        out.deinit(allocator);
+    }
+    for (nodes) |n| {
+        if (!n.ready) continue;
+        const duped = try allocator.dupe(u8, n.name);
+        out.append(allocator, duped) catch |err| {
+            allocator.free(duped);
+            return err;
+        };
     }
     const slice = try out.toOwnedSlice(allocator);
     out.deinit(allocator);
@@ -136,42 +172,52 @@ pub fn parsePodLocations(allocator: std.mem.Allocator, body: []const u8) Error![
     defer parsed.deinit();
     const items = parsed.value.items orelse return error.InventoryMalformed;
     var out = std.ArrayList(PodLocation).initCapacity(allocator, 0) catch return error.OutOfMemory;
-    errdefer out.deinit(allocator);
+    errdefer {
+        for (out.items) |p| {
+            allocator.free(p.name);
+            allocator.free(p.node);
+        }
+        out.deinit(allocator);
+    }
     for (items) |item| {
         const name: []const u8 = if (item.metadata) |m| (m.name orelse "") else "";
         if (name.len == 0) return error.InventoryMalformed;
         const node: []const u8 = if (item.spec) |s| (s.nodeName orelse "") else "";
         const deleting = if (item.metadata) |m| (m.deletionTimestamp orelse @as([]const u8, "")).len > 0 else false;
-        try out.append(allocator, .{ .name = name, .node = node, .deleting = deleting });
+        const name_copy = try allocator.dupe(u8, name);
+        const node_copy = try allocator.dupe(u8, node);
+        const loc = PodLocation{ .name = name_copy, .node = node_copy, .deleting = deleting };
+        out.append(allocator, loc) catch |err| {
+            allocator.free(name_copy);
+            allocator.free(node_copy);
+            return err;
+        };
     }
-    return out.toOwnedSlice(allocator);
+    const slice = try out.toOwnedSlice(allocator);
+    out.deinit(allocator);
+    return slice;
 }
 
 /// Builds the takeover plan: a non-terminating Pod pinned to a node
-/// that is NOT in `ready_nodes` is orphaned (delete) or taken over
-/// (delete + reschedule) depending on `active_ids`. An unscheduled Pod
-/// (node == "") has no dead node to recover from and is left alone;
-/// a terminating Pod on a dead node is counted as draining, never
-/// recreated while its name is still held.
+/// that is EXPLICITLY known and non-Ready is orphaned (delete) or
+/// taken over (delete + reschedule) depending on `active_ids`. An
+/// unscheduled Pod (node == ""), a Pod on a Ready node, and a Pod on
+/// a node absent from the inventory are left alone.
 pub fn plan(
     allocator: std.mem.Allocator,
-    ready_nodes: []const []const u8,
+    nodes: []const NodeReadiness,
     pods: []const PodLocation,
     active_ids: *const std.StringHashMap(void),
 ) Error!Plan {
-    var ready_set = std.StringHashMap(void).init(allocator);
-    defer ready_set.deinit();
-    for (ready_nodes) |n| try ready_set.put(n, {});
-
-    const out_ready = try allocator.alloc([]const u8, ready_nodes.len);
-    var ready_filled: usize = 0;
+    const nodes_copy = try allocator.alloc(NodeReadiness, nodes.len);
+    var filled: usize = 0;
     errdefer {
-        for (out_ready[0..ready_filled]) |n| allocator.free(n);
-        allocator.free(out_ready);
+        for (nodes_copy[0..filled]) |n| allocator.free(n.name);
+        allocator.free(nodes_copy);
     }
-    for (ready_nodes) |n| {
-        out_ready[ready_filled] = try allocator.dupe(u8, n);
-        ready_filled += 1;
+    for (nodes) |n| {
+        nodes_copy[filled] = .{ .name = try allocator.dupe(u8, n.name), .ready = n.ready };
+        filled += 1;
     }
 
     var takeovers = std.ArrayList(Takeover).initCapacity(allocator, 0) catch return error.OutOfMemory;
@@ -186,7 +232,18 @@ pub fn plan(
     var draining: usize = 0;
     for (pods) |pod| {
         if (pod.node.len == 0) continue; // not scheduled yet
-        if (ready_set.contains(pod.node)) {
+        // Find the node in the inventory: absent = unknown, never evict.
+        var known = false;
+        var is_ready = false;
+        for (nodes) |n| {
+            if (std.mem.eql(u8, n.name, pod.node)) {
+                known = true;
+                is_ready = n.ready;
+                break;
+            }
+        }
+        if (!known) continue;
+        if (is_ready) {
             healthy += 1;
             continue;
         }
@@ -196,27 +253,31 @@ pub fn plan(
         }
         const actor_id = try allocator.dupe(u8, pod.name);
         const dead_node = try allocator.dupe(u8, pod.node);
-        try takeovers.append(allocator, .{
+        const item = Takeover{
             .actor_id = actor_id,
             .dead_node = dead_node,
             .reschedule = active_ids.contains(pod.name),
-        });
+        };
+        takeovers.append(allocator, item) catch |err| {
+            allocator.free(actor_id);
+            allocator.free(dead_node);
+            return err;
+        };
     }
     return .{
-        .ready_nodes = out_ready,
+        .nodes = nodes_copy,
         .takeovers = try takeovers.toOwnedSlice(allocator),
         .healthy = healthy,
         .draining = draining,
     };
 }
 
-/// The execution report handed back to the HTTP layer (JSON body
-/// owned by the caller).
+/// The execution report handed back to the HTTP layer (the JSON body
+/// is owned by the caller).
 pub const Report = struct {
     body: []u8,
 };
 
-/// One item's outcome in a takeover execution.
 pub const Outcome = struct {
     actor_id: []const u8,
     /// "taken_over", "deleted_orphan", or "failed".
@@ -227,9 +288,6 @@ pub const Outcome = struct {
     err: []const u8 = "",
 };
 
-/// Formats a takeover report as JSON. Every string is passed through
-/// appendEscapedJSON (state.zig's escaping convention) so an actor id
-/// or error name from the API cannot break the response document.
 /// Formats a takeover report as JSON. Every string is passed through
 /// state.appendEscapedJSON (the repo's escaping convention) so an
 /// actor id or error name from the API cannot break the response.
