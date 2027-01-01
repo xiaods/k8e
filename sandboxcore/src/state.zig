@@ -966,7 +966,11 @@ pub const Store = struct {
             while (it.next()) |k| allocator.free(k.*);
             ids.deinit();
         }
-        for (self.actors.items) |a| try ids.put(try allocator.dupe(u8, a.id), {});
+        for (self.actors.items) |a| {
+            const key = try allocator.dupe(u8, a.id);
+            errdefer allocator.free(key);
+            try ids.put(key, {});
+        }
         return ids;
     }
 

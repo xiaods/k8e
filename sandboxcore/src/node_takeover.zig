@@ -14,9 +14,10 @@
 //!     `status.conditions[type=Ready].status == "True"` entry, so a
 //!     node with missing conditions is never chosen for scheduling;
 //!   - a Pod is evicted ONLY when its node appears in the node
-//!     inventory with an explicit Ready != True condition. A Pod
-//!     pinned to a node absent from the inventory is unknown, not
-//!     dead, and is left alone (never deleted on a guess).
+//!     inventory with an explicit Ready condition whose status is
+//!     not "True". A node absent from the inventory, or one with no
+//!     conditions at all, is unknown — its Pods are never evicted
+//!     on a guess.
 
 const std = @import("std");
 
@@ -27,10 +28,19 @@ pub const Error = error{
 };
 
 /// A node's readiness from `/api/v1/nodes`.
+pub const Readiness = enum {
+    /// An explicit `conditions[type=Ready].status=True`.
+    ready,
+    /// The node HAS a Ready condition whose status is not "True".
+    not_ready,
+    /// No conditions / no Ready condition: unknown, never evicted
+    /// from and never scheduled onto (fail-closed in both directions).
+    unknown,
+};
+
 pub const NodeReadiness = struct {
     name: []u8,
-    /// True only for an explicit `conditions[type=Ready].status=True`.
-    ready: bool,
+    state: Readiness,
 };
 
 /// A managed Pod's placement from the API's PodList.
@@ -109,19 +119,17 @@ pub fn parseNodeReadiness(allocator: std.mem.Allocator, body: []const u8) Error!
         const name: []const u8 = if (item.metadata) |m| (m.name orelse "") else "";
         if (name.len == 0) continue;
         const conditions = if (item.status) |s| (s.conditions orelse &.{}) else &.{};
-        var ready = false;
+        var state: Readiness = .unknown;
         for (conditions) |c| {
-            if (std.mem.eql(u8, c.type orelse "", "Ready") and
-                std.mem.eql(u8, c.status orelse "", "True"))
-            {
-                ready = true;
+            if (std.mem.eql(u8, c.type orelse "", "Ready")) {
+                state = if (std.mem.eql(u8, c.status orelse "", "True")) .ready else .not_ready;
                 break;
             }
         }
         const duped = try allocator.dupe(u8, name);
         // The duped name belongs to the list from here on, including
         // on the append's OOM path (errdefer frees every list item).
-        out.append(allocator, .{ .name = duped, .ready = ready }) catch |err| {
+        out.append(allocator, .{ .name = duped, .state = state }) catch |err| {
             allocator.free(duped);
             return err;
         };
@@ -140,7 +148,7 @@ pub fn readyNodes(allocator: std.mem.Allocator, nodes: []const NodeReadiness) Er
         out.deinit(allocator);
     }
     for (nodes) |n| {
-        if (!n.ready) continue;
+        if (n.state != .ready) continue;
         const duped = try allocator.dupe(u8, n.name);
         out.append(allocator, duped) catch |err| {
             allocator.free(duped);
@@ -199,7 +207,7 @@ pub fn parsePodLocations(allocator: std.mem.Allocator, body: []const u8) Error![
 }
 
 /// Builds the takeover plan: a non-terminating Pod pinned to a node
-/// that is EXPLICITLY known and non-Ready is orphaned (delete) or
+/// with an explicit Ready != True condition is orphaned (delete) or
 /// taken over (delete + reschedule) depending on `active_ids`. An
 /// unscheduled Pod (node == ""), a Pod on a Ready node, and a Pod on
 /// a node absent from the inventory are left alone.
@@ -216,7 +224,8 @@ pub fn plan(
         allocator.free(nodes_copy);
     }
     for (nodes) |n| {
-        nodes_copy[filled] = .{ .name = try allocator.dupe(u8, n.name), .ready = n.ready };
+        const name_copy = try allocator.dupe(u8, n.name);
+        nodes_copy[filled] = .{ .name = name_copy, .state = n.state };
         filled += 1;
     }
 
@@ -232,18 +241,18 @@ pub fn plan(
     var draining: usize = 0;
     for (pods) |pod| {
         if (pod.node.len == 0) continue; // not scheduled yet
-        // Find the node in the inventory: absent = unknown, never evict.
-        var known = false;
-        var is_ready = false;
+        // Find the node in the inventory: absent or unknown-readiness
+        // nodes are never evicted (fail-closed on a guess).
+        var node_state: ?Readiness = null;
         for (nodes) |n| {
             if (std.mem.eql(u8, n.name, pod.node)) {
-                known = true;
-                is_ready = n.ready;
+                node_state = n.state;
                 break;
             }
         }
-        if (!known) continue;
-        if (is_ready) {
+        const s = node_state orelse continue;
+        if (s == .unknown) continue;
+        if (s == .ready) {
             healthy += 1;
             continue;
         }
@@ -252,7 +261,10 @@ pub fn plan(
             continue;
         }
         const actor_id = try allocator.dupe(u8, pod.name);
-        const dead_node = try allocator.dupe(u8, pod.node);
+        const dead_node = allocator.dupe(u8, pod.node) catch |err| {
+            allocator.free(actor_id);
+            return err;
+        };
         const item = Takeover{
             .actor_id = actor_id,
             .dead_node = dead_node,

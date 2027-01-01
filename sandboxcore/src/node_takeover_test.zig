@@ -32,20 +32,20 @@ fn freePods(pods: []takeover.PodLocation) void {
     allocator.free(pods);
 }
 
-test "parseNodeReadiness: only explicit Ready=True conditions count" {
+test "parseNodeReadiness: tri-state readiness — explicit Ready=True, Ready!=True, unknown" {
     const nodes = try takeover.parseNodeReadiness(allocator, NODES);
     defer freeNodes(nodes);
     try std.testing.expectEqual(@as(usize, 4), nodes.len);
     try std.testing.expectEqualStrings("node-a", nodes[0].name);
-    try std.testing.expect(nodes[0].ready);
+    try std.testing.expectEqual(takeover.Readiness.ready, nodes[0].state);
     try std.testing.expectEqualStrings("node-b", nodes[1].name);
-    try std.testing.expect(nodes[1].ready);
+    try std.testing.expectEqual(takeover.Readiness.ready, nodes[1].state);
     try std.testing.expectEqualStrings("node-dead", nodes[2].name);
-    try std.testing.expect(!nodes[2].ready);
-    // A node with no conditions is NOT ready (fail-closed for
-    // scheduling), but it IS known (so its Pods are not evicted).
+    try std.testing.expectEqual(takeover.Readiness.not_ready, nodes[2].state);
+    // A node with no conditions is unknown: never scheduled onto,
+    // and its Pods are never evicted on a guess.
     try std.testing.expectEqualStrings("node-unknown", nodes[3].name);
-    try std.testing.expect(!nodes[3].ready);
+    try std.testing.expectEqual(takeover.Readiness.unknown, nodes[3].state);
 
     const ready = try takeover.readyNodes(allocator, nodes);
     defer {
@@ -112,16 +112,14 @@ test "plan: dead-node active Actors reschedule, orphans delete, draining/healthy
     defer p.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), p.healthy);
     try std.testing.expectEqual(@as(usize, 1), p.draining);
-    try std.testing.expectEqual(@as(usize, 3), p.takeovers.len);
-    // ac-2 sits on node-unknown (missing conditions): a known node
-    // with explicitly non-Ready status, so it IS taken over.
+    try std.testing.expectEqual(@as(usize, 2), p.takeovers.len);
+    // ac-2 (node-unknown, no conditions) and ac-vanished-node (node
+    // absent from inventory) are unknown: neither is evicted.
     try std.testing.expectEqualStrings("ac-1", p.takeovers[0].actor_id);
     try std.testing.expectEqualStrings("node-dead", p.takeovers[0].dead_node);
     try std.testing.expect(p.takeovers[0].reschedule);
-    try std.testing.expectEqualStrings("ac-2", p.takeovers[1].actor_id);
-    try std.testing.expect(p.takeovers[1].reschedule);
-    try std.testing.expectEqualStrings("ac-orphan", p.takeovers[2].actor_id);
-    try std.testing.expect(!p.takeovers[2].reschedule);
+    try std.testing.expectEqualStrings("ac-orphan", p.takeovers[1].actor_id);
+    try std.testing.expect(!p.takeovers[1].reschedule);
 }
 
 test "plan: a node absent from the inventory is never evicted (fail-closed)" {

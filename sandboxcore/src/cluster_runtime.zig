@@ -563,12 +563,6 @@ pub const ClusterRuntime = struct {
     /// reschedule the ones whose Actor is still active in the core's
     /// ledger onto a Ready node under the normal placement policy.
     ///
-    /// Fail-closed: node/Pod inventory failures, or a cluster with no
-    /// Ready nodes at all, return an error without touching any Pod.
-    /// Per-Actor failures are reported (never aborting the batch), so
-    /// the caller can retry exactly the failures. No store mutation
-    /// occurs (Actor records keep their running status and worker id),
-    /// so the response does not need to be persisted.
     /// Fetches the node inventory and returns the Ready node names.
     /// Shared by pickNode and takeOver (one parsing/fail-closed rule).
     fn fetchReadyNodes(self: *ClusterRuntime, deadline: u64) ![][]u8 {
@@ -676,7 +670,10 @@ pub const ClusterRuntime = struct {
                 try appendOutcome(allocator, &outcomes, id, "failed", "delete", @errorName(rem_err));
                 continue;
             }
-            if (!t.reschedule or store.actorState(t.actor_id) == .missing) {
+            // Only a running Actor may be recreated: a sleeping or
+            // warm-pool Actor has no Pod in cluster mode, so reviving
+            // one would resurrect a stale sandbox.
+            if (!t.reschedule or store.actorState(t.actor_id) != .running) {
                 store.unlockActor(t.actor_id);
                 try appendOutcome(allocator, &outcomes, id, "deleted_orphan", "", "");
                 continue;
@@ -692,9 +689,18 @@ pub const ClusterRuntime = struct {
         }
         const items = try outcomes.toOwnedSlice(allocator);
         outcomes.deinit(allocator);
+        // reportJSON borrows the Outcome strings; free them on both
+        // success and error (the body itself is owned by the caller).
+        errdefer {
+            for (items) |o| {
+                allocator.free(o.actor_id);
+                allocator.free(o.result);
+                allocator.free(o.stage);
+                allocator.free(o.err);
+            }
+            allocator.free(items);
+        }
         const body_json = try takeover.reportJSON(allocator, items, ready_nodes.len, plan.healthy, plan.draining);
-        // reportJSON borrows the Outcome strings; free them once the
-        // JSON body is built (the body itself is owned by the caller).
         for (items) |o| {
             allocator.free(o.actor_id);
             allocator.free(o.result);
@@ -713,12 +719,15 @@ pub const ClusterRuntime = struct {
         stage: []const u8,
         err_name: []const u8,
     ) !void {
-        errdefer allocator.free(id);
+        // `id` is owned by the loop's errdefer (a second errdefer
+        // here would double-free it on OOM); only the local copies
+        // are owned by this function.
         const res_copy = try allocator.dupe(u8, result);
         errdefer allocator.free(res_copy);
         const stage_copy = try allocator.dupe(u8, stage);
         errdefer allocator.free(stage_copy);
         const err_copy = try allocator.dupe(u8, err_name);
+        errdefer allocator.free(err_copy);
         try out.append(allocator, .{
             .actor_id = id,
             .result = res_copy,
@@ -1604,6 +1613,43 @@ test "backend scheduling pins to the least-loaded node under the budget" {
     defer testing.allocator.free(ip);
     // The create body pins node-a (the least-loaded node).
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[2], "\"nodeName\":\"node-a\"") != null);
+}
+
+test "takeOver fails closed on inventory errors and on no Ready nodes" {
+    var store = state_mod.Store.init(testing.allocator);
+    defer store.deinit();
+    var active = std.StringHashMap(void).init(testing.allocator);
+    defer active.deinit();
+
+    // Inventory failure: no Pod is deleted.
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("GET", "/api/v1/nodes", 500, "{}");
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    try testing.expectError(error.NodeListFailed, rt.takeOver(testing.allocator, &store, &active));
+    for (fake.calls.items) |call| {
+        try testing.expect(!std.mem.startsWith(u8, call, "DELETE "));
+    }
+
+    // No Ready nodes at all: fail-closed rather than evicting Pods
+    // with nowhere to schedule them.
+    var fake2 = FakeTransport.init(testing.allocator);
+    defer fake2.deinit();
+    try fake2.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[{"metadata":{"name":"n1"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}]}
+    );
+    var rt2 = ClusterRuntime.init(testing.allocator, fake2.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt2.deinit();
+    rt2.poll_ns = 0;
+    try testing.expectError(error.NoReadyNodes, rt2.takeOver(testing.allocator, &store, &active));
+    for (fake2.calls.items) |call| {
+        try testing.expect(!std.mem.startsWith(u8, call, "DELETE "));
+    }
 }
 
 test "takeOver deletes dead-node Pods and reschedules active Actors on Ready nodes" {
