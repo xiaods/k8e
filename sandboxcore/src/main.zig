@@ -286,7 +286,7 @@ pub fn main() !void {
         }
         const client_fd_i32: i32 = @intCast(accepted);
         const active_backend: runtime.Backend = if (rt_cluster) |*c| cluster_runtime.backend(c) else rt.backend();
-        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, active_backend, &st, client_fd_i32 }) catch {
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, active_backend, rt_cluster, &st, client_fd_i32 }) catch {
             _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
             continue;
         };
@@ -308,16 +308,16 @@ fn ignoreSigpipe() void {
     if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
 }
 
-fn handleConn(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, st: *images.Stager, client_fd: i32) void {
+fn handleConn(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, cluster: ?*cluster_runtime.ClusterRuntime, st: *images.Stager, client_fd: i32) void {
     defer _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd)));
-    handleRequest(allocator, store, backend, st, client_fd) catch |err| {
+    handleRequest(allocator, store, backend, cluster, st, client_fd) catch |err| {
         std.log.err("request error: {s}", .{@errorName(err)});
     };
 }
 
 const persist_failed_body = "{\"error\":\"state persist failed; mutation not committed\"}";
 
-fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, st: *images.Stager, client_fd: i32) !void {
+fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, cluster: ?*cluster_runtime.ClusterRuntime, st: *images.Stager, client_fd: i32) !void {
     const maybe = httpio.readRequest(allocator, client_fd) catch |err| switch (err) {
         error.TooLarge => {
             try writeResponse(client_fd, "413 Payload Too Large", "application/json", "{\"error\":\"request too large\"}");
@@ -331,6 +331,37 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
     };
     const req = maybe orelse return;
     defer allocator.free(req.alloc);
+
+    // Cluster-mode node takeover (Cluster GA): handled here rather
+    // than in api.route because it belongs to the k8s worker backend
+    // (cluster is null in standalone mode) and makes no store
+    // mutation — the Actor ledger keeps its running status and worker
+    // id while the Pods move to Ready nodes.
+    if (std.mem.eql(u8, req.path, "/v1/cluster/takeover")) {
+        if (!std.mem.eql(u8, req.method, "POST")) {
+            try writeResponse(client_fd, "405 Method Not Allowed", "application/json", "{\"error\":\"method not allowed\"}");
+            return;
+        }
+        const c = cluster orelse {
+            try writeResponse(client_fd, "503 Service Unavailable", "application/json", "{\"error\":\"cluster mode not configured\"}");
+            return;
+        };
+        var active = try store.activeActorIds(allocator);
+        defer {
+            var it = active.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            active.deinit();
+        }
+        const report = c.takeOver(allocator, store, &active) catch |err| {
+            var buf: [256]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{\"error\":\"node takeover failed: {s}\"}", .{@errorName(err)}) catch "{\"error\":\"node takeover failed\"}";
+            try writeResponse(client_fd, "502 Bad Gateway", "application/json", msg);
+            return;
+        };
+        defer allocator.free(report.body);
+        try writeResponse(client_fd, "200 OK", "application/json", report.body);
+        return;
+    }
 
     var resp = api.routeWithPersist(allocator, store, backend, st, req.method, req.path, req.body, req.origin_present, req.query, nowSecs(), persistForRoute);
     defer {
