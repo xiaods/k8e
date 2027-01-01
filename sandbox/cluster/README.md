@@ -82,9 +82,12 @@ kubectl -n sandbox-matrix rollout status deploy/k8e-sandbox
 The install creates:
 
 - a `sandbox-matrix` namespace
-- a ServiceAccount + Role/RoleBinding scoping it to **Pod CRUD only**
-  (the alpha's whole API surface — Actor state lives in the
-  controller's own state file, not the API server)
+- a ServiceAccount + Role/RoleBinding scoping it to **Pod CRUD in
+  `sandbox-matrix`**, plus a ClusterRole/ClusterRoleBinding granting
+  **read-only `get`/`list` on nodes** (Ready conditions drive
+  placement and dead-node recovery via `POST /v1/cluster/takeover`;
+  the controller never writes node objects). Actor state lives in the
+  controller's own state file, not the API server
 - a one-replica Deployment with `strategy: Recreate` (the Actor store
   is local; leader election is a cluster-GA item, and a rolling update
   would run two controllers with separate state files against the same

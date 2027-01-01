@@ -26,8 +26,9 @@
 # ServiceAccount token + CA are auto-mounted — the env config path the
 # core service already reads (kube.zig configFromEnv). Until the
 # service-side Worker switch is wired (next step), a cluster-configured
-# controller exits with ClusterModeNotWired instead of silently running
-# standalone; see README.md.
+# controller drives the cluster Pod backend through the runtime.Backend
+# seam (KIP-35 D4); see README.md. Ready-aware placement and node
+# takeover additionally need the cluster-scoped node read RBAC above.
 #
 # Apply:
 #   kubectl apply -f sandbox/cluster/manifests.yaml
