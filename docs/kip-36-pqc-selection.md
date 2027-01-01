@@ -225,6 +225,23 @@ Measurement gates: Phase 1 ships with a handshake-latency comparison
 Phase 2's gate is the same benchmark with ML-DSA chains, and the roadmap's
 <10–15% is the pass line.
 
+## Spike D: OpenSSL native capability probe
+
+`sandbox/spike-d-pqc-probe.sh` reproduces the KIP-36 primary-source
+measurement on the target host: version/provider algorithm list, a real
+loopback TLS 1.3 handshake asserting `X25519MLKEM768` is actually
+negotiated (algorithm presence alone is not proof), 10 handshakes for
+hybrid vs classical `X25519` to measure the overhead against the
+<10–15% pass line, and ML-DSA-65 keygen + self-signed cert (issuance
+only — D2 keeps Go signatures classical).
+
+Result on the authoring host (macOS, `/usr/bin/openssl` = LibreSSL
+3.3.6): **SKIP** — LibreSSL does not implement OpenSSL 3.5's native
+ML-KEM / ML-DSA algorithms, which is exactly why the KIP requires
+OpenSSL ≥ 3.5 rather than assuming any `openssl` binary will do.
+Run the probe on an OpenSSL ≥ 3.5 Linux host to record actual
+negotiation and handshake overhead before enabling hybrid mode.
+
 ## Decisions requested
 
 - **D1 — default posture.** Today the gateway sets no
