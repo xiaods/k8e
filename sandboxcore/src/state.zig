@@ -954,6 +954,23 @@ pub const Store = struct {
     }
 
     /// listActorsJSON renders the Actor collection.
+    /// The ids of all live Actors (the ledger's authority on which
+    /// cluster Pod names correspond to active sessions, for node
+    /// takeover). The returned map's keys are allocated by `allocator`;
+    /// deinit frees them.
+    pub fn activeActorIds(self: *Store, allocator: std.mem.Allocator) !std.StringHashMap(void) {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var ids = std.StringHashMap(void).init(allocator);
+        errdefer {
+            var it = ids.keyIterator();
+            while (it.next()) |k| allocator.free(k.*);
+            ids.deinit();
+        }
+        for (self.actors.items) |a| try ids.put(try allocator.dupe(u8, a.id), {});
+        return ids;
+    }
+
     pub fn listActorsJSON(self: *Store, allocator: std.mem.Allocator) ![]u8 {
         self.mutex.lock();
         defer self.mutex.unlock();

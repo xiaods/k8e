@@ -98,6 +98,11 @@ pub fn build(b: *std.Build) void {
     const kube_tests = b.addTest(.{ .root_module = kube_mod });
     test_step.dependOn(&b.addRunArtifact(kube_tests).step);
 
+    // Cluster-mode node takeover (KIP-35 Phase 2 / Cluster GA)
+    const takeover_mod = b.createModule(.{ .root_source_file = b.path("src/node_takeover_test.zig"), .target = native, .link_libc = true });
+    const takeover_tests = b.addTest(.{ .root_module = takeover_mod });
+    test_step.dependOn(&b.addRunArtifact(takeover_tests).step);
+
     // Cluster-mode Worker backend (KIP-35 D4)
     const cluster_mod = b.createModule(.{ .root_source_file = b.path("src/cluster_runtime_test.zig"), .target = native, .link_libc = true });
     const cluster_tests = b.addTest(.{ .root_module = cluster_mod });

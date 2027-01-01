@@ -33,6 +33,7 @@ const std = @import("std");
 const kube = @import("kube.zig");
 const runtime = @import("runtime.zig");
 const config = @import("config.zig");
+const takeover = @import("node_takeover.zig");
 
 /// How many 409-driven create retries schedule() makes while a
 /// terminating Pod's name frees up.
@@ -501,16 +502,16 @@ pub const ClusterRuntime = struct {
         const nodes_res = try self.client.listNodes(deadline);
         defer self.allocator.free(nodes_res.body);
         if (nodes_res.status != 200) return error.NodeListFailed;
-        const NodesParsed = struct {
-            items: ?[]const struct {
-                metadata: ?struct { name: ?[]const u8 = null } = null,
-            } = null,
-        };
-        const nodes = std.json.parseFromSlice(NodesParsed, self.allocator, nodes_res.body, .{ .ignore_unknown_fields = true }) catch
+        // Only Ready nodes can host a new Pod: a NotReady or
+        // unknown-readiness node is never chosen (fail-closed).
+        const ready_nodes = takeover.parseReadyNodes(self.allocator, nodes_res.body) catch
             return error.NodeListFailed;
-        defer nodes.deinit();
-        const node_list = nodes.value.items orelse return error.NodeListFailed;
-        if (node_list.len == 0) return error.NoNodesAvailable;
+        defer {
+            for (ready_nodes) |n| self.allocator.free(n);
+            self.allocator.free(ready_nodes);
+        }
+        if (ready_nodes.len == 0) return error.NoReadyNodes;
+        const node_list = ready_nodes;
 
         // Count this controller's Pods per node (the inventory the
         // budget applies to — other workloads on the node are the
@@ -550,9 +551,7 @@ pub const ClusterRuntime = struct {
         // order (deterministic).
         var best: ?[]const u8 = null;
         var best_count: u32 = std.math.maxInt(u32);
-        for (node_list) |node| {
-            const name = if (node.metadata) |m| (m.name orelse "") else "";
-            if (name.len == 0) continue;
+        for (node_list) |name| {
             const count = counts.get(name) orelse 0;
             if (count < self.nodes_budget and count < best_count) {
                 best = name;
@@ -561,6 +560,118 @@ pub const ClusterRuntime = struct {
         }
         if (best) |name| return try self.allocator.dupe(u8, name);
         return error.NodeCapacityExhausted;
+    }
+
+    /// Executes node takeover (Cluster GA): find this controller's
+    /// non-terminating Pods pinned to non-Ready nodes, delete them, and
+    /// reschedule the ones whose Actor is still active in the core's
+    /// ledger onto a Ready node under the normal placement policy.
+    ///
+    /// Fail-closed: node/Pod inventory failures, or a cluster with no
+    /// Ready nodes at all, return an error without touching any Pod.
+    /// Per-Actor failures are reported (never aborting the batch), so
+    /// the caller can retry exactly the failures. No store mutation
+    /// occurs (Actor records keep their running status and worker id),
+    /// so the response does not need to be persisted.
+    pub fn takeOver(
+        self: *ClusterRuntime,
+        allocator: std.mem.Allocator,
+        active_ids: *const std.StringHashMap(void),
+    ) !takeover.Report {
+        const deadline = monotonicNow() +| self.wait_timeout_ns;
+        const nodes_res = try self.client.listNodes(deadline);
+        defer self.allocator.free(nodes_res.body);
+        if (nodes_res.status != 200) return error.NodeListFailed;
+        const ready_nodes = takeover.parseReadyNodes(self.allocator, nodes_res.body) catch
+            return error.NodeListFailed;
+        defer {
+            for (ready_nodes) |n| self.allocator.free(n);
+            self.allocator.free(ready_nodes);
+        }
+        if (ready_nodes.len == 0) return error.NoReadyNodes;
+
+        const pods_res = try self.client.listPods(deadline);
+        defer self.allocator.free(pods_res.body);
+        if (pods_res.status != 200) return error.PodListFailed;
+        const pods = takeover.parsePodLocations(self.allocator, pods_res.body) catch
+            return error.PodListFailed;
+        defer self.allocator.free(pods);
+
+        var plan = try takeover.plan(allocator, ready_nodes, pods, active_ids);
+        defer plan.deinit(allocator);
+
+        var outcomes = std.ArrayList(takeover.Outcome).initCapacity(allocator, 0) catch return error.OutOfMemory;
+        errdefer {
+            for (outcomes.items) |o| {
+                allocator.free(o.actor_id);
+                allocator.free(o.result);
+                allocator.free(o.stage);
+                allocator.free(o.err);
+            }
+            outcomes.deinit(allocator);
+        }
+        for (plan.takeovers) |t| {
+            // Owned by the Outcome appended below (the errdefer must
+            // NOT be attached to this loop iteration: a normal end of
+            // iteration would fire it and free the id while the Outcome
+            // still holds it — a use-after-free).
+            const id = try allocator.dupe(u8, t.actor_id);
+            const del = self.deleteWithDeadline(t.actor_id, deadline);
+            if (del) |_| {} else |del_err| {
+                try appendOutcome(allocator, &outcomes, id, "failed", "delete", @errorName(del_err));
+                continue;
+            }
+            // Wait until the name is free before recreating it (a
+            // terminating Pod on a dead node can still hold the name
+            // briefly in the API).
+            try self.waitForRemoval(t.actor_id, deadline);
+            if (!t.reschedule) {
+                try appendOutcome(allocator, &outcomes, id, "deleted_orphan", "", "");
+                continue;
+            }
+            const recreated = self.scheduleWithImage(t.actor_id, self.client.image);
+            if (recreated) |ip| {
+                self.allocator.free(ip);
+                try appendOutcome(allocator, &outcomes, id, "taken_over", "", "");
+            } else |sched_err| {
+                try appendOutcome(allocator, &outcomes, id, "failed", "reschedule", @errorName(sched_err));
+            }
+        }
+        const items = try outcomes.toOwnedSlice(allocator);
+        outcomes.deinit(allocator);
+        const body_json = try takeover.reportJSON(allocator, items, ready_nodes.len, plan.healthy, plan.draining);
+        // reportJSON borrows the Outcome strings; free them once the
+        // JSON body is built (the body itself is owned by the caller).
+        for (items) |o| {
+            allocator.free(o.actor_id);
+            allocator.free(o.result);
+            allocator.free(o.stage);
+            allocator.free(o.err);
+        }
+        allocator.free(items);
+        return .{ .body = body_json };
+    }
+
+    fn appendOutcome(
+        allocator: std.mem.Allocator,
+        out: *std.ArrayList(takeover.Outcome),
+        id: []u8,
+        result: []const u8,
+        stage: []const u8,
+        err_name: []const u8,
+    ) !void {
+        errdefer allocator.free(id);
+        const res_copy = try allocator.dupe(u8, result);
+        errdefer allocator.free(res_copy);
+        const stage_copy = try allocator.dupe(u8, stage);
+        errdefer allocator.free(stage_copy);
+        const err_copy = try allocator.dupe(u8, err_name);
+        try out.append(allocator, .{
+            .actor_id = id,
+            .result = res_copy,
+            .stage = stage_copy,
+            .err = err_copy,
+        });
     }
 
     const ExistingPodState = enum { live, deleting, gone };
@@ -1415,8 +1526,8 @@ test "backend scheduling pins to the least-loaded node under the budget" {
     // none on node-a.
     try fake.push("GET", "/api/v1/nodes", 200,
         \\{"items":[
-        \\  {"metadata":{"name":"node-a"}},
-        \\  {"metadata":{"name":"node-b"}}
+        \\  {"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}]}},
+        \\  {"metadata":{"name":"node-b"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
         \\]}
     );
     try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
@@ -1442,12 +1553,72 @@ test "backend scheduling pins to the least-loaded node under the budget" {
     try testing.expect(std.mem.indexOf(u8, fake.calls.items[2], "\"nodeName\":\"node-a\"") != null);
 }
 
+test "takeOver deletes dead-node Pods and reschedules active Actors on Ready nodes" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    const nodes_path = "/api/v1/nodes";
+    const pods_path = "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue";
+    // First inventory: node-dead is NotReady; sb-1 (active) and
+    // sb-orphan (not in the ledger) are pinned to it.
+    try fake.push("GET", nodes_path, 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}]}},
+        \\  {"metadata":{"name":"node-dead"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}
+        \\]}
+    );
+    try fake.push("GET", pods_path, 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"sb-1"},"spec":{"nodeName":"node-dead"},"status":{"phase":"Running"}},
+        \\  {"metadata":{"name":"sb-orphan"},"spec":{"nodeName":"node-dead"},"status":{"phase":"Running"}}
+        \\]}
+    );
+    try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, "{}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 404, "{\"kind\":\"Status\"}");
+    // The reschedule's pickNode inventory: only node-a is Ready.
+    try fake.push("GET", nodes_path, 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}]}},
+        \\  {"metadata":{"name":"node-dead"},"status":{"conditions":[{"type":"Ready","status":"False"}]}}
+        \\]}
+    );
+    try fake.push("GET", pods_path, 200, "{\"items\":[]}");
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+    try fake.push("DELETE", "/api/v1/namespaces/sandbox-matrix/pods/sb-orphan", 200, "{}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-orphan", 404, "{\"kind\":\"Status\"}");
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.nodes_budget = 4;
+
+    var active = std.StringHashMap(void).init(testing.allocator);
+    defer active.deinit();
+    try active.put("sb-1", {});
+
+    const report = try rt.takeOver(testing.allocator, &active);
+    defer testing.allocator.free(report.body);
+    try testing.expect(std.mem.indexOf(u8, report.body, "\"readyNodes\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, report.body, "\"takenOver\":1") != null);
+    try testing.expect(std.mem.indexOf(u8, report.body, "\"failed\":0") != null);
+    try testing.expect(std.mem.indexOf(u8, report.body, "\"result\":\"deleted_orphan\"") != null);
+    // The replacement Pod was pinned to the Ready node.
+    var saw_pin = false;
+    for (fake.calls.items) |call| {
+        if (std.mem.startsWith(u8, call, "POST ") and std.mem.indexOf(u8, call, "\"nodeName\":\"node-a\"") != null) saw_pin = true;
+    }
+    try testing.expect(saw_pin);
+}
+
 test "backend scheduling refuses to overload a full cluster" {
     var fake = FakeTransport.init(testing.allocator);
     defer fake.deinit();
     // One node already at the budget of 1.
     try fake.push("GET", "/api/v1/nodes", 200,
-        \\{"items":[{"metadata":{"name":"node-a"}}]}
+        \\{"items":[{"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}
     );
     try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
         \\{"items":[{"spec":{"nodeName":"node-a"},"status":{"phase":"Running"}}]}

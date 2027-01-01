@@ -89,6 +89,7 @@ sandboxd — flags/env arrive with the packaging work).
 | GET | `/v1/actors/{id}/tasks` | The Actor's task ledger |
 | POST | `/v1/actors/bulk-reset` | Restore a batch to their checkpoints: `{"ids":[...]}` → per-item results; an already-sleeping Actor's sleep 409 counts as progress, a failed item is reported and skipped (400 when ids is empty) |
 | GET | `/v1/tasks` | Fleet task index, `?actorId=` filter (percent-decoded) |
+| POST | `/v1/cluster/takeover` | Cluster mode only (503 in standalone): delete non-terminating Pods pinned to non-Ready nodes and reschedule active Actors onto Ready nodes (502 on inventory failure or no Ready nodes; the 200 body reports per-Actor outcomes) |
 | POST | `/v1/images` | Stage an image: `{"name":"...","tarball":"<path>"}` for a local rootfs tar, or `{"name":"...","reference":"[http(s)://]host[:port]/repo[:tag\|@sha256:...]}"` to pull from an OCI Distribution (Docker v2) registry — the image streaming MVP. The staged rootfs replaces the name atomically; a failed pull leaves the last good image. Browser `Origin` requests are refused (403) |
 | DELETE | `/v1/actors/{id}` | Remove an Actor |
 | ANY | `/w/{id}/...` | Workbench proxy seam — 501 until Spike B |
