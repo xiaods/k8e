@@ -16,7 +16,9 @@ plaintext Pod-network hop, no UID pinning) are documented below.
 ## Prerequisites
 
 1. **A conformant cluster** (any CNCF-conformant Kubernetes; the
-   controller uses only the Pod API surface — no CRDs, no aggregation).
+   controller uses the Pod API surface plus read-only `list` access to
+   cluster nodes for Ready-aware placement and node takeover — no CRDs,
+   no aggregation, no node writes).
 2. **A `gvisor` RuntimeClass** on every node that will run sandbox
    Pods. Install runsc on the nodes (arch-matched gVisor release
    tarball; cgroup v2 without internal processes — the host

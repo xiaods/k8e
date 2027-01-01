@@ -25,10 +25,10 @@
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
 # ServiceAccount token + CA are auto-mounted — the env config path the
 # core service already reads (kube.zig configFromEnv). Until the
-# service-side Worker switch is wired (next step), a cluster-configured
-# controller drives the cluster Pod backend through the runtime.Backend
-# seam (KIP-35 D4); see README.md. Ready-aware placement and node
-# takeover additionally need the cluster-scoped node read RBAC above.
+# service-side Worker switch is wired, a cluster-configured controller
+# drives the cluster Pod backend through the runtime.Backend seam
+# (KIP-35 D4); see README.md. Ready-aware placement and node takeover
+# additionally need the cluster-scoped node read RBAC below.
 #
 # Apply:
 #   kubectl apply -f sandbox/cluster/manifests.yaml
@@ -62,8 +62,9 @@ rules:
 # call GET /api/v1/nodes (kube.zig listNodes; cluster_runtime.zig
 # pickNode / takeOver). Without this rule the in-cluster controller
 # gets 403 NodeListFailed on every schedule, even though a local
-# kubeconfig path succeeds. Node writes are deliberately excluded —
-# the controller never labels, taints, cords or modifies nodes.
+# kubeconfig path succeeds. Only "list" is needed; node writes are
+# deliberately excluded — the controller never labels, taints,
+# cordons or modifies nodes.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -71,7 +72,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
-    verbs: ["get", "list"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
