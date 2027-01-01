@@ -44,10 +44,10 @@ metadata:
   name: k8e-sandbox
   namespace: sandbox-matrix
 ---
-# The controller's whole surface is Pod lifecycle in its namespace
-# (kube.zig: createPod/getPod/deletePod/listPods). No Secrets, no
-# ConfigMaps, no CRDs in alpha — the Actor state lives in the
-# controller's own persistent state file, not the API server.
+# The controller's namespaced surface is Pod CRUD (kube.zig:
+# createPod/getPod/deletePod/listPods). No Secrets, no ConfigMaps, no
+# CRDs in alpha — the Actor state lives in the controller's own
+# persistent state file, not the API server.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -57,6 +57,34 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "get", "list", "watch", "delete"]
+---
+# Cluster-scoped node READ: Ready-aware placement and node takeover
+# call GET /api/v1/nodes (kube.zig listNodes; cluster_runtime.zig
+# pickNode / takeOver). Without this rule the in-cluster controller
+# gets 403 NodeListFailed on every schedule, even though a local
+# kubeconfig path succeeds. Node writes are deliberately excluded —
+# the controller never labels, taints, cords or modifies nodes.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8e-sandbox-nodes
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8e-sandbox-nodes
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8e-sandbox-nodes
+subjects:
+  - kind: ServiceAccount
+    name: k8e-sandbox
+    namespace: sandbox-matrix
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
