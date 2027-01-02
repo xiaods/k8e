@@ -682,6 +682,8 @@ pub const HttpTransport = struct {
             .DELETE
         else if (std.mem.eql(u8, method, "PATCH"))
             .PATCH
+        else if (std.mem.eql(u8, method, "PUT"))
+            .PUT
         else
             return error.UnsupportedMethod;
 
@@ -989,6 +991,43 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
+/// Builds the Lease JSON body for create/update. Hand-rolled (the repo
+/// convention): metadata.resourceVersion is included only when the
+/// update carries the version from the GET (optimistic concurrency —
+/// the API server answers 409 when another replica updated the lease).
+pub fn leaseBody(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    holder: []const u8,
+    duration_secs: u32,
+    now_unix: i64,
+    resource_version: []const u8,
+) ![]u8 {
+    var out = try std.ArrayList(u8).initCapacity(allocator, 256);
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"apiVersion\":\"coordination.k8s.io/v1\",\"kind\":\"Lease\",\"metadata\":{\"name\":\"");
+    try appendEscaped(&out, allocator, name);
+    try out.appendSlice(allocator, "\"");
+    if (resource_version.len > 0) {
+        try out.appendSlice(allocator, ",\"resourceVersion\":\"");
+        try appendEscaped(&out, allocator, resource_version);
+        try out.appendSlice(allocator, "\"");
+    }
+    try out.appendSlice(allocator, "},\"spec\":{\"holderIdentity\":\"");
+    try appendEscaped(&out, allocator, holder);
+    try out.appendSlice(allocator, "\",\"leaseDurationSeconds\":");
+    var num_buf: [16]u8 = undefined;
+    // A u32 always fits in 16 bytes: the bufPrint failure is
+    // impossible, not an allocation failure.
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{duration_secs}) catch unreachable);
+    try out.appendSlice(allocator, ",\"renewTime\":\"");
+    var ts_buf: [20]u8 = undefined;
+    const leader = @import("leader.zig");
+    try out.appendSlice(allocator, leader.formatRfc3339(&ts_buf, now_unix));
+    try out.appendSlice(allocator, "\"}}");
+    return out.toOwnedSlice(allocator);
+}
+
 /// Parses the phase, pod IP and deletionTimestamp from a Pod JSON body.
 /// Missing fields are empty strings (a Pending Pod has no IP yet).
 pub fn parsePodStatus(allocator: std.mem.Allocator, body: []const u8) !PodStatus {
@@ -1098,6 +1137,39 @@ pub const Client = struct {
     /// the per-node scheduling inventory. Caller frees.
     pub fn listNodes(self: *Client, deadline_ns: ?u64) !RoundtripResult {
         return self.transport.roundtrip(self.allocator, "GET", "/api/v1/nodes", null, deadline_ns);
+    }
+
+    // ── Lease API (coordination.k8s.io/v1) — leader election ──────────
+
+    fn leasePath(self: *Client, name: []const u8) ![]u8 {
+        if (!validPodName(name)) return error.InvalidPodName;
+        return std.fmt.allocPrint(self.allocator, "/apis/coordination.k8s.io/v1/namespaces/{s}/leases/{s}", .{ self.namespace, name });
+    }
+
+    fn leasesPath(self: *Client) ![]u8 {
+        return std.fmt.allocPrint(self.allocator, "/apis/coordination.k8s.io/v1/namespaces/{s}/leases", .{self.namespace});
+    }
+
+    /// GETs a Lease by name (404 when it does not exist yet).
+    pub fn getLease(self: *Client, name: []const u8, deadline_ns: ?u64) !RoundtripResult {
+        const path = try self.leasePath(name);
+        defer self.allocator.free(path);
+        return self.transport.roundtrip(self.allocator, "GET", path, null, deadline_ns);
+    }
+
+    /// Creates a Lease (POST collection; 201 created, 409 exists).
+    pub fn createLease(self: *Client, body: []const u8, deadline_ns: ?u64) !RoundtripResult {
+        const path = try self.leasesPath();
+        defer self.allocator.free(path);
+        return self.transport.roundtrip(self.allocator, "POST", path, body, deadline_ns);
+    }
+
+    /// Replaces a Lease (PUT by name; 200 ok, 409 conflict when the
+    /// resourceVersion moved — the election lost the race).
+    pub fn updateLease(self: *Client, name: []const u8, body: []const u8, deadline_ns: ?u64) !RoundtripResult {
+        const path = try self.leasePath(name);
+        defer self.allocator.free(path);
+        return self.transport.roundtrip(self.allocator, "PUT", path, body, deadline_ns);
     }
 
     pub fn listPods(self: *Client, deadline_ns: ?u64) !RoundtripResult {

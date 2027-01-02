@@ -34,6 +34,9 @@ const httpio = @import("httpio.zig");
 const state = @import("state.zig");
 const cluster_runtime = @import("cluster_runtime.zig");
 const kube = @import("kube.zig");
+const leader_election = @import("leader_election.zig");
+const warm_pool = @import("warm_pool.zig");
+const reconcile = @import("reconcile.zig");
 
 /// syscallErrno decodes a raw std.os.linux syscall result into its errno,
 /// or null when the syscall succeeded. socket/bind/listen/accept4 return
@@ -318,6 +321,80 @@ pub fn main() !void {
         config.state_dir,
     });
 
+    // Background maintenance (Cluster GA): warm-pool reclaim + safe
+    // reconcile heals on a timer. Cluster mode gates it behind a Lease
+    // (one replica acts; every replica keeps serving the fleet API);
+    // standalone runs it unconditionally. Off by default
+    // (K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS=0): the on-demand routes
+    // stay the explicit path until an operator opts in.
+    if (std.c.getenv("K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS")) |raw| {
+        const v = std.mem.sliceTo(raw, 0);
+        if (v.len > 0) {
+            const secs = std.fmt.parseInt(u64, v, 10) catch |err| {
+                std.log.err("K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS={s} is not a number: {s}", .{ v, @errorName(err) });
+                return error.InvalidMaintenanceInterval;
+            };
+            if (secs > 0) {
+                const active_backend: runtime.Backend = if (rt_cluster) |*c| cluster_runtime.backend(c) else rt.backend();
+                var elector: ?leader_election.Elector = null;
+                if (rt_cluster) |*c| {
+                    // Lease identity: K8E_SANDBOX_IDENTITY, else the Pod
+                    // name (POD_NAME), else the hostname. Never a shared
+                    // constant — two replicas with the same identity
+                    // would both consider the lease their own and both
+                    // run maintenance.
+                    var identity: []const u8 = "";
+                    var hostname_buf: [128]u8 = undefined;
+                    if (std.c.getenv("K8E_SANDBOX_IDENTITY")) |id| {
+                        const idv = std.mem.sliceTo(id, 0);
+                        if (idv.len > 0) identity = idv;
+                    } else if (std.c.getenv("POD_NAME")) |pn| {
+                        const pnv = std.mem.sliceTo(pn, 0);
+                        if (pnv.len > 0) identity = pnv;
+                    }
+                    if (identity.len == 0) {
+                        if (std.c.gethostname(&hostname_buf, hostname_buf.len) == 0) {
+                            hostname_buf[hostname_buf.len - 1] = 0;
+                            const hn = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&hostname_buf)), 0);
+                            if (hn.len > 0) identity = hn;
+                        }
+                    }
+                    if (identity.len == 0) {
+                        std.log.err("leader election needs an identity: set K8E_SANDBOX_IDENTITY, POD_NAME, or a hostname", .{});
+                        return error.MissingIdentity;
+                    }
+                    var lease_name: []const u8 = "k8e-sandbox-controller";
+                    if (std.c.getenv("K8E_SANDBOX_LEASE_NAME")) |ln| {
+                        const lnv = std.mem.sliceTo(ln, 0);
+                        if (lnv.len > 0) lease_name = lnv;
+                    }
+                    elector = leader_election.Elector.init(allocator, c.client, identity, lease_name);
+                    std.log.info("maintenance every {d}s under lease {s} (identity: {s})", .{ secs, lease_name, identity });
+                } else {
+                    std.log.info("maintenance every {d}s (standalone: no leader election)", .{secs});
+                }
+                // Heap-allocated: the thread outlives this block and
+                // needs a stable *Maintenance (the elector is mutated
+                // each tick).
+                const maintenance = allocator.create(Maintenance) catch |err| {
+                    std.log.err("maintenance init failed: {s}", .{@errorName(err)});
+                    return err;
+                };
+                maintenance.* = .{
+                    .allocator = allocator,
+                    .store = &store,
+                    .backend = active_backend,
+                    .interval_ns = secs * std.time.ns_per_s,
+                    .elector = elector,
+                };
+                _ = std.Thread.spawn(.{}, maintenanceLoop, .{maintenance}) catch |err| {
+                    std.log.warn("maintenance thread spawn failed: {s}", .{@errorName(err)});
+                    allocator.destroy(maintenance);
+                };
+            }
+        }
+    }
+
     while (true) {
         var client_addr: std.os.linux.sockaddr = undefined;
         var addr_len: std.os.linux.socklen_t = @sizeOf(std.os.linux.sockaddr);
@@ -334,7 +411,11 @@ pub fn main() !void {
         }
         const client_fd_i32: i32 = @intCast(accepted);
         const active_backend: runtime.Backend = if (rt_cluster) |*c| cluster_runtime.backend(c) else rt.backend();
-        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, active_backend, rt_cluster, &st, client_fd_i32 }) catch {
+        // The cluster pointer is stable for the process lifetime (the
+        // optional lives in main's frame); take its address, never
+        // copy the ClusterRuntime into the thread.
+        const cluster_ptr: ?*cluster_runtime.ClusterRuntime = if (rt_cluster) |*c| c else null;
+        const thread = std.Thread.spawn(.{}, handleConn, .{ allocator, &store, active_backend, cluster_ptr, &st, client_fd_i32 }) catch {
             _ = std.os.linux.close(@as(std.os.linux.fd_t, @intCast(client_fd_i32)));
             continue;
         };
@@ -354,6 +435,83 @@ fn ignoreSigpipe() void {
     };
     const rc = std.os.linux.sigaction(std.os.linux.SIG.PIPE, &act, null);
     if (syscallErrno(rc)) |e| std.log.warn("sigaction(SIGPIPE) failed: {s}", .{@tagName(e)});
+}
+
+/// The background maintenance loop's state (see the spawn site): a
+/// timer that runs warm-pool reclaim + safe reconcile heals, gated by
+/// the Lease election in cluster mode.
+const Maintenance = struct {
+    allocator: std.mem.Allocator,
+    store: *state.Store,
+    backend: runtime.Backend,
+    interval_ns: u64,
+    elector: ?leader_election.Elector,
+
+    fn run(self: *Maintenance) void {
+        // The election is ticked at its own cadence (a third of the
+        // lease duration), independent of the maintenance interval: a
+        // 30s maintenance interval with a 15s lease would otherwise
+        // let the lease expire between two ticks and hand leadership
+        // to a follower while the holder is still alive.
+        var next_maintenance: i64 = 0; // first tick runs immediately
+        while (true) {
+            const now = nowSecs();
+            var leader_now = true;
+            var sleep_ns = self.interval_ns;
+            if (self.elector) |*e| {
+                leader_now = e.step(now, null) catch |err| blk: {
+                    std.log.warn("maintenance: leader election step failed: {s}", .{@errorName(err)});
+                    break :blk false;
+                };
+                sleep_ns = @min(sleep_ns, e.renewIntervalNs());
+            }
+            if (leader_now and now >= next_maintenance) {
+                self.tick(now);
+                next_maintenance = now + @as(i64, @intCast(self.interval_ns / std.time.ns_per_s));
+            }
+            sleepNs(sleep_ns);
+        }
+    }
+
+    fn tick(self: *Maintenance, now_secs: i64) void {
+        // Reclaim idle warm-pool Actors first (frees capacity before
+        // the heal pass counts it), then the safe reconcile healings.
+        const reclaimed = warm_pool.reclaim(self.allocator, self.store, self.backend, warm_pool.Config{}, now_secs) catch |err| blk: {
+            std.log.warn("maintenance: warm-pool reclaim failed: {s}", .{@errorName(err)});
+            break :blk 0;
+        };
+        if (reclaimed > 0) {
+            switch (persistStore(self.allocator, self.store)) {
+                .committed, .current => {},
+                .failed => std.log.err("maintenance: state persist failed after reclaiming {d} warm Actor(s)", .{reclaimed}),
+            }
+        }
+        var report = reconcile.collect(self.allocator, self.store, self.backend) catch |err| {
+            std.log.warn("maintenance: reconcile collect failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer report.deinit(self.allocator);
+        if (report.items.len == 0) return;
+        const healed = reconcile.heal(self.backend, self.store, report) catch |err| {
+            std.log.warn("maintenance: reconcile heal failed: {s}", .{@errorName(err)});
+            return;
+        };
+        std.log.info("maintenance: reclaimed {d} warm Actor(s); drift {d} item(s), healed {d}, unhealed {d}", .{ reclaimed, report.items.len, healed.healed, healed.unhealed });
+    }
+};
+
+fn maintenanceLoop(m: *Maintenance) void {
+    m.run();
+}
+
+/// libc nanosleep (compiles on both supported hosts; the Linux raw
+/// syscall shape differs across Zig versions).
+fn sleepNs(ns: u64) void {
+    const req = std.c.timespec{
+        .sec = @intCast(ns / std.time.ns_per_s),
+        .nsec = @intCast(ns % std.time.ns_per_s),
+    };
+    _ = std.c.nanosleep(&req, null);
 }
 
 fn handleConn(allocator: std.mem.Allocator, store: *state.Store, backend: runtime.Backend, cluster: ?*cluster_runtime.ClusterRuntime, st: *images.Stager, client_fd: i32) void {
@@ -402,7 +560,7 @@ fn handleRequest(allocator: std.mem.Allocator, store: *state.Store, backend: run
         }
         const report = c.takeOver(allocator, store, &active) catch |err| {
             var buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "{\"error\":\"node takeover failed: {s}\"}", .{@errorName(err)}) catch "{\"error\":\"node takeover failed\"}";
+            const msg = std.fmt.bufPrint(&buf, "{{\"error\":\"node takeover failed: {s}\"}}", .{@errorName(err)}) catch "{\"error\":\"node takeover failed\"}";
             try writeResponse(client_fd, "502 Bad Gateway", "application/json", msg);
             return;
         };

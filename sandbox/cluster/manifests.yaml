@@ -66,6 +66,35 @@ rules:
     resources: ["pods"]
     verbs: ["create", "get", "list", "watch", "delete"]
 ---
+# Leader election (Cluster GA): the maintenance loop takes a
+# coordination.k8s.io/v1 Lease so exactly one replica runs warm-pool
+# reclaim + safe reconcile heals while every replica serves the fleet
+# API. get/create/update only (no delete): releasing is a renewTime
+# update, and a deleted lease would just be re-created.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: k8e-sandbox-leases
+  namespace: sandbox-matrix
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: k8e-sandbox-leases
+  namespace: sandbox-matrix
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: k8e-sandbox-leases
+subjects:
+  - kind: ServiceAccount
+    name: k8e-sandbox
+    namespace: sandbox-matrix
+---
 # Cluster-scoped node READ: Ready-aware placement and node takeover
 # call GET /api/v1/nodes (kube.zig listNodes; cluster_runtime.zig
 # pickNode / takeOver). Without this rule the in-cluster controller
@@ -137,12 +166,15 @@ metadata:
     app: k8e-sandbox
     k8e-sandbox/role: controller
 spec:
-  # Alpha: one replica. The Actor store is a single state file on the
-  # PVC below (ReadWriteOnce — two replicas must not share it; leader
-  # election is the cluster-GA item). Recreate stops the old replica
-  # before the new one starts: a default rolling update would run two
-  # controllers with separate state files against the same namespace
-  # (and both would fight over the ReadWriteOnce claim).
+  # One replica: the Actor store is a single state file on the PVC
+  # below (ReadWriteOnce — two replicas cannot share it). The
+  # controller has Lease-based leader election for its background
+  # maintenance loop (K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS, off by
+  # default), but scaling out additionally needs shared state (RWX or
+  # external store), so the install stays at one replica. Recreate
+  # stops the old replica before the new one starts: a default rolling
+  # update would run two controllers against the same namespace and
+  # fight over the ReadWriteOnce claim.
   replicas: 1
   strategy:
     type: Recreate
