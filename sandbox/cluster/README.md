@@ -90,10 +90,12 @@ The install creates:
   placement and dead-node recovery via `POST /v1/cluster/takeover`;
   the controller never writes node objects). Actor state lives in the
   controller's own state file, not the API server
-- a one-replica Deployment with `strategy: Recreate` (the Actor store
-  is local; leader election is a cluster-GA item, and a rolling update
-  would run two controllers with separate state files against the same
-  namespace)
+- a `k8e-sandbox-state` PersistentVolumeClaim mounted at
+  `/var/lib/k8e-sandbox` (the Actor registry survives Pod replacement;
+  ReadWriteOnce, one controller replica)
+- a one-replica Deployment with `strategy: Recreate` (a rolling update
+  would run two controllers against the same state claim; leader
+  election is a cluster-GA item)
 - a Service on :7024 — the fleet entry point (`/v1/...` routes and the
   `/w/{id}/` workbench proxy), selecting the controller-only
   `k8e-sandbox/role: controller` label so sandbox Pods (created with
@@ -169,13 +171,17 @@ and a rotation story are the cluster-GA hardening items.
   Pod backend; the controller → Pod IP:8796 workbench hop is plaintext
   and relies on the network-layer restriction described above.
 - One replica, `strategy: Recreate` (no leader election; a rolling
-  update must not run two controllers with separate state files).
-- No CRDs and no volume: the Actor registry lives in
-  `/var/lib/k8e-sandbox` inside the controller container, so it is lost
-  when the container is recreated (a replacement Pod starts with an
-  empty registry; separately created sandbox Pods are not adopted back).
-  PVC-backed recovery across Pod replacement is deferred until a
-  state-directory mount is added.
+  update must not run two controllers against the same ReadWriteOnce
+  state claim).
+- No CRDs: the Actor registry is a single state file at
+  `/var/lib/k8e-sandbox/state.json` (config.state_dir), mounted on the
+  `k8e-sandbox-state` PersistentVolumeClaim so it survives Pod
+  replacement — a replacement controller reloads its Actors and the
+  sandbox Pods (named by Actor id) are adopted back by name. The PVC is
+  ReadWriteOnce (one controller replica); a cluster without a default
+  StorageClass needs the claim bound by an operator-provisioned volume.
+  Separately created sandbox Pods whose Actor is not in the registry
+  are still not adopted back.
 - The fleet API is plaintext HTTP with **no authentication**; the
   Workbench proxy checks that an Actor is assigned, not who calls it.
   Ingress is restricted by the NetworkPolicy (opt-in client label,
