@@ -390,6 +390,20 @@ pub const ClusterRuntime = struct {
     /// the budget, spilling to the next node as each fills. 0 (default)
     /// leaves placement to the scheduler.
     nodes_budget: u32 = 0,
+    /// Resource-aware placement (roadmap Phase 2: high-density
+    /// scheduling and resource oversubscription control). When either
+    /// request is non-zero, pickNode accounts each node's allocatable
+    /// capacity * oversubscription_pct instead of the Pod-count budget:
+    /// the Pod's requests are emitted in its spec and the node's used
+    /// capacity is the sum of this controller's Pods' requests. Zero
+    /// (default) keeps the count-based budget path unchanged.
+    cpu_request_millis: u64 = 0,
+    memory_request_bytes: u64 = 0,
+    /// Percent of node allocatable the scheduler may commit: 100 = no
+    /// oversubscription, 200 = 2x overcommit (gVisor sandboxes are
+    /// mostly idle; the operator chooses the ratio). Only used when a
+    /// resource request is configured.
+    oversubscription_pct: u32 = 100,
     /// Transport for sandboxd HTTP calls (exec), addressed per-Pod.
     ///
     /// ExecTransport contract: roundtripFn receives the FULL sandboxd
@@ -456,7 +470,11 @@ pub const ClusterRuntime = struct {
         // budget before spilling to the next). A budget of 0 leaves
         // placement to the scheduler; a cluster with no nodes under an
         // active budget is a loud failure, not an unpinned spill.
-        const picked_node: ?[]const u8 = if (self.nodes_budget > 0)
+        // Resource-aware placement activates pickNode on its own (a
+        // configured request is the switch); otherwise the count
+        // budget (> 0) is the switch.
+        const resource_mode = self.cpu_request_millis > 0 or self.memory_request_bytes > 0;
+        const picked_node: ?[]const u8 = if (resource_mode or self.nodes_budget > 0)
             try self.pickNode(id, deadline)
         else
             null;
@@ -464,11 +482,17 @@ pub const ClusterRuntime = struct {
         const node_name: []const u8 = if (picked_node) |n| n else "";
         var reclaim_attempts: usize = 0;
         while (true) {
+            const cpu_req = try self.cpuRequestString();
+            defer if (cpu_req.len > 0) self.allocator.free(cpu_req);
+            const mem_req = try self.memoryRequestString();
+            defer if (mem_req.len > 0) self.allocator.free(mem_req);
             const res = self.client.createPod(.{
                 .name = id,
                 .image = image,
                 .workbench_token = self.workbench_token,
                 .node_name = node_name,
+                .cpu_request = cpu_req,
+                .memory_request = mem_req,
             }, deadline) catch |err| {
                 if (err == error.DeadlineExceeded) return error.PodCreateFailed;
                 return err;
@@ -494,12 +518,49 @@ pub const ClusterRuntime = struct {
         return self.waitForRunning(id, deadline);
     }
 
-    /// Picks the node for a new Pod: the least-loaded node (by this
-    /// controller's own Pods on it) that still has budget headroom.
-    /// Errors when every node is at budget — the operator adds a node
-    /// or raises the budget; the Worker never silently overloads one.
+    /// The CPU request as a Kubernetes quantity string ("500m" or
+    /// "2"), empty when no request is configured. Caller frees.
+    fn cpuRequestString(self: *ClusterRuntime) ![]u8 {
+        if (self.cpu_request_millis == 0) return self.allocator.dupe(u8, "");
+        if (self.cpu_request_millis % 1000 == 0) {
+            return std.fmt.allocPrint(self.allocator, "{d}", .{self.cpu_request_millis / 1000});
+        }
+        return std.fmt.allocPrint(self.allocator, "{d}m", .{self.cpu_request_millis});
+    }
+
+    /// The memory request as a Kubernetes quantity string ("512Mi" or
+    /// plain bytes), empty when no request is configured. Caller frees.
+    fn memoryRequestString(self: *ClusterRuntime) ![]u8 {
+        if (self.memory_request_bytes == 0) return self.allocator.dupe(u8, "");
+        if (self.memory_request_bytes % (1024 * 1024) == 0) {
+            return std.fmt.allocPrint(self.allocator, "{d}Mi", .{self.memory_request_bytes / (1024 * 1024)});
+        }
+        return std.fmt.allocPrint(self.allocator, "{d}", .{self.memory_request_bytes});
+    }
+
+    /// Picks the node for a new Pod: the least-loaded node with
+    /// headroom. Two modes:
+    ///   - resource-aware (a CPU or memory request is configured):
+    ///     each Ready node's allocatable capacity * oversubscription_pct
+    ///     is compared with the sum of this controller's Pods' requests
+    ///     on it. A node without parseable allocatable is skipped
+    ///     (unknown capacity is never assumed unlimited); the least
+    ///     loaded by max(cpu, memory) utilisation wins, ties by node
+    ///     list order.
+    ///   - count-based (no request configured): the Pod-count budget
+    ///     (nodes_budget), unchanged from #719.
+    /// Errors NodeCapacityExhausted when no node has headroom — the
+    /// Worker never silently overloads a node.
     fn pickNode(self: *ClusterRuntime, id: []const u8, deadline: u64) ![]const u8 {
         _ = id;
+        if (self.cpu_request_millis > 0 or self.memory_request_bytes > 0) {
+            return self.pickNodeByResources(deadline);
+        }
+        return self.pickNodeByCount(deadline);
+    }
+
+    /// Count-based placement (the pre-oversubscription path).
+    fn pickNodeByCount(self: *ClusterRuntime, deadline: u64) ![]const u8 {
         // Only Ready nodes can host a new Pod (fail-closed).
         const ready_nodes = try self.fetchReadyNodes(deadline);
         defer {
@@ -552,6 +613,151 @@ pub const ClusterRuntime = struct {
             if (count < self.nodes_budget and count < best_count) {
                 best = name;
                 best_count = count;
+            }
+        }
+        if (best) |name| return try self.allocator.dupe(u8, name);
+        return error.NodeCapacityExhausted;
+    }
+
+    /// Resource-aware placement with oversubscription (Phase 2).
+    fn pickNodeByResources(self: *ClusterRuntime, deadline: u64) ![]const u8 {
+        const nodes_res = try self.client.listNodes(deadline);
+        defer self.allocator.free(nodes_res.body);
+        if (nodes_res.status != 200) return error.NodeListFailed;
+
+        const readiness = takeover.parseNodeReadiness(self.allocator, nodes_res.body) catch
+            return error.NodeListFailed;
+        defer {
+            for (readiness) |n| self.allocator.free(n.name);
+            self.allocator.free(readiness);
+        }
+        const allocs = kube.parseNodeAllocatable(self.allocator, nodes_res.body) catch
+            return error.NodeListFailed;
+        defer {
+            for (allocs) |a| self.allocator.free(a.name);
+            self.allocator.free(allocs);
+        }
+        // Only Ready nodes are candidates (fail-closed); a Ready node
+        // without a parseable allocatable is skipped too — unknown
+        // capacity is never treated as unlimited.
+        var ready_count: usize = 0;
+        for (readiness) |n| {
+            if (n.state == .ready) ready_count += 1;
+        }
+        if (ready_count == 0) return error.NoReadyNodes;
+
+        // Used resources per node: sum of this controller's
+        // non-terminating Pods' requests (a Pod with no requests —
+        // e.g. created before the request was configured — counts the
+        // configured default, the conservative choice).
+        const pods_res = try self.client.listPods(deadline);
+        defer self.allocator.free(pods_res.body);
+        if (pods_res.status != 200) return error.NodeListFailed;
+        const PodsParsed = struct {
+            items: ?[]const struct {
+                metadata: ?struct { deletionTimestamp: ?[]const u8 = null } = null,
+                spec: ?struct {
+                    nodeName: ?[]const u8 = null,
+                    containers: ?[]const struct {
+                        resources: ?struct {
+                            requests: ?struct {
+                                cpu: ?[]const u8 = null,
+                                memory: ?[]const u8 = null,
+                            } = null,
+                        } = null,
+                    } = null,
+                } = null,
+            } = null,
+        };
+        const pods = std.json.parseFromSlice(PodsParsed, self.allocator, pods_res.body, .{ .ignore_unknown_fields = true }) catch
+            return error.NodeListFailed;
+        defer pods.deinit();
+
+        const Usage = struct { cpu_millis: u64 = 0, memory_bytes: u64 = 0 };
+        var usage = std.StringHashMap(Usage).init(self.allocator);
+        defer {
+            var kit = usage.keyIterator();
+            while (kit.next()) |k| self.allocator.free(k.*);
+            usage.deinit();
+        }
+        if (pods.value.items) |items| {
+            for (items) |item| {
+                const node = if (item.spec) |sp| (sp.nodeName orelse "") else "";
+                if (node.len == 0) continue;
+                const deleting = if (item.metadata) |m| (m.deletionTimestamp orelse "") else "";
+                if (deleting.len > 0) continue;
+                var pod_cpu: u64 = 0;
+                var pod_mem: u64 = 0;
+                var has_requests = false;
+                if (item.spec) |sp| {
+                    if (sp.containers) |cs| {
+                        for (cs) |c| {
+                            if (c.resources) |r| {
+                                if (r.requests) |req| {
+                                    if (req.cpu) |v| {
+                                        pod_cpu += kube.parseCpuMillis(v) orelse 0;
+                                        has_requests = true;
+                                    }
+                                    if (req.memory) |v| {
+                                        pod_mem += kube.parseMemoryBytes(v) orelse 0;
+                                        has_requests = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!has_requests) {
+                    pod_cpu = self.cpu_request_millis;
+                    pod_mem = self.memory_request_bytes;
+                }
+                const gop = try usage.getOrPut(node);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = .{};
+                    gop.key_ptr.* = try self.allocator.dupe(u8, node);
+                }
+                gop.value_ptr.cpu_millis += pod_cpu;
+                gop.value_ptr.memory_bytes += pod_mem;
+            }
+        }
+
+        var best: ?[]const u8 = null;
+        var best_load: u64 = std.math.maxInt(u64);
+        for (readiness) |n| {
+            if (n.state != .ready) continue;
+            // Join the allocatable by name.
+            var alloc: ?kube.NodeAllocatable = null;
+            for (allocs) |a| {
+                if (std.mem.eql(u8, a.name, n.name)) {
+                    alloc = a;
+                    break;
+                }
+            }
+            const a = alloc orelse continue; // capacity unknown: skip
+            const used = usage.get(n.name) orelse Usage{};
+
+            var load: u64 = 0;
+            if (self.cpu_request_millis > 0) {
+                const scaled_cpu = std.math.mul(u64, a.cpu_millis, self.oversubscription_pct) catch
+                    std.math.maxInt(u64);
+                const cap_cpu = scaled_cpu / 100;
+                if (cap_cpu == 0) continue; // no declared CPU capacity
+                if (used.cpu_millis +| self.cpu_request_millis > cap_cpu) continue; // no headroom
+                const ratio = used.cpu_millis * 1000 / cap_cpu;
+                if (ratio > load) load = ratio;
+            }
+            if (self.memory_request_bytes > 0) {
+                const scaled_mem = std.math.mul(u64, a.memory_bytes, self.oversubscription_pct) catch
+                    std.math.maxInt(u64);
+                const cap_mem = scaled_mem / 100;
+                if (cap_mem == 0) continue;
+                if (used.memory_bytes +| self.memory_request_bytes > cap_mem) continue;
+                const ratio = used.memory_bytes * 1000 / cap_mem;
+                if (ratio > load) load = ratio;
+            }
+            if (load < best_load) {
+                best = n.name;
+                best_load = load;
             }
         }
         if (best) |name| return try self.allocator.dupe(u8, name);
@@ -1579,6 +1785,155 @@ test "backend createBundle rolls back a Pod whose Running wait failed" {
 
         try testing.expectError(error.PodCleanupIncomplete, backend(&rt).createBundle("sb-1", "img"));
     }
+}
+
+test "resource-aware scheduling picks the least-loaded node by utilisation" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // node-a: 8 CPU / 16Gi; node-b: 4 CPU / 8Gi with one Pod using
+    // 500m/512Mi. A 500m/512Mi Pod has lower utilisation on node-a.
+    try fake.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"8","memory":"16Gi"}}},
+        \\  {"metadata":{"name":"node-b"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"4","memory":"8Gi"}}}
+        \\]}
+    );
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"sb-old"},"spec":{"nodeName":"node-b","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]},"status":{"phase":"Running"}}
+        \\]}
+    );
+    try fake.push("POST", "/api/v1/namespaces/sandbox-matrix/pods", 201, "{\"kind\":\"Pod\"}");
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods/sb-1", 200, RUNNING_BODY);
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.cpu_request_millis = 500;
+    rt.memory_request_bytes = 512 * 1024 * 1024;
+
+    const ip = try rt.schedule("sb-1");
+    defer testing.allocator.free(ip);
+    // Pinned to node-a; the create body carries the resource requests.
+    const body = fake.calls.items[2];
+    try testing.expect(std.mem.indexOf(u8, body, "\"nodeName\":\"node-a\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"cpu\":\"500m\"") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"memory\":\"512Mi\"") != null);
+}
+
+test "oversubscription lets a node commit beyond allocatable" {
+    // One node, 4 CPU / 8Gi. A 500m/512Mi Pod: at 100% the 8th Pod
+    // (used 3500m) leaves 500m → fits exactly; the 9th does not.
+    // At 200% capacity is 8000m, so the 9th fits.
+    const make_rt = struct {
+        fn make(fake: *FakeTransport, exec: *FakeTransport, pct: u32) ClusterRuntime {
+            const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+            var rt = ClusterRuntime.init(testing.allocator, fake.transport(), exec.transport(), cfg, "img", "", 10_000_000_000);
+            rt.poll_ns = 0;
+            rt.cpu_request_millis = 500;
+            rt.memory_request_bytes = 512 * 1024 * 1024;
+            rt.oversubscription_pct = pct;
+            return rt;
+        }
+    };
+    const node_json =
+        \\{"items":[{"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"4","memory":"8Gi"}}}]}
+    ;
+    // 7 existing Pods on node-a = 3500m / 3.5Gi.
+    const seven_pods =
+        \\{"items":[
+        \\  {"metadata":{"name":"p1"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p2"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p3"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p4"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p5"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p6"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p7"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}}
+        \\]}
+    ;
+    // 8 existing Pods = 4000m: at 100% a new Pod does not fit.
+    const eight_pods =
+        \\{"items":[
+        \\  {"metadata":{"name":"p1"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p2"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p3"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p4"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p5"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p6"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p7"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}},
+        \\  {"metadata":{"name":"p8"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m","memory":"512Mi"}}}]}}
+        \\]}
+    ;
+
+    // 100%: 8 existing + new = 4500m > 4000m → exhausted.
+    {
+        var fake = FakeTransport.init(testing.allocator);
+        defer fake.deinit();
+        try fake.push("GET", "/api/v1/nodes", 200, node_json);
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200, eight_pods);
+        var fake_exec = FakeTransport.init(testing.allocator);
+        defer fake_exec.deinit();
+        var rt = make_rt.make(&fake, &fake_exec, 100);
+        defer rt.deinit();
+        try testing.expectError(error.NodeCapacityExhausted, rt.pickNode("sb-1", std.math.maxInt(u64)));
+    }
+    // 200%: capacity 8000m → the 9th Pod fits.
+    {
+        var fake = FakeTransport.init(testing.allocator);
+        defer fake.deinit();
+        try fake.push("GET", "/api/v1/nodes", 200, node_json);
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200, eight_pods);
+        var fake_exec = FakeTransport.init(testing.allocator);
+        defer fake_exec.deinit();
+        var rt = make_rt.make(&fake, &fake_exec, 200);
+        defer rt.deinit();
+        const picked = try rt.pickNode("sb-1", std.math.maxInt(u64));
+        defer testing.allocator.free(picked);
+        try testing.expectEqualStrings("node-a", picked);
+    }
+    // 100% with 7 existing Pods: 3500m + 500m = 4000m fits.
+    {
+        var fake = FakeTransport.init(testing.allocator);
+        defer fake.deinit();
+        try fake.push("GET", "/api/v1/nodes", 200, node_json);
+        try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200, seven_pods);
+        var fake_exec = FakeTransport.init(testing.allocator);
+        defer fake_exec.deinit();
+        var rt = make_rt.make(&fake, &fake_exec, 100);
+        defer rt.deinit();
+        const picked = try rt.pickNode("sb-1", std.math.maxInt(u64));
+        defer testing.allocator.free(picked);
+        try testing.expectEqualStrings("node-a", picked);
+    }
+}
+
+test "resource-aware scheduling skips a node with no declared allocatable" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    try fake.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}]}},
+        \\  {"metadata":{"name":"node-b"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"2","memory":"4Gi"}}}
+        \\]}
+    );
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200, "{\"items\":[]}");
+
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.cpu_request_millis = 500;
+
+    const picked = try rt.pickNode("sb-1", std.math.maxInt(u64));
+    defer testing.allocator.free(picked);
+    // node-a has no allocatable: unknown capacity is never treated as
+    // unlimited — node-b is the only candidate.
+    try testing.expectEqualStrings("node-b", picked);
 }
 
 test "backend scheduling pins to the least-loaded node under the budget" {

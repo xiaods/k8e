@@ -194,6 +194,46 @@ pub fn main() !void {
                 };
             }
         }
+        // Resource-aware placement (roadmap Phase 2: high-density
+        // scheduling and resource oversubscription control). A CPU or
+        // memory request switches pickNode to allocatable*ratio
+        // accounting; the requests are also emitted in each Pod spec.
+        // Invalid values refuse startup (a typo must not silently fall
+        // back to a different scheduling policy).
+        if (std.c.getenv("K8E_SANDBOX_CPU_REQUEST")) |raw| {
+            const v = std.mem.sliceTo(raw, 0);
+            if (v.len > 0) {
+                const millis = kube.parseCpuMillis(v) orelse {
+                    std.log.err("K8E_SANDBOX_CPU_REQUEST={s} is not a CPU quantity (e.g. 500m, 2)", .{v});
+                    return error.InvalidCpuRequest;
+                };
+                rt_cluster.?.cpu_request_millis = millis;
+            }
+        }
+        if (std.c.getenv("K8E_SANDBOX_MEMORY_REQUEST")) |raw| {
+            const v = std.mem.sliceTo(raw, 0);
+            if (v.len > 0) {
+                const bytes = kube.parseMemoryBytes(v) orelse {
+                    std.log.err("K8E_SANDBOX_MEMORY_REQUEST={s} is not a memory quantity (e.g. 512Mi, 2Gi)", .{v});
+                    return error.InvalidMemoryRequest;
+                };
+                rt_cluster.?.memory_request_bytes = bytes;
+            }
+        }
+        if (std.c.getenv("K8E_SANDBOX_OVERSUBSCRIPTION")) |raw| {
+            const v = std.mem.sliceTo(raw, 0);
+            if (v.len > 0) {
+                const pct = std.fmt.parseInt(u32, v, 10) catch |err| {
+                    std.log.err("K8E_SANDBOX_OVERSUBSCRIPTION={s} is not a percentage: {s}", .{ v, @errorName(err) });
+                    return error.InvalidOversubscription;
+                };
+                if (pct < 100) {
+                    std.log.err("K8E_SANDBOX_OVERSUBSCRIPTION={d} must be >= 100 (a ratio below 1 undercommits capacity)", .{pct});
+                    return error.InvalidOversubscription;
+                }
+                rt_cluster.?.oversubscription_pct = pct;
+            }
+        }
         // The workbench credential the proxies present (the Secret's
         // value — the launchers inject the same into each sandbox).
         rt_cluster.?.workbench_token = workbench_token;
