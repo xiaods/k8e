@@ -130,6 +130,36 @@ env plus the mounted ServiceAccount token and CA (`kube.zig
 configFromEnv`), and the service-side switch hands Actor lifecycle
 operations to `ClusterRuntime` through `runtime.Backend`.
 
+## Placement and oversubscription
+
+Cluster scheduling pins each sandbox Pod to a node the controller
+picks itself (`spec.nodeName`); the kube scheduler is bypassed for
+these Pods. Two placement modes:
+
+- **Count-based** (`K8E_SANDBOX_NODES_BUDGET`, default 0 = scheduler
+  decides): the least-loaded Ready node with fewer than N of this
+  controller's Pods wins; a full cluster fails loudly
+  (`NodeCapacityExhausted`).
+- **Resource-aware** (`K8E_SANDBOX_CPU_REQUEST` / `K8E_SANDBOX_MEMORY_REQUEST`,
+  e.g. `500m` / `512Mi`): each Pod declares those requests, and the
+  node's capacity is `status.allocatable * K8E_SANDBOX_OVERSUBSCRIPTION%`
+  (default 100 = no oversubscription; 200 = 2x overcommit — gVisor
+  sandboxes are mostly idle, the operator chooses the ratio). Used
+  capacity is the sum of this controller's non-terminating Pods'
+  requests on the node; a Ready node without a parseable allocatable
+  is skipped (unknown capacity is never treated as unlimited). The
+  least-loaded node by max(cpu, memory) utilisation wins.
+
+Resource mode takes precedence: when a request is configured,
+`K8E_SANDBOX_NODES_BUDGET` is not consulted (the two modes are not
+combined). Both modes are fail-closed: only Ready nodes are candidates,
+a full cluster is `NodeCapacityExhausted`, a node whose allocatable
+cannot be parsed is skipped, and invalid env values (non-numeric, zero
+request, oversubscription outside 100–1000%) refuse startup. A Pod
+whose request dimension is missing or unparseable counts the configured
+default, never zero; a Pod with a `deletionTimestamp` or a terminal
+phase (`Succeeded`/`Failed`) no longer counts as used capacity.
+
 ## The workbench token
 
 The token is **injected at runtime**: the controller reads it from the

@@ -757,6 +757,132 @@ fn bundleAddCertsFromPem(bundle: *std.crypto.Certificate.Bundle, gpa: std.mem.Al
     }
 }
 
+// ── resource quantities (Phase 2 oversubscription) ───────────────────────
+
+/// Parses a Kubernetes CPU quantity into millicores: "8" → 8000,
+/// "500m" → 500, "1.5" → 1500, "0.5" → 500. Null on an unparseable
+/// value (the caller treats a node with no parseable allocatable as
+/// "capacity unknown", never as unlimited).
+pub fn parseCpuMillis(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    if (s[s.len - 1] == 'm') {
+        const v = std.fmt.parseInt(u64, s[0 .. s.len - 1], 10) catch return null;
+        return v;
+    }
+    // Decimal cores ("8", "1.5", "0.25"): integer part * 1000 plus the
+    // fraction scaled to millicores (up to 3 fractional digits).
+    var int_part: u64 = 0;
+    var frac_part: u64 = 0;
+    var frac_digits: usize = 0;
+    var seen_dot = false;
+    var seen_digit = false;
+    for (s) |c| {
+        if (c == '.') {
+            if (seen_dot) return null;
+            seen_dot = true;
+            continue;
+        }
+        if (c < '0' or c > '9') return null;
+        seen_digit = true;
+        if (!seen_dot) {
+            int_part = std.math.mul(u64, int_part, 10) catch return null;
+            int_part = std.math.add(u64, int_part, c - '0') catch return null;
+        } else {
+            if (frac_digits < 3) {
+                frac_part = frac_part * 10 + (c - '0');
+                frac_digits += 1;
+            } else if (c != '0') {
+                return null; // sub-millicore precision is not representable
+            }
+        }
+    }
+    if (!seen_digit) return null;
+    var frac_millis = frac_part;
+    while (frac_digits < 3) : (frac_digits += 1) frac_millis *= 10;
+    const whole = std.math.mul(u64, int_part, 1000) catch return null;
+    return std.math.add(u64, whole, frac_millis) catch null;
+}
+
+/// Parses a Kubernetes memory quantity into bytes: "512Mi", "16Gi",
+/// "1G"/"1M"/"1K" (decimal), "1000000" (plain bytes), "1e9" not
+/// supported. Null on an unparseable value.
+pub fn parseMemoryBytes(s: []const u8) ?u64 {
+    if (s.len == 0) return null;
+    const suffixes = [_]struct { suffix: []const u8, mult: u64 }{
+        .{ .suffix = "Ki", .mult = 1024 },
+        .{ .suffix = "Mi", .mult = 1024 * 1024 },
+        .{ .suffix = "Gi", .mult = 1024 * 1024 * 1024 },
+        .{ .suffix = "Ti", .mult = 1024 * 1024 * 1024 * 1024 },
+        .{ .suffix = "K", .mult = 1000 },
+        .{ .suffix = "M", .mult = 1000 * 1000 },
+        .{ .suffix = "G", .mult = 1000 * 1000 * 1000 },
+        .{ .suffix = "T", .mult = 1000 * 1000 * 1000 * 1000 },
+    };
+    for (suffixes) |sfx| {
+        if (std.mem.endsWith(u8, s, sfx.suffix)) {
+            const num = s[0 .. s.len - sfx.suffix.len];
+            if (num.len == 0) return null;
+            const v = std.fmt.parseInt(u64, num, 10) catch return null;
+            return std.math.mul(u64, v, sfx.mult) catch null;
+        }
+    }
+    return std.fmt.parseInt(u64, s, 10) catch null;
+}
+
+/// One node's declared allocatable capacity from `/api/v1/nodes`.
+/// Zero means "not declared / unparseable" — callers treat that as
+/// unknown capacity, never as unlimited.
+pub const NodeAllocatable = struct {
+    name: []u8,
+    cpu_millis: u64,
+    memory_bytes: u64,
+};
+
+/// Parses every node's `status.allocatable.{cpu,memory}` (input order).
+/// A malformed document is NodeListFailed at the caller; a node whose
+/// allocatable is missing simply has zeroes.
+pub fn parseNodeAllocatable(allocator: std.mem.Allocator, body: []const u8) ![]NodeAllocatable {
+    const Doc = struct {
+        items: ?[]const struct {
+            metadata: ?struct { name: ?[]const u8 = null } = null,
+            status: ?struct {
+                allocatable: ?struct {
+                    cpu: ?[]const u8 = null,
+                    memory: ?[]const u8 = null,
+                } = null,
+            } = null,
+        } = null,
+    };
+    var parsed = std.json.parseFromSlice(Doc, allocator, body, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.NodeListFailed,
+    };
+    defer parsed.deinit();
+    const items = parsed.value.items orelse return error.NodeListFailed;
+    var out = std.ArrayList(NodeAllocatable).initCapacity(allocator, 0) catch return error.OutOfMemory;
+    errdefer {
+        for (out.items) |n| allocator.free(n.name);
+        out.deinit(allocator);
+    }
+    for (items) |item| {
+        const name: []const u8 = if (item.metadata) |m| (m.name orelse "") else "";
+        if (name.len == 0) continue;
+        const alloc = if (item.status) |st| (st.allocatable orelse null) else null;
+        const cpu_millis: u64 = if (alloc) |a| (if (a.cpu) |c| parseCpuMillis(c) orelse 0 else 0) else 0;
+        const memory_bytes: u64 = if (alloc) |a| (if (a.memory) |m| parseMemoryBytes(m) orelse 0 else 0) else 0;
+        const duped = allocator.dupe(u8, name) catch |err| {
+            return err;
+        };
+        out.append(allocator, .{ .name = duped, .cpu_millis = cpu_millis, .memory_bytes = memory_bytes }) catch |err| {
+            allocator.free(duped);
+            return err;
+        };
+    }
+    const slice = out.toOwnedSlice(allocator) catch |err| return err;
+    out.deinit(allocator);
+    return slice;
+}
+
 // ── Pod lifecycle ─────────────────────────────────────────────────────────
 
 pub const PodSpec = struct {
@@ -779,6 +905,15 @@ pub const PodSpec = struct {
     /// per-node capacity decision (pillar 2's density target: fill
     /// nodes to their Actor budget before spilling to the next).
     node_name: []const u8 = "",
+    /// Container resource requests (Kubernetes quantity strings, e.g.
+    /// "500m" / "512Mi"). Empty (default) omits the resources block —
+    /// the pre-oversubscription Pod shape. Set by the cluster Worker
+    /// when K8E_SANDBOX_CPU_REQUEST / K8E_SANDBOX_MEMORY_REQUEST are
+    /// configured, so the node-level oversubscription scheduler can
+    /// account for this Pod's share (roadmap Phase 2: high-density
+    /// scheduling and resource oversubscription control).
+    cpu_request: []const u8 = "",
+    memory_request: []const u8 = "",
 };
 
 pub const PodStatus = struct {
@@ -828,6 +963,26 @@ pub fn podCreateJSON(allocator: std.mem.Allocator, spec: PodSpec) ![]u8 {
         try out.appendSlice(allocator, ",\"env\":[{\"name\":\"LOOPX_WORKBENCH_TOKEN\",\"value\":\"");
         try appendEscaped(&out, allocator, spec.workbench_token);
         try out.appendSlice(allocator, "\"}]");
+    }
+    if (spec.cpu_request.len > 0 or spec.memory_request.len > 0) {
+        // Resource requests: the oversubscription scheduler accounts
+        // each Pod's share against the node's allocatable * ratio, and
+        // the kubelet/scheduler need the same numbers to place it.
+        try out.appendSlice(allocator, ",\"resources\":{\"requests\":{");
+        var wrote = false;
+        if (spec.cpu_request.len > 0) {
+            try out.appendSlice(allocator, "\"cpu\":\"");
+            try appendEscaped(&out, allocator, spec.cpu_request);
+            try out.appendSlice(allocator, "\"");
+            wrote = true;
+        }
+        if (spec.memory_request.len > 0) {
+            if (wrote) try out.append(allocator, ',');
+            try out.appendSlice(allocator, "\"memory\":\"");
+            try appendEscaped(&out, allocator, spec.memory_request);
+            try out.appendSlice(allocator, "\"");
+        }
+        try out.appendSlice(allocator, "}}");
     }
     try out.appendSlice(allocator, "}]}");
     try out.appendSlice(allocator, "}");
@@ -1247,6 +1402,86 @@ const FakeTransport = struct {
         return .{ .ctx = self, .roundtripFn = roundtripFn };
     }
 };
+
+test "parseCpuMillis parses Kubernetes CPU quantities" {
+    try std.testing.expectEqual(@as(?u64, 8000), parseCpuMillis("8"));
+    try std.testing.expectEqual(@as(?u64, 500), parseCpuMillis("500m"));
+    try std.testing.expectEqual(@as(?u64, 1500), parseCpuMillis("1.5"));
+    try std.testing.expectEqual(@as(?u64, 250), parseCpuMillis("0.25"));
+    try std.testing.expectEqual(@as(?u64, 100), parseCpuMillis("100m"));
+    try std.testing.expectEqual(@as(?u64, null), parseCpuMillis(""));
+    try std.testing.expectEqual(@as(?u64, null), parseCpuMillis("abc"));
+    try std.testing.expectEqual(@as(?u64, null), parseCpuMillis("1.2.3"));
+    try std.testing.expectEqual(@as(?u64, null), parseCpuMillis("1m5"));
+    // Sub-millicore precision is rejected rather than rounded.
+    try std.testing.expectEqual(@as(?u64, null), parseCpuMillis("0.0005"));
+}
+
+test "parseMemoryBytes parses Kubernetes memory quantities" {
+    try std.testing.expectEqual(@as(?u64, 512 * 1024 * 1024), parseMemoryBytes("512Mi"));
+    try std.testing.expectEqual(@as(?u64, 16 * 1024 * 1024 * 1024), parseMemoryBytes("16Gi"));
+    try std.testing.expectEqual(@as(?u64, 1024), parseMemoryBytes("1Ki"));
+    try std.testing.expectEqual(@as(?u64, 1_000_000_000), parseMemoryBytes("1G"));
+    try std.testing.expectEqual(@as(?u64, 1000000), parseMemoryBytes("1000000"));
+    try std.testing.expectEqual(@as(?u64, null), parseMemoryBytes(""));
+    try std.testing.expectEqual(@as(?u64, null), parseMemoryBytes("12Xi"));
+    try std.testing.expectEqual(@as(?u64, null), parseMemoryBytes("Mi"));
+}
+
+test "parseNodeAllocatable parses per-node cpu and memory" {
+    const body =
+        \\{"items":[
+        \\  {"metadata":{"name":"node-a"},"status":{"allocatable":{"cpu":"8","memory":"16Gi"}}},
+        \\  {"metadata":{"name":"node-b"},"status":{"allocatable":{"cpu":"4","memory":"8Gi"}}},
+        \\  {"metadata":{"name":"node-c"},"status":{}},
+        \\  {"metadata":{"name":"node-d"},"status":{"allocatable":{"cpu":"bogus","memory":"4Gi"}}}
+        \\]}
+    ;
+    const allocs = try parseNodeAllocatable(testing.allocator, body);
+    defer {
+        for (allocs) |a| testing.allocator.free(a.name);
+        testing.allocator.free(allocs);
+    }
+    try std.testing.expectEqual(@as(usize, 4), allocs.len);
+    try std.testing.expectEqualStrings("node-a", allocs[0].name);
+    try std.testing.expectEqual(@as(u64, 8000), allocs[0].cpu_millis);
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024 * 1024), allocs[0].memory_bytes);
+    try std.testing.expectEqual(@as(u64, 4000), allocs[1].cpu_millis);
+    // A node with no allocatable reports zeroes (callers treat zero as
+    // unknown capacity, never unlimited).
+    try std.testing.expectEqual(@as(u64, 0), allocs[2].cpu_millis);
+    try std.testing.expectEqual(@as(u64, 0), allocs[2].memory_bytes);
+    // An unparseable quantity is zero, not a crash.
+    try std.testing.expectEqual(@as(u64, 0), allocs[3].cpu_millis);
+    try std.testing.expectEqual(@as(u64, 4 * 1024 * 1024 * 1024), allocs[3].memory_bytes);
+
+    try std.testing.expectError(error.NodeListFailed, parseNodeAllocatable(testing.allocator, "not json"));
+}
+
+test "podCreateJSON emits resource requests when configured" {
+    const body = try podCreateJSON(testing.allocator, .{
+        .name = "sb-000001",
+        .image = "ghcr.io/xiaods/k8e-sandbox:latest",
+        .cpu_request = "500m",
+        .memory_request = "512Mi",
+    });
+    defer testing.allocator.free(body);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"resources\":{\"requests\":{\"cpu\":\"500m\",\"memory\":\"512Mi\"}}") != null);
+
+    // Only CPU configured: memory omitted.
+    const cpu_only = try podCreateJSON(testing.allocator, .{
+        .name = "sb-000002",
+        .image = "img",
+        .cpu_request = "2",
+    });
+    defer testing.allocator.free(cpu_only);
+    try std.testing.expect(std.mem.indexOf(u8, cpu_only, "\"resources\":{\"requests\":{\"cpu\":\"2\"}}") != null);
+
+    // No requests: no resources block (the pre-oversubscription shape).
+    const bare = try podCreateJSON(testing.allocator, .{ .name = "sb-000003", .image = "img" });
+    defer testing.allocator.free(bare);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "\"resources\"") == null);
+}
 
 test "podCreateJSON shapes the create body with runtimeClass and sandboxd port" {
     const body = try podCreateJSON(testing.allocator, .{
