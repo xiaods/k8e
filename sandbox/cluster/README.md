@@ -18,7 +18,12 @@ plaintext Pod-network hop, no UID pinning) are documented below.
 1. **A conformant cluster** (any CNCF-conformant Kubernetes; the
    controller uses the Pod API surface plus read-only `list` access to
    cluster nodes for Ready-aware placement and node takeover — no CRDs,
-   no aggregation, no node writes).
+   no aggregation, no node writes). A **default StorageClass** (or a
+   pre-bound volume for the `k8e-sandbox-state` claim) is required:
+   without one the claim stays Pending and the controller Pod never
+   starts. A statically provisioned hostPath/local volume must be
+   writable by uid 1000 — `fsGroup` is ignored for those, so chown it
+   or use a CSI volume.
 2. **A `gvisor` RuntimeClass** on every node that will run sandbox
    Pods. Install runsc on the nodes (arch-matched gVisor release
    tarball; cgroup v2 without internal processes — the host
@@ -176,12 +181,15 @@ and a rotation story are the cluster-GA hardening items.
 - No CRDs: the Actor registry is a single state file at
   `/var/lib/k8e-sandbox/state.json` (config.state_dir), mounted on the
   `k8e-sandbox-state` PersistentVolumeClaim so it survives Pod
-  replacement — a replacement controller reloads its Actors and the
-  sandbox Pods (named by Actor id) are adopted back by name. The PVC is
-  ReadWriteOnce (one controller replica); a cluster without a default
-  StorageClass needs the claim bound by an operator-provisioned volume.
-  Separately created sandbox Pods whose Actor is not in the registry
-  are still not adopted back.
+  replacement: a replacement controller reloads its Actors and resolves
+  each sandbox Pod lazily by name (Actor id), so a still-existing Pod is
+  reused on the next operation. A Pod that vanished while the controller
+  was down stays `running` in the registry until `/v1/reconcile` reports
+  the drift (it does not auto-heal). The PVC is ReadWriteOnce (one
+  controller replica) and 1Gi, mounted at the whole `state_dir`, so
+  standalone images/sandboxes directories would also land on it if
+  anything staged images on the controller. Separately created sandbox
+  Pods whose Actor is not in the registry are still not adopted back.
 - The fleet API is plaintext HTTP with **no authentication**; the
   Workbench proxy checks that an Actor is assigned, not who calls it.
   Ingress is restricted by the NetworkPolicy (opt-in client label,

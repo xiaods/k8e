@@ -21,11 +21,13 @@
 #     proxied request would otherwise get, and an apply must never
 #     overwrite an operator-provisioned token with a placeholder.
 #
-# The controller's Actor registry is persisted to a PersistentVolumeClaim
-# mounted at /var/lib/k8e-sandbox (config.state_dir) so it survives Pod
-# replacement; a fresh cluster with no PVC uses an emptyDir-less pod
-# filesystem and loses state on recreate (the PVC below is part of the
-# install).
+# The controller's Actor registry is persisted to the k8e-sandbox-state
+# PersistentVolumeClaim mounted at /var/lib/k8e-sandbox (config.state_dir)
+# so it survives Pod replacement. The claim is part of the install: on a
+# cluster with no default StorageClass the claim stays Pending and the
+# controller Pod never starts — bind it to an operator-provisioned volume
+# first (it must be writable by uid 1000; fsGroup is ignored for static
+# hostPath/local PVs, so chown the directory or use a CSI volume).
 #
 # The controller runs the SAME k8e-sandbox binary as standalone mode:
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
