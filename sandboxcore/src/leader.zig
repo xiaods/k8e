@@ -39,13 +39,29 @@ pub const Decision = enum {
     wait,
 };
 
-/// The election decision for one tick.
+/// The election decision for one tick (no clock-skew tolerance; see
+/// decideWithSkew for the form the I/O layer uses).
 pub fn decide(now_unix: i64, lease: ?LeaseView, identity: []const u8) Decision {
+    return decideWithSkew(now_unix, lease, identity, 0);
+}
+
+/// The election decision with a clock-skew margin: a foreign lease is
+/// only considered expired when `now_unix >= renew_unix + duration +
+/// skew_secs`. Without the margin a follower whose clock runs ahead of
+/// the holder's would take over while the holder is still renewing.
+/// The I/O layer passes the lease duration as the margin (one full
+/// duration of tolerated skew; worst-case failover is then
+/// 2 x duration).
+pub fn decideWithSkew(now_unix: i64, lease: ?LeaseView, identity: []const u8, skew_secs: u32) Decision {
     const l = lease orelse return .acquire;
     if (l.holder.len > 0 and std.mem.eql(u8, l.holder, identity)) return .renew;
-    // Expired (or an empty holder — a released lease): take it.
+    // An empty holder is a released lease: take it immediately.
     if (l.holder.len == 0) return .acquire;
-    if (now_unix >= l.renew_unix + @as(i64, l.duration_secs)) return .acquire;
+    // A lease with no duration is malformed: never treat it as
+    // expired on a guess (fail-closed — wait for the holder to renew
+    // or an operator to clear it).
+    if (l.duration_secs == 0) return .wait;
+    if (now_unix >= l.renew_unix + @as(i64, l.duration_secs) + @as(i64, skew_secs)) return .acquire;
     return .wait;
 }
 
@@ -59,7 +75,9 @@ pub const LeaseRecord = struct {
 };
 
 /// Parses the Lease JSON and returns an owned LeaseRecord (the caller
-/// frees holder/resource_version with `allocator`).
+/// frees holder/resource_version with `allocator`). A lease missing
+/// renewTime/leaseDurationSeconds, or with an unparseable renewTime,
+/// is LeaseMalformed — fail-closed, never "expired".
 pub fn parseLeaseOwned(allocator: std.mem.Allocator, body: []const u8) !LeaseRecord {
     const Doc = struct {
         metadata: ?struct { resourceVersion: ?[]const u8 = null } = null,
@@ -75,17 +93,25 @@ pub fn parseLeaseOwned(allocator: std.mem.Allocator, body: []const u8) !LeaseRec
     };
     defer parsed.deinit();
     const spec = parsed.value.spec orelse return error.LeaseMalformed;
+    // Fail-closed: a lease whose renewTime or duration cannot be read
+    // is malformed — the elector refuses to act on it (never treated
+    // as expired, which would hand leadership to whoever parsed it).
+    const renew_unix: i64 = blk: {
+        const rt = spec.renewTime orelse return error.LeaseMalformed;
+        break :blk parseRfc3339(rt) orelse return error.LeaseMalformed;
+    };
+    const duration_secs = spec.leaseDurationSeconds orelse return error.LeaseMalformed;
+    if (duration_secs == 0) return error.LeaseMalformed;
     const holder_src = spec.holderIdentity orelse "";
     const holder = try allocator.dupe(u8, holder_src);
     errdefer allocator.free(holder);
     const rv_src = if (parsed.value.metadata) |m| (m.resourceVersion orelse "") else "";
     const rv = try allocator.dupe(u8, rv_src);
     errdefer allocator.free(rv);
-    const renew_unix: i64 = if (spec.renewTime) |rt| (parseRfc3339(rt) orelse 0) else 0;
     return .{
         .holder = holder,
         .renew_unix = renew_unix,
-        .duration_secs = spec.leaseDurationSeconds orelse 0,
+        .duration_secs = duration_secs,
         .resource_version = rv,
     };
 }

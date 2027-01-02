@@ -47,6 +47,15 @@ pub const Elector = struct {
         };
     }
 
+    /// How often the election must be ticked for the holder to renew
+    /// well inside its lease: a third of the lease duration (5s for the
+    /// default 15s lease). The maintenance loop ticks the election at
+    /// this cadence, independently of the maintenance interval.
+    pub fn renewIntervalNs(self: *const Elector) u64 {
+        const secs = @max(@as(u32, 1), self.lease_duration_secs / 3);
+        return @as(u64, secs) * std.time.ns_per_s;
+    }
+
     /// One election tick at `now_unix`. Returns whether this replica is
     /// the leader after the tick.
     pub fn step(self: *Elector, now_unix: i64, deadline_ns: ?u64) !bool {
@@ -76,7 +85,10 @@ pub const Elector = struct {
             return false;
         }
 
-        const decision = leader.decide(now_unix, lease_view, self.identity);
+        // One full lease duration of clock-skew tolerance: a follower
+        // whose clock runs ahead does not steal a live lease. Worst-
+        // case failover after a crash is then 2 x duration.
+        const decision = leader.decideWithSkew(now_unix, lease_view, self.identity, self.lease_duration_secs);
         switch (decision) {
             .wait => return false,
             .acquire, .renew => {},

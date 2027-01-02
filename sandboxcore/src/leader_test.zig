@@ -79,6 +79,19 @@ test "decide: acquire when absent or expired, renew own, wait on a fresh foreign
     try std.testing.expectEqual(leader.Decision.acquire, leader.decide(now, .{ .holder = "", .renew_unix = now, .duration_secs = 15 }, "me"));
 }
 
+test "decideWithSkew tolerates clock skew and refuses zero-duration leases" {
+    const now: i64 = 1_700_000_000;
+    // Foreign lease expired by its own duration but within the skew
+    // margin (one full duration): still wait.
+    try std.testing.expectEqual(leader.Decision.wait, leader.decideWithSkew(now, .{ .holder = "other", .renew_unix = now - 15, .duration_secs = 15 }, "me", 15));
+    // Expired by duration + skew: acquire.
+    try std.testing.expectEqual(leader.Decision.acquire, leader.decideWithSkew(now, .{ .holder = "other", .renew_unix = now - 30, .duration_secs = 15 }, "me", 15));
+    // Own lease always renews regardless of skew.
+    try std.testing.expectEqual(leader.Decision.renew, leader.decideWithSkew(now, .{ .holder = "me", .renew_unix = now - 1000, .duration_secs = 15 }, "me", 15));
+    // A foreign lease with no duration is malformed: wait, never acquire.
+    try std.testing.expectEqual(leader.Decision.wait, leader.decideWithSkew(now, .{ .holder = "other", .renew_unix = 0, .duration_secs = 0 }, "me", 15));
+}
+
 test "rfc3339 parse and format round-trip" {
     try std.testing.expectEqual(@as(?i64, 0), leader.parseRfc3339("1970-01-01T00:00:00Z"));
     try std.testing.expectEqual(@as(?i64, 1_700_000_000), leader.parseRfc3339("2023-11-14T22:13:20Z"));
@@ -107,11 +120,12 @@ test "parseLeaseOwned reads holder, renewTime, duration, resourceVersion" {
     try std.testing.expectEqual(@as(i64, 1_700_000_000), rec.renew_unix);
     try std.testing.expectEqualStrings("42", rec.resource_version);
 
-    // A missing renewTime is treated as expired (renew_unix = 0), never
-    // as fresh.
-    const no_time = try leader.parseLeaseOwned(allocator, "{\"spec\":{\"holderIdentity\":\"pod-b\",\"leaseDurationSeconds\":15}}");
-    defer leader.freeLeaseRecord(allocator, no_time);
-    try std.testing.expectEqual(@as(i64, 0), no_time.renew_unix);
+    // Fail-closed: a lease missing renewTime or duration, or with an
+    // unparseable renewTime, is malformed — never treated as expired.
+    try std.testing.expectError(error.LeaseMalformed, leader.parseLeaseOwned(allocator, "{\"spec\":{\"holderIdentity\":\"pod-b\",\"leaseDurationSeconds\":15}}"));
+    try std.testing.expectError(error.LeaseMalformed, leader.parseLeaseOwned(allocator, "{\"spec\":{\"holderIdentity\":\"pod-b\",\"renewTime\":\"2023-11-14T22:13:20Z\"}}"));
+    try std.testing.expectError(error.LeaseMalformed, leader.parseLeaseOwned(allocator, "{\"spec\":{\"holderIdentity\":\"pod-b\",\"leaseDurationSeconds\":0,\"renewTime\":\"2023-11-14T22:13:20Z\"}}"));
+    try std.testing.expectError(error.LeaseMalformed, leader.parseLeaseOwned(allocator, "{\"spec\":{\"holderIdentity\":\"pod-b\",\"leaseDurationSeconds\":15,\"renewTime\":\"bogus\"}}"));
     try std.testing.expectError(error.LeaseMalformed, leader.parseLeaseOwned(allocator, "not json"));
 }
 

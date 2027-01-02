@@ -682,6 +682,8 @@ pub const HttpTransport = struct {
             .DELETE
         else if (std.mem.eql(u8, method, "PATCH"))
             .PATCH
+        else if (std.mem.eql(u8, method, "PUT"))
+            .PUT
         else
             return error.UnsupportedMethod;
 
@@ -1015,7 +1017,9 @@ pub fn leaseBody(
     try appendEscaped(&out, allocator, holder);
     try out.appendSlice(allocator, "\",\"leaseDurationSeconds\":");
     var num_buf: [16]u8 = undefined;
-    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{duration_secs}) catch return error.OutOfMemory);
+    // A u32 always fits in 16 bytes: the bufPrint failure is
+    // impossible, not an allocation failure.
+    try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{duration_secs}) catch unreachable);
     try out.appendSlice(allocator, ",\"renewTime\":\"");
     var ts_buf: [20]u8 = undefined;
     const leader = @import("leader.zig");
@@ -1024,7 +1028,7 @@ pub fn leaseBody(
     return out.toOwnedSlice(allocator);
 }
 
-/// Parses the phase, pod IP and deletionTimestamp from a Pod JSON body./// Parses the phase, pod IP and deletionTimestamp from a Pod JSON body.
+/// Parses the phase, pod IP and deletionTimestamp from a Pod JSON body.
 /// Missing fields are empty strings (a Pending Pod has no IP yet).
 pub fn parsePodStatus(allocator: std.mem.Allocator, body: []const u8) !PodStatus {
     const Parsed = struct {

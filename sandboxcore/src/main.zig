@@ -339,14 +339,29 @@ pub fn main() !void {
                 var elector: ?leader_election.Elector = null;
                 if (rt_cluster) |*c| {
                     // Lease identity: K8E_SANDBOX_IDENTITY, else the Pod
-                    // name (POD_NAME), else the hostname.
-                    var identity: []const u8 = "k8e-sandbox";
+                    // name (POD_NAME), else the hostname. Never a shared
+                    // constant — two replicas with the same identity
+                    // would both consider the lease their own and both
+                    // run maintenance.
+                    var identity: []const u8 = "";
+                    var hostname_buf: [128]u8 = undefined;
                     if (std.c.getenv("K8E_SANDBOX_IDENTITY")) |id| {
                         const idv = std.mem.sliceTo(id, 0);
                         if (idv.len > 0) identity = idv;
                     } else if (std.c.getenv("POD_NAME")) |pn| {
                         const pnv = std.mem.sliceTo(pn, 0);
                         if (pnv.len > 0) identity = pnv;
+                    }
+                    if (identity.len == 0) {
+                        if (std.c.gethostname(&hostname_buf, hostname_buf.len) == 0) {
+                            hostname_buf[hostname_buf.len - 1] = 0;
+                            const hn = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&hostname_buf)), 0);
+                            if (hn.len > 0) identity = hn;
+                        }
+                    }
+                    if (identity.len == 0) {
+                        std.log.err("leader election needs an identity: set K8E_SANDBOX_IDENTITY, POD_NAME, or a hostname", .{});
+                        return error.MissingIdentity;
                     }
                     var lease_name: []const u8 = "k8e-sandbox-controller";
                     if (std.c.getenv("K8E_SANDBOX_LEASE_NAME")) |ln| {
@@ -433,17 +448,28 @@ const Maintenance = struct {
     elector: ?leader_election.Elector,
 
     fn run(self: *Maintenance) void {
+        // The election is ticked at its own cadence (a third of the
+        // lease duration), independent of the maintenance interval: a
+        // 30s maintenance interval with a 15s lease would otherwise
+        // let the lease expire between two ticks and hand leadership
+        // to a follower while the holder is still alive.
+        var next_maintenance: i64 = 0; // first tick runs immediately
         while (true) {
             const now = nowSecs();
             var leader_now = true;
+            var sleep_ns = self.interval_ns;
             if (self.elector) |*e| {
-                leader_now = e.step(now, null) catch |err| switch (err) {
-                    error.OutOfMemory => false,
-                    else => false,
+                leader_now = e.step(now, null) catch |err| blk: {
+                    std.log.warn("maintenance: leader election step failed: {s}", .{@errorName(err)});
+                    break :blk false;
                 };
+                sleep_ns = @min(sleep_ns, e.renewIntervalNs());
             }
-            if (leader_now) self.tick(now);
-            sleepNs(self.interval_ns);
+            if (leader_now and now >= next_maintenance) {
+                self.tick(now);
+                next_maintenance = now + @as(i64, @intCast(self.interval_ns / std.time.ns_per_s));
+            }
+            sleepNs(sleep_ns);
         }
     }
 

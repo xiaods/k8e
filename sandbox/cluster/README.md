@@ -173,11 +173,22 @@ It is **off by default**: set `K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS`
   renews `renewTime` each tick; a follower takes over once the lease
   is expired (`renewTime + leaseDurationSeconds <= now`, default 15s).
   Every replica still serves the fleet API; only the leader runs the
-  maintenance tick. The identity is `K8E_SANDBOX_IDENTITY`, else
-  `POD_NAME`, else `k8e-sandbox`. API errors and lease conflicts
-  (409) mean "not leader this tick" — an error never promotes a
-  replica. The install manifest grants the lease RBAC
-  (`get`/`create`/`update` on `leases`).
+  maintenance tick. The election is ticked at a third of the lease
+  duration (5s for the default 15s lease), independent of the
+  maintenance interval — a 30s maintenance interval does not let the
+  lease expire between renewals. The identity is
+  `K8E_SANDBOX_IDENTITY`, else `POD_NAME`, else the hostname (never a
+  shared constant: two replicas with the same identity would both
+  think the lease is theirs); startup fails if no identity can be
+  determined. API errors, a malformed lease, and 409 conflicts mean
+  "not leader this tick" — an error never promotes a replica. A
+  foreign lease is only taken over after `renewTime + duration + one
+  duration` of clock-skew tolerance (worst-case failover 2 × duration).
+  The install manifest grants the lease RBAC (`get`/`create`/`update`
+  on `leases`). The shipped Deployment still runs **one replica**: the
+  state PVC is ReadWriteOnce, so scaling out needs shared state
+  first; the election exists for the maintenance loop to be safe
+  once that lands.
 - **Standalone mode** runs the tick unconditionally (no Kubernetes, no
   election).
 
