@@ -21,6 +21,14 @@
 #     proxied request would otherwise get, and an apply must never
 #     overwrite an operator-provisioned token with a placeholder.
 #
+# The controller's Actor registry is persisted to the k8e-sandbox-state
+# PersistentVolumeClaim mounted at /var/lib/k8e-sandbox (config.state_dir)
+# so it survives Pod replacement. The claim is part of the install: on a
+# cluster with no default StorageClass the claim stays Pending and the
+# controller Pod never starts — bind it to an operator-provisioned volume
+# first (it must be writable by uid 1000; fsGroup is ignored for static
+# hostPath/local PVs, so chown the directory or use a CSI volume).
+#
 # The controller runs the SAME k8e-sandbox binary as standalone mode:
 # K8E_SANDBOX_KUBE_API points at the in-cluster API, and the
 # ServiceAccount token + CA are auto-mounted — the env config path the
@@ -101,6 +109,25 @@ subjects:
     name: k8e-sandbox
     namespace: sandbox-matrix
 ---
+# Controller state volume (Cluster GA: persistent state across Pod
+# replacement). The core service persists its Actor registry to
+# /var/lib/k8e-sandbox/state.json (config.state_dir); without a volume
+# that file lives in the container's writable layer and is lost on
+# every recreate — and the Deployment uses strategy: Recreate, so every
+# update would start with an empty registry. ReadWriteOnce: one
+# controller replica owns it (no leader election yet).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: k8e-sandbox-state
+  namespace: sandbox-matrix
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -110,11 +137,12 @@ metadata:
     app: k8e-sandbox
     k8e-sandbox/role: controller
 spec:
-  # Alpha: one replica. The Actor store is a local state file — two
-  # replicas would each see their own store (leader election is the
-  # cluster-GA item, not alpha). Recreate stops the old replica before
-  # the new one starts: a default rolling update would run two
-  # controllers with separate state files against the same namespace.
+  # Alpha: one replica. The Actor store is a single state file on the
+  # PVC below (ReadWriteOnce — two replicas must not share it; leader
+  # election is the cluster-GA item). Recreate stops the old replica
+  # before the new one starts: a default rolling update would run two
+  # controllers with separate state files against the same namespace
+  # (and both would fight over the ReadWriteOnce claim).
   replicas: 1
   strategy:
     type: Recreate
@@ -129,6 +157,15 @@ spec:
         k8e-sandbox/role: controller
     spec:
       serviceAccountName: k8e-sandbox
+      # The controller image runs as uid 1000 (sandbox). fsGroup makes
+      # the mounted state volume group-owned and writable by that user
+      # (a fresh PVC is root-owned by default).
+      securityContext:
+        fsGroup: 1000
+      volumes:
+        - name: state
+          persistentVolumeClaim:
+            claimName: k8e-sandbox-state
       containers:
         - name: core
           # The controller image (sandbox/cluster/Dockerfile): the same
@@ -173,6 +210,11 @@ spec:
                 secretKeyRef:
                   name: k8e-sandbox-workbench
                   key: token
+          volumeMounts:
+            # config.state_dir (/var/lib/k8e-sandbox) — the Actor
+            # registry (state.json) survives Pod recreation here.
+            - name: state
+              mountPath: /var/lib/k8e-sandbox
           readinessProbe:
             httpGet:
               path: /healthz

@@ -29,8 +29,8 @@ FROM busybox:musl
 COPY --from=picker /k8e-sandbox /k8e-sandbox
 
 # The Actor store lives under /var/lib/k8e-sandbox (config.state_dir).
-# No volume is mounted in alpha: state is lost when the container is
-# recreated — see sandbox/cluster/README.md.
+# The install manifest mounts the k8e-sandbox-state PVC there (fsGroup
+# 1000) so state survives Pod replacement — see sandbox/cluster/README.md.
 RUN mkdir -p /var/lib/k8e-sandbox \
     && adduser -D -u 1000 -g sandbox sandbox \
     && chown -R sandbox /var/lib/k8e-sandbox
