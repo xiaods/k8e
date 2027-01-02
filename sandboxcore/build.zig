@@ -103,6 +103,11 @@ pub fn build(b: *std.Build) void {
     const takeover_tests = b.addTest(.{ .root_module = takeover_mod });
     test_step.dependOn(&b.addRunArtifact(takeover_tests).step);
 
+    // Leader election + maintenance loop (Cluster GA)
+    const leader_mod = b.createModule(.{ .root_source_file = b.path("src/leader_test.zig"), .target = native, .link_libc = true });
+    const leader_tests = b.addTest(.{ .root_module = leader_mod });
+    test_step.dependOn(&b.addRunArtifact(leader_tests).step);
+
     // Cluster-mode Worker backend (KIP-35 D4)
     const cluster_mod = b.createModule(.{ .root_source_file = b.path("src/cluster_runtime_test.zig"), .target = native, .link_libc = true });
     const cluster_tests = b.addTest(.{ .root_module = cluster_mod });

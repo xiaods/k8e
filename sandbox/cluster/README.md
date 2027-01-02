@@ -160,6 +160,32 @@ whose request dimension is missing or unparseable counts the configured
 default, never zero; a Pod with a `deletionTimestamp` or a terminal
 phase (`Succeeded`/`Failed`) no longer counts as used capacity.
 
+## Leader election and background maintenance
+
+The controller can run a background maintenance tick — warm-pool
+reclaim (idle TTL) plus the safe reconcile healings — on a timer.
+It is **off by default**: set `K8E_SANDBOX_MAINTENANCE_INTERVAL_SECS`
+(e.g. `30`) to enable it.
+
+- **Cluster mode** gates the tick behind a `coordination.k8s.io/v1`
+  Lease named `K8E_SANDBOX_LEASE_NAME` (default
+  `k8e-sandbox-controller`, in the controller namespace): the holder
+  renews `renewTime` each tick; a follower takes over once the lease
+  is expired (`renewTime + leaseDurationSeconds <= now`, default 15s).
+  Every replica still serves the fleet API; only the leader runs the
+  maintenance tick. The identity is `K8E_SANDBOX_IDENTITY`, else
+  `POD_NAME`, else `k8e-sandbox`. API errors and lease conflicts
+  (409) mean "not leader this tick" — an error never promotes a
+  replica. The install manifest grants the lease RBAC
+  (`get`/`create`/`update` on `leases`).
+- **Standalone mode** runs the tick unconditionally (no Kubernetes, no
+  election).
+
+The tick reclaims idle warm Actors (persisting the store when it
+deleted any) and then applies the safe reconcile healings; policy
+drift is only logged, never auto-applied — the same rules the
+on-demand `/v1/reconcile` and `/v1/warm-pool/reconcile` routes use.
+
 ## The workbench token
 
 The token is **injected at runtime**: the controller reads it from the

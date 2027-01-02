@@ -80,6 +80,11 @@ jobs:
         run: cd sandboxd && zig build test --summary all
       - name: Zig test (sandboxcore)
         run: cd sandboxcore && zig build test --summary all
+      # Compile the core exe too: `zig build test` never compiles main.zig,
+      # so exe-only breakage (the socket loop, thread spawns, format
+      # strings) would otherwise slip past CI.
+      - name: Zig build (sandboxcore exe)
+        run: cd sandboxcore && zig build sandboxcore --summary all
       - name: Publish Unit Test Results
         uses: EnricoMi/publish-unit-test-result-action@v2.23.0
         if: always()
