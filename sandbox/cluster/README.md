@@ -150,9 +150,15 @@ these Pods. Two placement modes:
   is skipped (unknown capacity is never treated as unlimited). The
   least-loaded node by max(cpu, memory) utilisation wins.
 
-Both modes are fail-closed: only Ready nodes are candidates, a full
-cluster is `NodeCapacityExhausted`, and invalid env values refuse
-startup.
+Resource mode takes precedence: when a request is configured,
+`K8E_SANDBOX_NODES_BUDGET` is not consulted (the two modes are not
+combined). Both modes are fail-closed: only Ready nodes are candidates,
+a full cluster is `NodeCapacityExhausted`, a node whose allocatable
+cannot be parsed is skipped, and invalid env values (non-numeric, zero
+request, oversubscription outside 100–1000%) refuse startup. A Pod
+whose request dimension is missing or unparseable counts the configured
+default, never zero; a Pod with a `deletionTimestamp` or a terminal
+phase (`Succeeded`/`Failed`) no longer counts as used capacity.
 
 ## The workbench token
 

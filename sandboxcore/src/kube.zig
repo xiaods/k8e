@@ -785,7 +785,8 @@ pub fn parseCpuMillis(s: []const u8) ?u64 {
         if (c < '0' or c > '9') return null;
         seen_digit = true;
         if (!seen_dot) {
-            int_part = int_part * 10 + (c - '0');
+            int_part = std.math.mul(u64, int_part, 10) catch return null;
+            int_part = std.math.add(u64, int_part, c - '0') catch return null;
         } else {
             if (frac_digits < 3) {
                 frac_part = frac_part * 10 + (c - '0');
@@ -798,7 +799,8 @@ pub fn parseCpuMillis(s: []const u8) ?u64 {
     if (!seen_digit) return null;
     var frac_millis = frac_part;
     while (frac_digits < 3) : (frac_digits += 1) frac_millis *= 10;
-    return int_part * 1000 + frac_millis;
+    const whole = std.math.mul(u64, int_part, 1000) catch return null;
+    return std.math.add(u64, whole, frac_millis) catch null;
 }
 
 /// Parses a Kubernetes memory quantity into bytes: "512Mi", "16Gi",

@@ -594,11 +594,13 @@ pub const ClusterRuntime = struct {
                 for (items) |item| {
                     const node = if (item.spec) |sp| (sp.nodeName orelse "") else "";
                     if (node.len == 0) continue;
-                    const gop = try counts.getOrPut(node);
-                    if (!gop.found_existing) {
-                        gop.value_ptr.* = 0;
-                        gop.key_ptr.* = try self.allocator.dupe(u8, node);
-                    }
+                    const key_copy = try self.allocator.dupe(u8, node);
+                    const gop = counts.getOrPut(key_copy) catch |err| {
+                        self.allocator.free(key_copy);
+                        return err;
+                    };
+                    if (gop.found_existing) self.allocator.free(key_copy);
+                    if (!gop.found_existing) gop.value_ptr.* = 0;
                     gop.value_ptr.* += 1;
                 }
             }
@@ -625,8 +627,10 @@ pub const ClusterRuntime = struct {
         defer self.allocator.free(nodes_res.body);
         if (nodes_res.status != 200) return error.NodeListFailed;
 
-        const readiness = takeover.parseNodeReadiness(self.allocator, nodes_res.body) catch
-            return error.NodeListFailed;
+        const readiness = takeover.parseNodeReadiness(self.allocator, nodes_res.body) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.NodeListFailed,
+        };
         defer {
             for (readiness) |n| self.allocator.free(n.name);
             self.allocator.free(readiness);
@@ -656,6 +660,7 @@ pub const ClusterRuntime = struct {
         const PodsParsed = struct {
             items: ?[]const struct {
                 metadata: ?struct { deletionTimestamp: ?[]const u8 = null } = null,
+                status: ?struct { phase: ?[]const u8 = null } = null,
                 spec: ?struct {
                     nodeName: ?[]const u8 = null,
                     containers: ?[]const struct {
@@ -670,7 +675,7 @@ pub const ClusterRuntime = struct {
             } = null,
         };
         const pods = std.json.parseFromSlice(PodsParsed, self.allocator, pods_res.body, .{ .ignore_unknown_fields = true }) catch
-            return error.NodeListFailed;
+            return error.PodListFailed;
         defer pods.deinit();
 
         const Usage = struct { cpu_millis: u64 = 0, memory_bytes: u64 = 0 };
@@ -686,38 +691,51 @@ pub const ClusterRuntime = struct {
                 if (node.len == 0) continue;
                 const deleting = if (item.metadata) |m| (m.deletionTimestamp orelse "") else "";
                 if (deleting.len > 0) continue;
-                var pod_cpu: u64 = 0;
-                var pod_mem: u64 = 0;
-                var has_requests = false;
+                // A terminated Pod (Succeeded/Failed) no longer holds
+                // capacity: it is "non-terminating" only while it has
+                // neither a deletionTimestamp nor a terminal phase.
+                const pod_phase = if (item.status) |st| (st.phase orelse "") else "";
+                if (std.mem.eql(u8, pod_phase, "Succeeded") or std.mem.eql(u8, pod_phase, "Failed")) continue;
+                // Per-dimension: a dimension the Pod declares (and
+                // parses) counts; one it omits or that fails to parse
+                // falls back to the configured default — the
+                // conservative choice, never zero.
+                var pod_cpu: ?u64 = null;
+                var pod_mem: ?u64 = null;
                 if (item.spec) |sp| {
                     if (sp.containers) |cs| {
                         for (cs) |c| {
                             if (c.resources) |r| {
                                 if (r.requests) |req| {
                                     if (req.cpu) |v| {
-                                        pod_cpu += kube.parseCpuMillis(v) orelse 0;
-                                        has_requests = true;
+                                        if (kube.parseCpuMillis(v)) |m| {
+                                            pod_cpu = (pod_cpu orelse 0) +| m;
+                                        }
                                     }
                                     if (req.memory) |v| {
-                                        pod_mem += kube.parseMemoryBytes(v) orelse 0;
-                                        has_requests = true;
+                                        if (kube.parseMemoryBytes(v)) |b| {
+                                            pod_mem = (pod_mem orelse 0) +| b;
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-                if (!has_requests) {
-                    pod_cpu = self.cpu_request_millis;
-                    pod_mem = self.memory_request_bytes;
-                }
-                const gop = try usage.getOrPut(node);
-                if (!gop.found_existing) {
-                    gop.value_ptr.* = .{};
-                    gop.key_ptr.* = try self.allocator.dupe(u8, node);
-                }
-                gop.value_ptr.cpu_millis += pod_cpu;
-                gop.value_ptr.memory_bytes += pod_mem;
+                const used_cpu = pod_cpu orelse self.cpu_request_millis;
+                const used_mem = pod_mem orelse self.memory_request_bytes;
+                // Dupe BEFORE getOrPut: the map's keys are freed by
+                // the deferred keyIterator, and a borrowed JSON slice
+                // stored there would be an invalid free on OOM.
+                const key_copy = try self.allocator.dupe(u8, node);
+                const gop = usage.getOrPut(key_copy) catch |err| {
+                    self.allocator.free(key_copy);
+                    return err;
+                };
+                if (gop.found_existing) self.allocator.free(key_copy);
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.cpu_millis +|= used_cpu;
+                gop.value_ptr.memory_bytes +|= used_mem;
             }
         }
 
@@ -738,21 +756,22 @@ pub const ClusterRuntime = struct {
 
             var load: u64 = 0;
             if (self.cpu_request_millis > 0) {
-                const scaled_cpu = std.math.mul(u64, a.cpu_millis, self.oversubscription_pct) catch
-                    std.math.maxInt(u64);
+                // Scaling overflow means the node's capacity is not
+                // representable — skip it (fail-closed), never treat
+                // it as unlimited.
+                const scaled_cpu = std.math.mul(u64, a.cpu_millis, self.oversubscription_pct) catch continue;
                 const cap_cpu = scaled_cpu / 100;
                 if (cap_cpu == 0) continue; // no declared CPU capacity
                 if (used.cpu_millis +| self.cpu_request_millis > cap_cpu) continue; // no headroom
-                const ratio = used.cpu_millis * 1000 / cap_cpu;
+                const ratio: u64 = @intCast(@as(u128, used.cpu_millis) * 1000 / cap_cpu);
                 if (ratio > load) load = ratio;
             }
             if (self.memory_request_bytes > 0) {
-                const scaled_mem = std.math.mul(u64, a.memory_bytes, self.oversubscription_pct) catch
-                    std.math.maxInt(u64);
+                const scaled_mem = std.math.mul(u64, a.memory_bytes, self.oversubscription_pct) catch continue;
                 const cap_mem = scaled_mem / 100;
                 if (cap_mem == 0) continue;
                 if (used.memory_bytes +| self.memory_request_bytes > cap_mem) continue;
-                const ratio = used.memory_bytes * 1000 / cap_mem;
+                const ratio: u64 = @intCast(@as(u128, used.memory_bytes) * 1000 / cap_mem);
                 if (ratio > load) load = ratio;
             }
             if (load < best_load) {
@@ -1908,6 +1927,40 @@ test "oversubscription lets a node commit beyond allocatable" {
         defer testing.allocator.free(picked);
         try testing.expectEqualStrings("node-a", picked);
     }
+}
+
+test "resource-aware scheduling ignores terminal Pods and defaults missing requests" {
+    var fake = FakeTransport.init(testing.allocator);
+    defer fake.deinit();
+    // node-a: 1 CPU / 1Gi. Pods:
+    //   - one Failed Pod (does not count)
+    //   - one Succeeded Pod (does not count)
+    //   - one Pod with no requests (counts the configured default
+    //     500m/512Mi)
+    //   - one Pod with only cpu (memory defaults to 512Mi)
+    // So used = 1000m CPU (2 pods × 500m) and 1024Mi memory.
+    // A new 500m/512Mi Pod would exceed 1000m → exhausted.
+    try fake.push("GET", "/api/v1/nodes", 200,
+        \\{"items":[{"metadata":{"name":"node-a"},"status":{"conditions":[{"type":"Ready","status":"True"}],"allocatable":{"cpu":"1","memory":"1Gi"}}}]}
+    );
+    try fake.push("GET", "/api/v1/namespaces/sandbox-matrix/pods?labelSelector=app%3Dk8e-sandbox,k8e-sandbox%2Fmanaged%3Dtrue", 200,
+        \\{"items":[
+        \\  {"metadata":{"name":"p-failed"},"spec":{"nodeName":"node-a"},"status":{"phase":"Failed"}},
+        \\  {"metadata":{"name":"p-done"},"spec":{"nodeName":"node-a"},"status":{"phase":"Succeeded"}},
+        \\  {"metadata":{"name":"p-noreq"},"spec":{"nodeName":"node-a"},"status":{"phase":"Running"}},
+        \\  {"metadata":{"name":"p-cpuonly"},"spec":{"nodeName":"node-a","containers":[{"resources":{"requests":{"cpu":"500m"}}}]},"status":{"phase":"Running"}}
+        \\]}
+    );
+    const cfg: kube.Config = .{ .server = "https://x", .namespace = "sandbox-matrix" };
+    var fake_exec = FakeTransport.init(testing.allocator);
+    defer fake_exec.deinit();
+    var rt = ClusterRuntime.init(testing.allocator, fake.transport(), fake_exec.transport(), cfg, "img", "", 10_000_000_000);
+    defer rt.deinit();
+    rt.poll_ns = 0;
+    rt.cpu_request_millis = 500;
+    rt.memory_request_bytes = 512 * 1024 * 1024;
+
+    try testing.expectError(error.NodeCapacityExhausted, rt.pickNode("sb-1", std.math.maxInt(u64)));
 }
 
 test "resource-aware scheduling skips a node with no declared allocatable" {

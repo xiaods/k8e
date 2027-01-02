@@ -207,6 +207,10 @@ pub fn main() !void {
                     std.log.err("K8E_SANDBOX_CPU_REQUEST={s} is not a CPU quantity (e.g. 500m, 2)", .{v});
                     return error.InvalidCpuRequest;
                 };
+                if (millis == 0) {
+                    std.log.err("K8E_SANDBOX_CPU_REQUEST={s} must be greater than zero (0 would silently disable resource mode)", .{v});
+                    return error.InvalidCpuRequest;
+                }
                 rt_cluster.?.cpu_request_millis = millis;
             }
         }
@@ -217,6 +221,10 @@ pub fn main() !void {
                     std.log.err("K8E_SANDBOX_MEMORY_REQUEST={s} is not a memory quantity (e.g. 512Mi, 2Gi)", .{v});
                     return error.InvalidMemoryRequest;
                 };
+                if (bytes == 0) {
+                    std.log.err("K8E_SANDBOX_MEMORY_REQUEST={s} must be greater than zero (0 would silently disable resource mode)", .{v});
+                    return error.InvalidMemoryRequest;
+                }
                 rt_cluster.?.memory_request_bytes = bytes;
             }
         }
@@ -227,8 +235,8 @@ pub fn main() !void {
                     std.log.err("K8E_SANDBOX_OVERSUBSCRIPTION={s} is not a percentage: {s}", .{ v, @errorName(err) });
                     return error.InvalidOversubscription;
                 };
-                if (pct < 100) {
-                    std.log.err("K8E_SANDBOX_OVERSUBSCRIPTION={d} must be >= 100 (a ratio below 1 undercommits capacity)", .{pct});
+                if (pct < 100 or pct > 1000) {
+                    std.log.err("K8E_SANDBOX_OVERSUBSCRIPTION={d} must be between 100 and 1000 (a ratio below 1 undercommits capacity; above 10x is a typo)", .{pct});
                     return error.InvalidOversubscription;
                 }
                 rt_cluster.?.oversubscription_pct = pct;
